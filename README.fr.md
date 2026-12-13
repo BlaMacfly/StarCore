@@ -17,8 +17,9 @@ serveurs peuvent se relayer sur les mêmes données.
 > **État : début du développement.** Les serveurs de connexion (STS et Auth), l'écran des personnages du serveur de
 > monde (connexion au royaume, liste, création et suppression des personnages, liste des royaumes) et les premiers pas
 > dans le monde fonctionnent : un personnage entre dans le monde, se déplace, voit les autres joueurs et les créatures
-> de la base monde de NexusForever, leur parle (dire, crier, emote), tape des commandes dans la discussion, se
-> déconnecte et se retrouve là où il était. Ils sont vérifiés octet par octet contre NexusForever et testés de bout en
+> de la base monde de NexusForever, leur parle (dire, crier, emote), tape des commandes dans la discussion, déplace,
+> porte, divise et détruit ses objets (les objets portés ajoutent leurs statistiques et se voient sur le personnage),
+> se déconnecte et se retrouve là où il était. Ils sont vérifiés octet par octet contre NexusForever et testés de bout en
 > bout avec un client sans interface, sur un vrai MariaDB portant le schéma de NexusForever ; le monde lui-même n'a pas
 > encore été essayé avec le vrai client du jeu. Les créatures restent immobiles : pas encore de combats, de vendeurs
 > ni de quêtes.
@@ -49,9 +50,9 @@ principale du projet).
 | `crates/starcore-database` | bases auth, personnages et monde de NexusForever (sqlx), contrôle du schéma, stockages en mémoire |
 | `crates/starcore-sts` | serveur STS (port 6600) : connexion SRP6, jetons de jeu |
 | `crates/starcore-auth` | serveur Auth (port 23115) : contrôle du jeton, envoi vers un royaume |
-| `crates/starcore-world` | serveur de monde (port 24000) : connexion au royaume, écran des personnages, création et suppression de personnages, liste des royaumes ; dans le monde : entrée, créatures de la base monde, visibilité, déplacements, discussion locale, commandes dans la discussion, déconnexion et sauvegarde |
+| `crates/starcore-world` | serveur de monde (port 24000) : connexion au royaume, écran des personnages, création et suppression de personnages, liste des royaumes ; dans le monde : entrée, créatures de la base monde, visibilité, déplacements, discussion locale, commandes dans la discussion, inventaire et équipement (statistiques des objets), déconnexion et sauvegarde |
 | `crates/starcore-locale` | traductions des messages du serveur (Fluent) : `en-US`, `fr-FR` |
-| `crates/starcore-command` | commandes du serveur (celles de NexusForever) : permissions RBAC, paramètres, aide, arrêt |
+| `crates/starcore-command` | commandes du serveur (celles de NexusForever) : permissions RBAC, paramètres, aide, arrêt, objets |
 | `crates/starcore-soap` | commandes à distance par SOAP, compatibles avec l'`executeCommand` de TrinityCore et d'AzerothCore |
 | `crates/starcore-server` | l'exécutable `starcore` : configuration, journaux, serveurs, console, commandes de comptes |
 | `crates/starcore-testkit` | client sans interface et MariaDB jetable pour les tests d'intégration |
@@ -120,7 +121,8 @@ cette base.
 ce qui est permis) : `account create quelqun@exemple.fr MotDePasse GameMaster`, `account delete …`,
 `realm shutdown start 00:05:00`, `realm shutdown cancel`. La langue des réponses se règle dans `[console]`
 (`fr-FR`). En jeu, une ligne de discussion qui commence par `!` lance une commande avec les permissions du compte du
-joueur (`!help`) ; la réponse arrive dans le canal système, dans la langue de `[world]`.
+joueur (`!help`) ; la réponse arrive dans le canal système, dans la langue de `[world]`. En jeu,
+`!item add <itemId> [quantité] [charges]` met des objets dans l'inventaire du joueur, comme sur NexusForever.
 
 Avec `[soap] enabled = true`, les mêmes commandes s'ouvrent aux autres programmes comme TrinityCore et AzerothCore
 ouvrent les leurs : SOAP 1.1 sur HTTP, port 7878, une seule opération `executeCommand(command) → result`,

@@ -300,7 +300,37 @@ builds their model); a non-player whose creature is unknown is left out (NexusFo
 Not yet: the entities stand still, as on NexusForever's `game_rework`, which loads their splines but never starts
 them; nothing can be done with them yet (vendors, doors, harvesting, mail, bind points).
 
-Next steps: step 2, inventory and items.
+Status (2026-12-14), step 2 done — inventory and items:
+
+- `starcore-protocol`: the item messages (`ClientItemMove`, `ClientItemSplit`, `ClientItemDelete`, `ServerItemMove`,
+  `ServerItemSwap`, `ServerItemDelete`, `ServerItemStackCountUpdate`, `ServerItemError`) and the entity updates
+  (`ServerEntityVisualUpdate`, `ServerEntityPropertiesUpdate`, `ServerEntityHealthUpdate`,
+  `ServerEntityStatUpdateInteger`), checked against NexusForever (new reference vectors).
+- `starcore-world`: a character's bags as NexusForever's `Inventory` (equipped, inventory, bank and the shared, guild
+  and war party banks; equipped bags widen the inventory and the bank); moving, swapping, stacking, splitting and
+  destroying items with NexusForever's messages, checks and errors. `ItemInfo.CalculateProperties` is ported formula by
+  formula (item power, budgets, primary ratings, armor, maximum health, shields): worn items add their properties
+  (`Player.AddItemProperty`, by item slot) and their looks; the player and those who see it get the visual and
+  property updates, health and shield brought down to a lower maximum (`DependantStatBalance`).
+- `starcore-command`: `item add <itemId> [quantity] [charges]` (NexusForever's `Inventory.ItemCreate`, typed in the
+  game only: elsewhere it gets the invalid target answer).
+- `starcore-database`: the logout save writes the items created, changed and destroyed, in the same transaction as the
+  character.
+- Tests: the inventory and the equipment (unit), a player creating, wearing, splitting and destroying items over TCP
+  and finding them again, the item save on MariaDB, and on the real client's tables the properties of all 71,918 items
+  and every starting item placed in its bag.
+
+Deliberate differences, where NexusForever loses or corrupts items: a bag taken out of a bag slot moves the items of
+its slots down to free slots and is refused when they do not fit (NexusForever drops them); moving a bag between bag
+slots, swapping two bags or destroying an equipped bag resizes the inventory and the bank; a swap needs the other item to be allowed where the first came from;
+a swap or a stack into a full bag is allowed; an item dropped on itself changes nothing; destroying a worn item takes
+its properties and looks away; StarCore sends the visual and property updates right after the operation
+(NexusForever: at the next world tick).
+
+Not yet: item imbuements and runes (NexusForever's TODOs), random stat groups, durability loss, buyback, the supply
+satchel; the stats of creatures' items.
+
+Next steps: step 3, spells and combat basics.
 
 ### Phase 5 — Social
 
