@@ -25,7 +25,9 @@ StarCore lives inside the StarHome tree (`..` = `H:\Wilds Star`), which belongs 
 - **Game data is never committed or redistributed** (`.tbl`, `.bin` language tables, `.nfmap`, client archives).
 - **Database**: the schema is NF's and is owned by NF's EF migrations. Never write to `__EFMigrationsHistory`, never
   alter NF tables. Never connect to StarHome's MariaDB (port 3317, `../UserData`) and never read or print
-  `../UserData/db-credentials.json`. Tests that need a database use a disposable MariaDB instance on another port.
+  `../UserData/db-credentials.json`. Tests that need a database use a disposable MariaDB instance on another port:
+  `starcore-testkit`'s `DisposableMariaDb` (set `STARCORE_TEST_MARIADB_BIN=../Server/Database/mariadb/bin`, then
+  `cargo test -p starcore-testkit --test mariadb -- --include-ignored`).
 - **Ports**: StarHome runs MariaDB 3317, STS 6600, Auth 23115, World 24000, console 5000, APIs 4000/4001. While the
   StarHome launcher is open (`../UserData/.launcher.lock`), never bind those ports nor start/stop its services.
   Automated tests bind `127.0.0.1:0`.

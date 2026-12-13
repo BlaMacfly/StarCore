@@ -1,0 +1,32 @@
+# StarCore configuration. Copy this file to `starcore.toml` (never committed) and adjust it.
+# Every key is optional: the values below are the defaults, except the database password.
+
+[database.auth]
+# NexusForever's auth database. Its schema is created and migrated by NexusForever; StarCore only checks that it is
+# at the migration it was written against.
+host = "127.0.0.1"
+port = 3306
+user = "nexusforever"
+password = ""
+name = "nexus_forever_auth"
+max_connections = 8
+
+[sts]
+# STS server: password check (SRP6) and game tokens. The client connects to port 6600.
+enabled = true
+bind = "127.0.0.1:6600"
+idle_timeout_secs = 300
+
+[auth]
+# Auth server: game token check and hand-off to an online realm. The client connects to port 23115.
+enabled = true
+bind = "127.0.0.1:23115"
+idle_timeout_secs = 300
+# A realm (row of the `server` table) is online if its world server accepts a connection within this delay.
+realm_check_timeout_ms = 2000
+
+[log]
+# tracing filter; the RUST_LOG environment variable overrides it.
+level = "info"
+# Uncomment to also write logs/starcore.log (relative to this file).
+# directory = "logs"

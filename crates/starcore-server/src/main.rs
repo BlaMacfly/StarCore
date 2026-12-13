@@ -1,0 +1,212 @@
+//! `starcore`: the StarCore server executable.
+//!
+//! ```text
+//! starcore [--config starcore.toml] run                      start the enabled servers (default)
+//! starcore check                                             check the database connection and schema
+//! starcore account create <email> <password> [--role R]      create an account
+//! starcore account delete <email>                            delete an account
+//! starcore account list                                      list the accounts
+//! ```
+
+mod config;
+
+use anyhow::{Context, bail};
+use clap::{Parser, Subcommand, ValueEnum};
+use config::Config;
+use starcore_database::AuthDatabase;
+use starcore_database::schema::SchemaStatus;
+use std::path::PathBuf;
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+
+#[derive(Debug, Parser)]
+#[command(name = "starcore", version, about = "StarCore: a WildStar 16042 server core")]
+struct Cli {
+    /// Configuration file.
+    #[arg(long, short, global = true, default_value = "starcore.toml", env = "STARCORE_CONFIG")]
+    config: PathBuf,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Start the enabled servers (the default).
+    Run,
+    /// Check the database connection and schema version.
+    Check,
+    /// Manage accounts in the auth database.
+    #[command(subcommand)]
+    Account(AccountCommand),
+}
+
+#[derive(Debug, Subcommand)]
+enum AccountCommand {
+    /// Create an account (the email is the login name).
+    Create {
+        email: String,
+        password: String,
+        #[arg(long, value_enum, default_value_t = Role::Player)]
+        role: Role,
+    },
+    /// Delete an account and everything attached to it.
+    Delete { email: String },
+    /// List the accounts.
+    List,
+}
+
+/// NexusForever's RBAC roles that make sense for an account.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum Role {
+    Player = 1,
+    GameMaster = 2,
+    Administrator = 3,
+}
+
+fn role_name(id: u32) -> String {
+    match id {
+        1 => "Player".into(),
+        2 => "GameMaster".into(),
+        3 => "Administrator".into(),
+        4 => "Console".into(),
+        5 => "WebSocket".into(),
+        other => other.to_string(),
+    }
+}
+
+fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    let config = Config::load(&cli.config)?;
+    let _log_guard = init_logging(&config, matches!(cli.command, None | Some(Command::Run)))?;
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    runtime.block_on(async {
+        match cli.command.unwrap_or(Command::Run) {
+            Command::Run => run(config).await,
+            Command::Check => check(&config).await,
+            Command::Account(command) => account(&config, command).await,
+        }
+    })
+}
+
+/// Console logs, plus `starcore.log` when a directory is configured. Commands other than `run` only show warnings.
+fn init_logging(config: &Config, server: bool) -> anyhow::Result<Option<tracing_appender::non_blocking::WorkerGuard>> {
+    let level = if server { config.log.level.as_str() } else { "warn" };
+    let filter = EnvFilter::try_from_default_env().or_else(|_| EnvFilter::try_new(level)).context("log level")?;
+    let console = tracing_subscriber::fmt::layer().with_target(false);
+    let (file, guard) = match (&config.log.directory, server) {
+        (Some(directory), true) => {
+            std::fs::create_dir_all(directory).with_context(|| format!("log directory {}", directory.display()))?;
+            let (writer, guard) =
+                tracing_appender::non_blocking(tracing_appender::rolling::never(directory, "starcore.log"));
+            (Some(tracing_subscriber::fmt::layer().with_ansi(false).with_writer(writer)), Some(guard))
+        }
+        _ => (None, None),
+    };
+    tracing_subscriber::registry().with(filter).with(console).with(file).init();
+    Ok(guard)
+}
+
+async fn connect(config: &Config) -> anyhow::Result<AuthDatabase> {
+    let db = &config.database.auth;
+    AuthDatabase::connect(db)
+        .await
+        .with_context(|| format!("cannot connect to the auth database {} on {}:{}", db.name, db.host, db.port))
+}
+
+/// Connects and verifies the schema; a schema older than expected is an error.
+async fn connect_checked(config: &Config) -> anyhow::Result<AuthDatabase> {
+    let database = connect(config).await?;
+    match database.check_schema().await.context("cannot read the auth database migrations")? {
+        SchemaStatus::Expected => {}
+        SchemaStatus::Newer { latest } => {
+            tracing::warn!(%latest, "the auth database has NexusForever migrations newer than StarCore knows")
+        }
+        SchemaStatus::Missing { latest } => bail!(
+            "the auth database is not at NexusForever migration {} (latest applied: {}); run NexusForever's migrations",
+            starcore_database::schema::AUTH_MIGRATION,
+            latest.as_deref().unwrap_or("none")
+        ),
+    }
+    Ok(database)
+}
+
+async fn run(config: Config) -> anyhow::Result<()> {
+    if !config.sts.enabled && !config.auth.enabled {
+        bail!("no server is enabled in the configuration");
+    }
+    let database = connect_checked(&config).await?;
+    let shutdown = CancellationToken::new();
+    let mut servers = tokio::task::JoinSet::new();
+    if config.sts.enabled {
+        let listener = TcpListener::bind(config.sts.bind)
+            .await
+            .with_context(|| format!("cannot listen on {}", config.sts.bind))?;
+        servers.spawn(starcore_sts::serve(listener, database.clone(), config.sts.server_config(), shutdown.clone()));
+    }
+    if config.auth.enabled {
+        let listener = TcpListener::bind(config.auth.bind)
+            .await
+            .with_context(|| format!("cannot listen on {}", config.auth.bind))?;
+        servers.spawn(starcore_auth::serve(listener, database.clone(), config.auth.server_config(), shutdown.clone()));
+    }
+    tracing::info!(version = env!("CARGO_PKG_VERSION"), "StarCore started; Ctrl+C stops it");
+    tokio::signal::ctrl_c().await.context("cannot wait for Ctrl+C")?;
+    tracing::info!("stopping");
+    shutdown.cancel();
+    while servers.join_next().await.is_some() {}
+    database.pool().close().await;
+    Ok(())
+}
+
+async fn check(config: &Config) -> anyhow::Result<()> {
+    let database = connect(config).await?;
+    let db = &config.database.auth;
+    println!("Auth database {} on {}:{}: connected.", db.name, db.host, db.port);
+    match database.check_schema().await? {
+        SchemaStatus::Expected => {
+            println!("Schema: at migration {} (expected).", starcore_database::schema::AUTH_MIGRATION)
+        }
+        SchemaStatus::Newer { latest } => println!("Schema: newer than expected (latest migration {latest})."),
+        SchemaStatus::Missing { latest } => bail!(
+            "schema: migration {} missing (latest applied: {})",
+            starcore_database::schema::AUTH_MIGRATION,
+            latest.as_deref().unwrap_or("none")
+        ),
+    }
+    Ok(())
+}
+
+async fn account(config: &Config, command: AccountCommand) -> anyhow::Result<()> {
+    let database = connect_checked(config).await?;
+    match command {
+        AccountCommand::Create { email, password, role } => {
+            let email = starcore_crypto::srp6::normalise_identity(email.trim());
+            if email.is_empty() || password.is_empty() {
+                bail!("the email and the password must not be empty");
+            }
+            let (salt, verifier) = starcore_crypto::srp6::generate_salt_and_verifier(&email, &password)
+                .context("random number generator failure")?;
+            let id = database.create_account(&email, &salt, &verifier, role as u32).await?;
+            println!("Account {id} created: {email} ({role:?}).");
+        }
+        AccountCommand::Delete { email } => {
+            if !database.delete_account(email.trim()).await? {
+                bail!("no account with the email {}", email.trim());
+            }
+            println!("Account {} deleted.", email.trim());
+        }
+        AccountCommand::List => {
+            let accounts = database.list_accounts().await?;
+            for account in &accounts {
+                let created = account.created.map(|c| c.to_string()).unwrap_or_default();
+                let roles: Vec<String> = account.roles.iter().map(|&r| role_name(r)).collect();
+                println!("{:>6}  {:<40}  {:<19}  {}", account.id, account.email, created, roles.join(", "));
+            }
+            println!("{} account(s).", accounts.len());
+        }
+    }
+    Ok(())
+}

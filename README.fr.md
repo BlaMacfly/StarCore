@@ -14,9 +14,10 @@ l'émulateur de serveur WildStar écrit en C#. Il vise le client **WildStar 1.7.
 MariaDB** de NexusForever : une installation existante (comptes, personnages) continue de fonctionner, et les deux
 serveurs peuvent se relayer sur les mêmes données.
 
-> **État : début du développement.** La cryptographie est portée et vérifiée octet par octet contre NexusForever ; les
-> serveurs de connexion (STS et Auth) sont le premier jalon. StarCore ne fait pas encore tourner le monde du jeu :
-> utilisez NexusForever pour cela.
+> **État : début du développement.** Les serveurs de connexion (STS et Auth) fonctionnent : ils sont vérifiés octet par
+> octet contre NexusForever et testés de bout en bout avec un client sans interface, sur un vrai MariaDB portant le
+> schéma de NexusForever. Ils n'ont pas encore été essayés avec le vrai client du jeu. StarCore ne fait pas encore
+> tourner le monde du jeu : utilisez pour cela le WorldServer de NexusForever.
 
 ## Objectifs
 
@@ -39,7 +40,12 @@ principale du projet).
 |---|---|
 | `crates/starcore-crypto` | SRP6 (côtés serveur et client), RC4, PacketCrypt |
 | `crates/starcore-protocol` | flux de bits, trames, opcodes, messages |
-| `crates/…` | les autres crates arrivent phase par phase (base de données, STS, Auth, Monde…) |
+| `crates/starcore-database` | base auth de NexusForever (sqlx), contrôle du schéma, stockage en mémoire pour les tests |
+| `crates/starcore-sts` | serveur STS (port 6600) : connexion SRP6, jetons de jeu |
+| `crates/starcore-auth` | serveur Auth (port 23115) : contrôle du jeton, envoi vers un royaume |
+| `crates/starcore-server` | l'exécutable `starcore` : configuration, journaux, serveurs, commandes de comptes |
+| `crates/starcore-testkit` | client sans interface et MariaDB jetable pour les tests d'intégration |
+| `starcore.example.toml` | modèle de configuration |
 | `tools/reference-vectors` | programme C# qui enregistre les sorties exactes de NexusForever |
 | `vectors/` | les vecteurs de référence enregistrés |
 | `docs/` | analyse, feuille de route, notes sur le protocole et les tests |
@@ -52,6 +58,32 @@ Nécessite une chaîne Rust stable récente (édition 2024).
 cargo build --release
 cargo test
 ```
+
+Le test d'intégration de la base tourne sur un MariaDB jetable (dossier de données neuf, port éphémère). Indiquez-lui un
+dossier de binaires MariaDB (`mariadbd`, `mariadb-install-db`, `mariadb`) ; un chemin relatif part de la racine du
+dépôt :
+
+```powershell
+$env:STARCORE_TEST_MARIADB_BIN = "C:\chemin\vers\mariadb\bin"
+cargo test -p starcore-testkit --test mariadb -- --include-ignored
+```
+
+## Utilisation
+
+Copiez `starcore.example.toml` en `starcore.toml` et renseignez la connexion à la base auth de NexusForever (créée et
+migrée par NexusForever ; StarCore vérifie sa version de migration mais ne modifie jamais son schéma). Puis :
+
+```powershell
+starcore account create joueur@exemple.fr MonMotDePasse  # --role game-master|administrator
+starcore account list
+starcore check                                          # connexion à la base et version du schéma
+starcore run                                            # STS (6600) et Auth (23115) ; Ctrl+C arrête
+```
+
+Le client se dirige vers StarCore comme vers NexusForever (`/auth=` et `/sts=` sur sa ligne de commande). Le royaume où
+il est envoyé est la première ligne de la table `server` dont le serveur de monde répond : pour l'instant le
+WorldServer de NexusForever. StarCore et les serveurs STS et Auth de NexusForever ne peuvent pas écouter sur les mêmes
+ports en même temps : arrêtez ces derniers, ou désactivez l'un des serveurs de StarCore (`enabled = false`).
 
 ## Données du jeu
 

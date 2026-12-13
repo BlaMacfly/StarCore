@@ -142,7 +142,16 @@ own `.bin` tables, with the same French fallback as StarHome's patch 0002.
 
 Repository, workspace, documentation, licence, reference-vector tool, crypto ported and checked against NF.
 
-### Phase 1 — Login: STS and Auth *(first milestone)*
+### Phase 1 — Login: STS and Auth *(first milestone, in progress)*
+
+Status (2026-12-13): all the pieces below are written and tested — byte-exact replies against NF's vectors, the full
+STS → Auth chain over TCP with the test client, and every auth database query on a disposable MariaDB carrying NF's
+schema. What remains is the real-client test.
+
+Deliberate differences from NF, both closing holes rather than changing what the client sees: the STS server issues a
+game token only after a verified SRP6 proof (NF only needs `/Auth/LoginStart`, so a client could skip the password),
+and it closes a connection after 5 failed logins. The auth server checks whether a realm is online when a client logs
+in (a TCP connection with a 2-second limit) instead of polling every 15 seconds.
 
 - `starcore-crypto`: SRP6 (server side), RC4, PacketCrypt.
 - `starcore-protocol`: bit stream, frame codec, the auth messages (`ServerHello`, `ClientHelloAuth`, encrypted

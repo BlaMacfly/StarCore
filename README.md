@@ -14,8 +14,10 @@ server emulator written in C#. It targets the **WildStar 1.7.8.16042** client an
 schema unchanged**, so that an existing installation (accounts, characters) keeps working and both servers can be
 swapped on the same data.
 
-> **Status: early development.** The cryptography is ported and checked byte for byte against NexusForever; the login
-> servers (STS and Auth) are the first milestone. StarCore cannot run the game world yet: use NexusForever for that.
+> **Status: early development.** The login servers (STS and Auth) work: they are checked byte for byte against
+> NexusForever and tested end to end with a headless client, on a real MariaDB carrying NexusForever's schema. They
+> have not yet been tried with the real game client. StarCore cannot run the game world yet: use NexusForever's
+> WorldServer for that.
 
 ## Goals
 
@@ -36,7 +38,12 @@ The plan, phase by phase, is in [`docs/roadmap.md`](docs/roadmap.md); the study 
 |---|---|
 | `crates/starcore-crypto` | SRP6 (server and client side), RC4, PacketCrypt |
 | `crates/starcore-protocol` | bit stream, frames, opcodes, messages |
-| `crates/…` | further crates are added phase by phase (database, STS, Auth, World…) |
+| `crates/starcore-database` | NexusForever's auth database (sqlx), schema check, in-memory store for tests |
+| `crates/starcore-sts` | STS server (port 6600): SRP6 login, game tokens |
+| `crates/starcore-auth` | Auth server (port 23115): game token check, realm hand-off |
+| `crates/starcore-server` | the `starcore` executable: configuration, logs, servers, account commands |
+| `crates/starcore-testkit` | headless client and disposable MariaDB for integration tests |
+| `starcore.example.toml` | configuration template |
 | `tools/reference-vectors` | C# program recording NexusForever's exact outputs |
 | `vectors/` | the recorded reference vectors |
 | `docs/` | analysis, roadmap, protocol and testing notes |
@@ -49,6 +56,32 @@ Requires a recent stable Rust toolchain (edition 2024).
 cargo build --release
 cargo test
 ```
+
+The database integration test runs on a throwaway MariaDB (fresh data directory, ephemeral port). Point it at a
+folder of MariaDB binaries (`mariadbd`, `mariadb-install-db`, `mariadb`); a relative path starts at the repository
+root:
+
+```powershell
+$env:STARCORE_TEST_MARIADB_BIN = "C:\path\to\mariadb\bin"
+cargo test -p starcore-testkit --test mariadb -- --include-ignored
+```
+
+## Running
+
+Copy `starcore.example.toml` to `starcore.toml` and set the connection to NexusForever's auth database (created and
+migrated by NexusForever; StarCore checks its migration version but never changes its schema). Then:
+
+```powershell
+starcore account create player@example.com MyPassword   # --role game-master|administrator
+starcore account list
+starcore check                                          # database connection and schema version
+starcore run                                            # STS (6600) and Auth (23115); Ctrl+C stops
+```
+
+The client is pointed at StarCore as at NexusForever (`/auth=` and `/sts=` on its command line). The realm it is sent
+to is the first row of the `server` table whose world server answers: NexusForever's WorldServer for now. StarCore and
+NexusForever's own STS and Auth servers cannot listen on the same ports at the same time: stop those, or disable one of
+StarCore's servers (`enabled = false`).
 
 ## Game data
 
