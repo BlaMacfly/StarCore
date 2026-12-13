@@ -1,0 +1,22 @@
+[package]
+name = "starcore-protocol"
+description = "WildStar 16042 game protocol: bit stream, frames, opcodes and messages"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+bytes.workspace = true
+hex.workspace = true
+starcore-crypto.workspace = true
+thiserror.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true
