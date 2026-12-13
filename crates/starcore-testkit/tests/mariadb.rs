@@ -354,6 +354,15 @@ async fn world_database_and_character_list_on_mariadb() {
     assert_eq!(counts, (1, 4, 2, 1, 1, 1));
     assert_eq!(characters.max_ids().await.unwrap(), (41, 4));
 
+    // Everything needed to enter the world, read back as written.
+    character_sql("INSERT INTO character_currency VALUES (41, 1, 250), (41, 3, 7);");
+    let details = characters.character_details(id, 41).await.unwrap().unwrap();
+    assert_eq!(details.character, new);
+    assert_eq!(details.currencies, [(1, 250), (3, 7)]);
+    assert_eq!((details.active_costume_index, details.rotation, details.world_zone_id), (-1, [0.0; 3], 0));
+    assert_eq!(characters.character_details(id + 1, 41).await.unwrap(), None, "another account's");
+    assert_eq!(characters.character_details(id, 30).await.unwrap(), None, "deleted");
+
     // Account currencies are spent only when there is enough.
     assert!(auth.spend_currency(id, 11, 3).await.unwrap());
     assert!(!auth.spend_currency(id, 11, 3).await.unwrap());

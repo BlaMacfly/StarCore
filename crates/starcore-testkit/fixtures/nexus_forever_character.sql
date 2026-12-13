@@ -133,6 +133,14 @@ CREATE TABLE `character_action_set_shortcut` (
     ON DELETE CASCADE
 );
 
+CREATE TABLE `character_currency` (
+  `id` bigint(20) unsigned NOT NULL DEFAULT 0,
+  `currencyId` tinyint(4) unsigned NOT NULL DEFAULT 0,
+  `amount` bigint(20) unsigned NOT NULL DEFAULT 0,
+  PRIMARY KEY (`id`, `currencyId`),
+  CONSTRAINT `FK__character_currency_id__character_id` FOREIGN KEY (`id`) REFERENCES `character` (`id`) ON DELETE CASCADE
+);
+
 CREATE TABLE `character_mail` (
   `id` bigint(20) unsigned NOT NULL DEFAULT 0,
   `createTime` datetime NOT NULL DEFAULT current_timestamp(),

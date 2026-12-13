@@ -1,8 +1,8 @@
 //! In-memory stores, for tests and for running the servers without a database.
 
 use crate::model::{
-    Account, AccountData, CharacterSummary, DeletionBlockers, EquippedItem, NewCharacter, Realm, RealmMessageRow,
-    StartLocation, Suspension,
+    Account, AccountData, CharacterDetails, CharacterSummary, DeletionBlockers, EquippedItem, NewCharacter, Realm,
+    RealmMessageRow, StartLocation, Suspension,
 };
 use crate::rbac::{self, RoleDefinition, effective_permissions, permission, role};
 use crate::{AuthStore, CharacterStore, DbError};
@@ -352,6 +352,17 @@ fn summary(c: &NewCharacter) -> CharacterSummary {
 }
 
 impl CharacterStore for MemoryCharacterStore {
+    /// Characters written by `create_character` only, with the row defaults of NexusForever's schema.
+    async fn character_details(&self, account_id: u32, character_id: u64) -> Result<Option<CharacterDetails>, DbError> {
+        let state = self.state();
+        let deleted = state.characters.iter().any(|(c, time)| c.id == character_id && time.is_some());
+        let Some(character) = state.created.get(&character_id).filter(|c| c.account_id == account_id && !deleted)
+        else {
+            return Ok(None);
+        };
+        Ok(Some(CharacterDetails { character: character.clone(), active_costume_index: -1, ..Default::default() }))
+    }
+
     async fn characters(&self, account_id: u32) -> Result<Vec<CharacterSummary>, DbError> {
         let mut characters: Vec<CharacterSummary> = self
             .state()

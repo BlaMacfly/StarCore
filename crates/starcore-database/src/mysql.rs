@@ -1,8 +1,8 @@
 //! MariaDB implementations, on NexusForever's `nexus_forever_auth` and `nexus_forever_character` schemas.
 
 use crate::model::{
-    Account, AccountData, AccountSummary, CharacterSummary, DeletionBlockers, EquippedItem, NewCharacter, Realm,
-    RealmMessageRow, StartLocation, Suspension,
+    Account, AccountData, AccountSummary, ActionShortcut, CharacterDetails, CharacterSummary, DeletionBlockers,
+    EquippedItem, NewCharacter, NewItem, Realm, RealmMessageRow, StartLocation, Suspension,
 };
 use crate::rbac::{RoleDefinition, effective_permissions};
 use crate::schema::{self, SchemaStatus};
@@ -336,7 +336,162 @@ macro_rules! of_account_characters {
 
 type CharacterRow = (u64, u32, String, u8, u8, u8, u8, u16, u32, u16, u16, f32, f32, f32, i8, Option<NaiveDateTime>);
 
+/// The `character` columns loaded to enter the world.
+#[derive(sqlx::FromRow)]
+#[sqlx(rename_all = "camelCase")]
+struct DetailsRow {
+    name: Option<String>,
+    race: u8,
+    sex: u8,
+    class: u8,
+    faction_id: u16,
+    level: u8,
+    active_path: u32,
+    active_spec: u8,
+    innate_index: u8,
+    active_costume_index: i8,
+    input_key_set: i8,
+    flags: u32,
+    title: u16,
+    total_xp: u32,
+    rest_bonus_xp: u32,
+    location_x: f32,
+    location_y: f32,
+    location_z: f32,
+    rotation_x: f32,
+    rotation_y: f32,
+    rotation_z: f32,
+    world_id: u16,
+    world_zone_id: u16,
+    time_played_total: u32,
+    time_played_level: u32,
+}
+
 impl CharacterStore for CharacterDatabase {
+    async fn character_details(&self, account_id: u32, character_id: u64) -> Result<Option<CharacterDetails>, DbError> {
+        let row: Option<DetailsRow> = sqlx::query_as(
+            "SELECT name, race, sex, class, factionId, level, activePath, activeSpec, innateIndex, activeCostumeIndex, \
+             inputKeySet, flags, title, totalXp, restBonusXp, locationX, locationY, locationZ, rotationX, rotationY, \
+             rotationZ, worldId, worldZoneId, timePlayedTotal, timePlayedLevel \
+             FROM `character` WHERE id = ? AND accountId = ? AND deleteTime IS NULL",
+        )
+        .bind(character_id)
+        .bind(account_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else { return Ok(None) };
+        let id = character_id;
+        let paths: Vec<(u8, u8)> =
+            sqlx::query_as("SELECT path, unlocked FROM character_path WHERE id = ? ORDER BY path")
+                .bind(id)
+                .fetch_all(&self.pool)
+                .await?;
+        let customisations: Vec<(u32, u32)> =
+            sqlx::query_as("SELECT label, value FROM character_customisation WHERE id = ? ORDER BY label")
+                .bind(id)
+                .fetch_all(&self.pool)
+                .await?;
+        let appearance: Vec<(u8, u16)> =
+            sqlx::query_as("SELECT slot, displayId FROM character_appearance WHERE id = ? ORDER BY slot")
+                .bind(id)
+                .fetch_all(&self.pool)
+                .await?;
+        let bones: Vec<(f32,)> = sqlx::query_as("SELECT bone FROM character_bone WHERE id = ? ORDER BY boneIndex")
+            .bind(id)
+            .fetch_all(&self.pool)
+            .await?;
+        let spells: Vec<(u32, u8)> =
+            sqlx::query_as("SELECT spell4BaseId, tier FROM character_spell WHERE id = ? ORDER BY spell4BaseId")
+                .bind(id)
+                .fetch_all(&self.pool)
+                .await?;
+        let shortcuts: Vec<(u8, u16, u8, u32, u8)> = sqlx::query_as(
+            "SELECT specIndex, location, shortcutType, objectId, tier FROM character_action_set_shortcut \
+             WHERE id = ? ORDER BY specIndex, location",
+        )
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await?;
+        let stats: Vec<(u8, f32)> =
+            sqlx::query_as("SELECT stat, value FROM character_stats WHERE id = ? ORDER BY stat")
+                .bind(id)
+                .fetch_all(&self.pool)
+                .await?;
+        /// id, itemId, location, bagIndex, stackCount, charges, durability, expirationTimeLeft
+        type ItemRow = (u64, u32, u16, u32, u32, u32, f32, u32);
+        let items: Vec<ItemRow> = sqlx::query_as(
+            "SELECT id, itemId, location, bagIndex, stackCount, charges, durability, expirationTimeLeft FROM item \
+             WHERE ownerId = ? ORDER BY location, bagIndex",
+        )
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await?;
+        let currencies: Vec<(u8, u64)> =
+            sqlx::query_as("SELECT currencyId, amount FROM character_currency WHERE id = ? ORDER BY currencyId")
+                .bind(id)
+                .fetch_all(&self.pool)
+                .await?;
+        let active_path = row.active_path;
+        Ok(Some(CharacterDetails {
+            character: NewCharacter {
+                id,
+                account_id,
+                name: row.name.unwrap_or_default(),
+                race: row.race,
+                sex: row.sex,
+                class: row.class,
+                faction_id: row.faction_id,
+                active_path: u8::try_from(active_path)
+                    .map_err(|_| DbError::Integrity(format!("character {id}: active path {active_path}")))?,
+                total_xp: row.total_xp,
+                world_id: row.world_id,
+                location: [row.location_x, row.location_y, row.location_z],
+                paths: paths.into_iter().map(|(path, unlocked)| (path, unlocked != 0)).collect(),
+                customisations,
+                appearance,
+                bones: bones.into_iter().map(|(b,)| b).collect(),
+                spells,
+                shortcuts: shortcuts
+                    .into_iter()
+                    .map(|(spec_index, location, shortcut_type, object_id, tier)| ActionShortcut {
+                        spec_index,
+                        location,
+                        shortcut_type,
+                        object_id,
+                        tier,
+                    })
+                    .collect(),
+                stats,
+                items: items
+                    .into_iter()
+                    .map(|(id, item_id, location, bag_index, stack_count, charges, durability, expiration)| NewItem {
+                        id,
+                        item_id,
+                        location,
+                        bag_index,
+                        stack_count,
+                        charges,
+                        durability,
+                        expiration_time_left: expiration,
+                    })
+                    .collect(),
+            },
+            level: row.level,
+            title: row.title,
+            flags: row.flags,
+            rest_bonus_xp: row.rest_bonus_xp,
+            active_spec: row.active_spec,
+            active_costume_index: row.active_costume_index,
+            innate_index: row.innate_index,
+            input_key_set: row.input_key_set,
+            rotation: [row.rotation_x, row.rotation_y, row.rotation_z],
+            world_zone_id: row.world_zone_id,
+            time_played_total: row.time_played_total,
+            time_played_level: row.time_played_level,
+            currencies,
+        }))
+    }
+
     async fn characters(&self, account_id: u32) -> Result<Vec<CharacterSummary>, DbError> {
         // NexusForever lists `character` rows by account and keeps those without deleteTime; its AccountId index
         // returns them by id.

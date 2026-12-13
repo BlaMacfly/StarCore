@@ -18,8 +18,8 @@ pub mod schema;
 pub use config::DatabaseConfig;
 pub use memory::{MemoryAuthStore, MemoryCharacterStore};
 pub use model::{
-    Account, AccountData, AccountSummary, ActionShortcut, CharacterSummary, DeletionBlockers, EquippedItem,
-    NewCharacter, NewItem, Realm, RealmMessageRow, StartLocation, Suspension,
+    Account, AccountData, AccountSummary, ActionShortcut, CharacterDetails, CharacterSummary, DeletionBlockers,
+    EquippedItem, NewCharacter, NewItem, Realm, RealmMessageRow, StartLocation, Suspension,
 };
 pub use mysql::{AuthDatabase, CharacterDatabase};
 
@@ -111,6 +111,13 @@ pub trait AuthStore: Clone + Send + Sync + 'static {
 
 /// What the world server needs from the character database (`nexus_forever_character`).
 pub trait CharacterStore: Clone + Send + Sync + 'static {
+    /// One of the account's characters (not deleted), with everything needed to enter the world.
+    fn character_details(
+        &self,
+        account_id: u32,
+        character_id: u64,
+    ) -> impl Future<Output = Result<Option<CharacterDetails>, DbError>> + Send;
+
     /// The account's characters that are not deleted, by id.
     fn characters(&self, account_id: u32) -> impl Future<Output = Result<Vec<CharacterSummary>, DbError>> + Send;
 

@@ -186,6 +186,29 @@ pub struct NewCharacter {
     pub items: Vec<NewItem>,
 }
 
+/// A character as the world server loads it to enter the game: its `character` row and the rows attached to it
+/// (`Player.Initialise` reads them from NexusForever's `CharacterModel`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CharacterDetails {
+    /// The row and the attached rows that characters are created with (paths, customisation, appearance, bones,
+    /// spells, action set, stats, items of every location).
+    pub character: NewCharacter,
+    pub level: u8,
+    pub title: u16,
+    pub flags: u32,
+    pub rest_bonus_xp: u32,
+    pub active_spec: u8,
+    pub active_costume_index: i8,
+    pub innate_index: u8,
+    pub input_key_set: i8,
+    pub rotation: [f32; 3],
+    pub world_zone_id: u16,
+    pub time_played_total: u32,
+    pub time_played_level: u32,
+    /// `character_currency`: (currency id, amount), by currency id.
+    pub currencies: Vec<(u8, u64)>,
+}
+
 /// What keeps a character from being deleted (NexusForever's `CharacterDeleteHandler`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DeletionBlockers {
