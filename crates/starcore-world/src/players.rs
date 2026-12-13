@@ -429,6 +429,22 @@ impl Players {
         }
     }
 
+    /// A player's entity changed (looks, properties, health): those who come to see it get the new one, and those who
+    /// see it now get `messages` (`WorldEntity.EnqueueToVisible`, without the player itself).
+    pub fn update(&self, guid: u32, entity: ServerEntityCreate, messages: Vec<Vec<u8>>) {
+        let mut state = self.state();
+        let Some(me) = state.players.get_mut(&guid) else { return };
+        me.entity = entity;
+        let viewers: Vec<u32> = me.visible.iter().copied().collect();
+        for message in messages.into_iter().map(shared) {
+            for other in &viewers {
+                if let Some(player) = state.players.get_mut(other) {
+                    player.send(&message);
+                }
+            }
+        }
+    }
+
     /// Where a player is: its world and movement.
     pub fn position(&self, guid: u32) -> Option<(u16, Movement)> {
         self.state().players.get(&guid).map(|p| (p.world_id, p.movement.clone()))

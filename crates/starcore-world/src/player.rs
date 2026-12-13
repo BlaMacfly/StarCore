@@ -3,14 +3,17 @@
 //!
 //! Not loaded yet, and sent empty as for a new character: titles, costumes, quests, achievements, mail, datacubes,
 //! explored zone maps, reputations, pets, amps, cooldowns, guilds, character entitlements and the supply satchel.
-//! Equipped items do not add their stats to the properties yet. StarCore writes none of these, so nothing is lost
-//! when a character played with NexusForever enters the game with StarCore.
+//! StarCore writes none of these, so nothing is lost when a character played with NexusForever enters the game with
+//! StarCore. The items are in an [`Inventory`]; equipped ones add their properties (`Player.AddItemProperty`) and looks.
 
 use crate::account::WorldAccount;
 use crate::character_create::Ids;
 use crate::game_data::GameData;
+use crate::inventory::{Inventory, network_item};
+use crate::items::item_properties;
+use crate::net_dictionary::NetDictionary;
 use chrono::{DateTime, Utc};
-use starcore_database::{BaseProperty, CharacterDetails, NewItem};
+use starcore_database::{BaseProperty, CharacterDetails};
 use starcore_protocol::ServerMessage;
 use starcore_protocol::message::inner_packet;
 use starcore_protocol::messages::entity::{
@@ -26,11 +29,13 @@ use starcore_protocol::messages::player::{
     ServerPremiumRewards, ServerQuestInit, ServerResurrectionState, ServerStanceChanged, ServerTimeOfDay, ServerTitles,
 };
 use starcore_protocol::messages::world::{AccountCurrency, ItemVisual};
+use std::collections::HashMap;
 
-/// `InventoryLocation.Equipped`.
-pub const LOCATION_EQUIPPED: u16 = 0;
 /// `InventoryLocation.Ability`: the spells of the ability book, as items the client keeps (never saved).
 pub const LOCATION_ABILITY: u16 = 4;
+/// `Inventory.IsVisualItemSlot`: the equipped slots that show (chest, legs, head, shoulder, feet, hands and primary
+/// weapon).
+pub(crate) const VISUAL_BAG_INDEXES: [u32; 7] = [0, 1, 2, 3, 4, 5, 16];
 /// NexusForever's (and retail's) location of an empty action bar slot.
 const LOCATION_EMPTY_ACTION: u16 = 300;
 /// `ItemUpdateReason.NoReason`.
@@ -118,8 +123,14 @@ pub struct PlayerState {
     /// The `Level` stat (the `level` column when there is none).
     pub level: u32,
     stats: Vec<Stat>,
+    /// Every property's base value and value (base plus what the equipped items add).
     pub properties: Vec<PropertyValue>,
-    pub visuals: Vec<ItemVisual>,
+    /// The looks of the equipped items and of the appearance, by `ItemSlot` (NexusForever's `itemVisuals`).
+    pub visuals: NetDictionary<u8, ItemVisual>,
+    pub inventory: Inventory,
+    /// `Player.itemProperties`: what equipped items add to a property, by the `ItemSlot` they are equipped as (an item
+    /// takes the place of another of the same slot).
+    item_properties: HashMap<u8, NetDictionary<u32, f32>>,
     /// Known spells as (`Spell4Base` id, tier): the saved ones, then those of the class and level
     /// (`SpellManager.GrantSpells`, which NexusForever also runs at each login).
     pub spells: Vec<(u32, u8)>,
@@ -144,6 +155,7 @@ impl PlayerState {
             stats.iter().find(|s| s.stat == stat::LEVEL).map_or(u32::from(details.level), |s| s.value as u32).max(1);
         let class = u32::from(details.character.class);
         let mut properties = default_properties(game, level);
+        let inventory = Inventory::load(game, &details.character.items);
         // `Player.SetBaseCharacterProperties`: the rows for every player, then those of the class.
         for row in base_properties
             .iter()
@@ -153,17 +165,7 @@ impl PlayerState {
             let value = if row.mod_type == 3 { row.value * level as f32 } else { row.value };
             set_base_property(&mut properties, row.property as u8, value);
         }
-        // `DependantStatBalance`: health and shield no higher than their maximum.
-        let property = |id| properties.iter().find(|p| p.property == id).map(|p| p.value);
-        for (stat_id, max) in [(stat::HEALTH, PROPERTY_BASE_HEALTH), (stat::SHIELD, PROPERTY_SHIELD_CAPACITY_MAX)] {
-            if let (Some(max), Some(stat)) = (property(max), stats.iter_mut().find(|s| s.stat == stat_id))
-                && max < stat.value
-            {
-                stat.value = max.trunc();
-            }
-        }
 
-        let visuals = visuals(game, &details);
         let spells = known_spells(game, &details, level);
         let ability_items = spells
             .iter()
@@ -176,7 +178,124 @@ impl PlayerState {
                 ..Default::default()
             })
             .collect();
-        Self { details, level, stats, properties, visuals, spells, ability_items }
+        let mut player = Self {
+            details,
+            level,
+            stats,
+            properties,
+            visuals: NetDictionary::new(),
+            inventory,
+            item_properties: HashMap::new(),
+            spells,
+            ability_items,
+        };
+        // `Inventory`'s constructor: the equipped items, by id, add their properties and looks.
+        let equipped: Vec<(u32, u32)> =
+            player.inventory.equipped_by_id().iter().map(|item| (item.bag_index, item.item_id)).collect();
+        for (bag_index, item_id) in equipped {
+            player.equip_properties(game, item_id);
+            player.show_item(game, bag_index, item_id);
+        }
+        // `AppearanceManager`: the appearance of the character screen takes over a slot both have.
+        for &(slot, display_id) in &player.details.character.appearance.clone() {
+            player.visuals.insert(slot, ItemVisual { slot, display_id, ..Default::default() });
+        }
+        // `DependantStatBalance`: health and shield no higher than their maximum.
+        for (stat_id, max) in [(stat::HEALTH, PROPERTY_BASE_HEALTH), (stat::SHIELD, PROPERTY_SHIELD_CAPACITY_MAX)] {
+            if let (Some(max), Some(stat)) = (player.property(max), player.stats.iter_mut().find(|s| s.stat == stat_id))
+                && max < stat.value
+            {
+                stat.value = max.trunc();
+            }
+        }
+        player
+    }
+
+    /// A property's current value.
+    pub fn property(&self, property: u8) -> Option<f32> {
+        self.properties.iter().find(|p| p.property == property).map(|p| p.value)
+    }
+
+    /// A stat's value.
+    pub fn stat(&self, stat: u8) -> Option<f32> {
+        self.stats.iter().find(|s| s.stat == stat).map(|s| s.value)
+    }
+
+    pub(crate) fn set_stat_value(&mut self, stat: u8, value: f32) {
+        if let Some(existing) = self.stats.iter_mut().find(|s| s.stat == stat) {
+            existing.value = value;
+        }
+    }
+
+    /// `WorldEntity.CalculateProperty`: the base value plus what the equipped items add (a property no item had
+    /// before is created at its default, as `GetProperty` does). Returns the new value.
+    pub(crate) fn recalculate(&mut self, game: &GameData, property: u8) -> f32 {
+        let index = match self.properties.iter().position(|p| p.property == property) {
+            Some(index) => index,
+            None => {
+                let value = default_property(game, u32::from(property), self.level);
+                self.properties.push(PropertyValue { property, base_value: value, value });
+                self.properties.len() - 1
+            }
+        };
+        let mut value = self.properties[index].base_value;
+        if let Some(by_slot) = self.item_properties.get(&property) {
+            for added in by_slot.values() {
+                value += added;
+            }
+        }
+        self.properties[index].value = value;
+        value
+    }
+
+    /// `Inventory.ApplyProperties`: an equipped item's properties, recalculated one by one. Returns them in order.
+    pub(crate) fn equip_properties(&mut self, game: &GameData, item_id: u32) -> Vec<(u8, f32)> {
+        let Some(slot) = game.items.get(&item_id).and_then(|item| game.slot_entry(item)) else { return Vec::new() };
+        item_properties(game, item_id)
+            .into_iter()
+            .map(|(property, value)| {
+                self.item_properties.entry(property).or_default().insert(slot, value);
+                (property, self.recalculate(game, property))
+            })
+            .collect()
+    }
+
+    /// `Inventory.RemoveProperties`: what the item's slot added goes. Returns the properties recalculated, in order.
+    pub(crate) fn unequip_properties(&mut self, game: &GameData, item_id: u32) -> Vec<(u8, f32)> {
+        let Some(slot) = game.items.get(&item_id).and_then(|item| game.slot_entry(item)) else { return Vec::new() };
+        item_properties(game, item_id)
+            .into_iter()
+            .map(|(property, _)| {
+                if let Some(by_slot) = self.item_properties.get_mut(&property) {
+                    by_slot.remove(&slot);
+                }
+                (property, self.recalculate(game, property))
+            })
+            .collect()
+    }
+
+    /// `Player.AddVisual` for an item in a visible equipped slot. Returns whether the looks changed.
+    pub(crate) fn show_item(&mut self, game: &GameData, bag_index: u32, item_id: u32) -> bool {
+        if !VISUAL_BAG_INDEXES.contains(&bag_index) {
+            return false;
+        }
+        // NexusForever throws for an item without a look; StarCore leaves the slot as it is.
+        let (Some(slot), Some(display_id)) = (game.item_slot(item_id), game.item_display_id(item_id)) else {
+            return false;
+        };
+        let slot = slot as u8;
+        self.visuals.insert(slot, ItemVisual { slot, display_id, ..Default::default() });
+        true
+    }
+
+    /// `Player.RemoveVisual` for an item leaving a visible equipped slot. Returns whether the looks changed.
+    pub(crate) fn hide_item(&mut self, game: &GameData, bag_index: u32, item_id: u32) -> bool {
+        if !VISUAL_BAG_INDEXES.contains(&bag_index) {
+            return false;
+        }
+        let Some(slot) = game.item_slot(item_id) else { return false };
+        self.visuals.remove(&(slot as u8));
+        true
     }
 
     pub fn character_id(&self) -> u64 {
@@ -205,7 +324,7 @@ impl PlayerState {
             }),
             stats: self.stats.iter().map(Stat::build).collect(),
             properties: self.properties.clone(),
-            visible_items: self.visuals.clone(),
+            visible_items: self.visuals.values().cloned().collect(),
             faction1: character.faction_id,
             faction2: character.faction_id,
             ..Default::default()
@@ -267,37 +386,6 @@ fn default_properties(game: &GameData, level: u32) -> Vec<PropertyValue> {
             PropertyValue { property: property as u8, base_value: value, value }
         })
         .collect()
-}
-
-/// What the character looks like: equipped items in visible slots (`Inventory.AddItem`), then the appearance of the
-/// character screen (`AppearanceManager`), which takes over a slot both have.
-fn visuals(game: &GameData, details: &CharacterDetails) -> Vec<ItemVisual> {
-    // `Inventory.IsVisualItemSlot`: chest, legs, head, shoulder, feet, hands and primary weapon.
-    const VISUAL_BAG_INDEXES: [u32; 7] = [0, 1, 2, 3, 4, 5, 16];
-    let mut visuals: Vec<ItemVisual> = Vec::new();
-    let mut set = |slot: u8, display_id: u16| {
-        let visual = ItemVisual { slot, display_id, ..Default::default() };
-        match visuals.iter_mut().find(|v| v.slot == slot) {
-            Some(existing) => *existing = visual,
-            None => visuals.push(visual),
-        }
-    };
-    let mut equipped: Vec<&NewItem> = details
-        .character
-        .items
-        .iter()
-        .filter(|i| i.location == LOCATION_EQUIPPED && VISUAL_BAG_INDEXES.contains(&i.bag_index))
-        .collect();
-    equipped.sort_by_key(|i| i.id);
-    for item in equipped {
-        if let (Some(slot), Some(display_id)) = (game.item_slot(item.item_id), game.item_display_id(item.item_id)) {
-            set(slot as u8, display_id);
-        }
-    }
-    for &(slot, display_id) in &details.character.appearance {
-        set(slot, display_id);
-    }
-    visuals
 }
 
 /// The saved spells, then `SpellManager.GrantSpells`: the class's spells up to the level (those with a prerequisite
@@ -405,22 +493,10 @@ pub fn entry_messages(
             *slot = amount;
         }
     }
-    let inventory = character
-        .items
-        .iter()
-        .filter(|i| i.location != LOCATION_ABILITY)
-        .map(|i| InventoryItem {
-            item: Item {
-                guid: i.id,
-                item2_id: i.item_id,
-                location: ItemLocation { location: i.location, bag_index: i.bag_index },
-                stack_count: i.stack_count,
-                charges: i.charges,
-                durability: i.durability,
-                ..Default::default()
-            },
-            reason: ITEM_NO_REASON,
-        })
+    let inventory = player
+        .inventory
+        .items()
+        .map(|item| InventoryItem { item: network_item(item), reason: ITEM_NO_REASON })
         .collect();
     out.push(packet(&ServerPlayerCreate {
         inventory,
@@ -552,10 +628,11 @@ mod tests {
 
     fn game() -> GameData {
         let mut game = GameData::default();
-        game.unit_properties.insert(0, UnitProperty { default_value: 5.0, flags: 0 });
-        game.unit_properties.insert(7, UnitProperty { default_value: 100.0, flags: 0 });
-        game.unit_properties.insert(8, UnitProperty { default_value: 3.5, flags: UNIT_PROPERTY_STATIC });
-        game.unit_properties.insert(100, UnitProperty { default_value: 1.0, flags: 0 });
+        game.unit_properties.insert(0, UnitProperty { default_value: 5.0, flags: 0, ..Default::default() });
+        game.unit_properties.insert(7, UnitProperty { default_value: 100.0, flags: 0, ..Default::default() });
+        game.unit_properties
+            .insert(8, UnitProperty { default_value: 3.5, flags: UNIT_PROPERTY_STATIC, ..Default::default() });
+        game.unit_properties.insert(100, UnitProperty { default_value: 1.0, flags: 0, ..Default::default() });
         let mut row = |level: u32, value: f32| {
             let mut values = vec![0.0; 100];
             values[0] = value;

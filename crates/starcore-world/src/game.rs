@@ -1,23 +1,27 @@
 //! A character in the game: entering it (`ClientCharacterSelect`), what its client sends while there (movement,
-//! chat, commands, logout), and leaving it, which saves where it is.
+//! chat, commands, inventory, logout), and leaving it, which saves where it is.
 //!
 //! StarCore saves a character when it leaves the game (logout, disconnection, server stop): position, rotation,
-//! world and zone, play time, `isOnline` and `lastOnline`. NexusForever also saves every few minutes.
+//! world and zone, play time, items, `isOnline` and `lastOnline`. NexusForever also saves every few minutes.
 
+use crate::equipment::Outcome;
 use crate::game_data::GameData;
+use crate::inventory::{Creation, location};
 use crate::player::{PlayerState, entry_messages, packet};
 use crate::players::{Arrival, LOCAL_CHAT_RANGE, Movement};
 use crate::session::{Connection, Session, SessionError, World};
 use chrono::Utc;
-use starcore_command::Context as CommandContext;
+use starcore_command::{Action, Context as CommandContext, Output};
 use starcore_database::rbac::permission;
 use starcore_database::{AuthStore, CharacterPosition, CharacterStore, DbError, LogoutSave};
+use starcore_locale::tr;
 use starcore_protocol::Opcode;
 use starcore_protocol::message::Packet;
 use starcore_protocol::messages::chat::{
     Channel, ChatFormat, ChatFormatModel, ClientChat, ServerChat, ServerChatAccept, ServerChatResult,
 };
 use starcore_protocol::messages::entity::ClientEntityCommand;
+use starcore_protocol::messages::item::{ClientItemDelete, ClientItemMove, ClientItemSplit, reason};
 use starcore_protocol::messages::player::{
     ClientEnteredWorld, ClientLogoutRequest, ServerLogout, ServerLogoutUpdate, ServerPlayerEnteredWorld,
 };
@@ -156,14 +160,16 @@ where
                     })
                     .await?;
                 if let Some(commands) = &world.commands {
-                    let context =
-                        CommandContext {
+                    let context = CommandContext {
                         permissions: &account.data.permissions,
                         language: world.config.language,
                         player: true,
                     };
-                    let output = commands.execute(context, line).await;
+                    let mut output = commands.execute(context, line).await;
                     tracing::info!(account = account.id, command = %output.path, "command typed in the game");
+                    for action in std::mem::take(&mut output.actions) {
+                        command_action(connection, world, in_game, action, &mut output).await?;
+                    }
                     for line in &output.lines {
                         let from = if line.error { "Error" } else { "" };
                         for text in line.text.trim().lines() {
@@ -174,6 +180,28 @@ where
                 return Ok(());
             }
             local_chat(connection, world, account.is_game_master(), in_game, chat).await?;
+        }
+        Some(Opcode::ClientItemMove) => {
+            let (request, _) = packet.decode::<ClientItemMove>()?;
+            let outcome = in_game.player.move_item(&world.game, guid, request.from, request.to);
+            deliver(connection, world, in_game, outcome).await?;
+        }
+        Some(Opcode::ClientItemSplit) => {
+            let (request, _) = packet.decode::<ClientItemSplit>()?;
+            let outcome = in_game.player.split_item(
+                &world.game,
+                &world.ids,
+                guid,
+                request.item_guid,
+                request.location,
+                request.count,
+            );
+            deliver(connection, world, in_game, outcome).await?;
+        }
+        Some(Opcode::ClientItemDelete) => {
+            let (request, _) = packet.decode::<ClientItemDelete>()?;
+            let outcome = in_game.player.delete_item(&world.game, guid, request.from);
+            deliver(connection, world, in_game, outcome).await?;
         }
         Some(Opcode::ClientLogoutRequest) => {
             let (request, _) = packet.decode::<ClientLogoutRequest>()?;
@@ -207,6 +235,56 @@ where
             }
         }
         _ => tracing::debug!(opcode = format_args!("0x{:04X}", packet.opcode), "ignoring packet in game"),
+    }
+    Ok(())
+}
+
+/// Carries out what a command asked for the player who typed it.
+async fn command_action<S, A, C>(
+    connection: &mut Connection<S>,
+    world: &World<A, C>,
+    in_game: &mut InGame,
+    action: Action,
+    output: &mut Output,
+) -> Result<(), SessionError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    A: AuthStore,
+    C: CharacterStore,
+{
+    match action {
+        Action::ItemAdd { item_id, quantity, charges } => {
+            // NexusForever throws for an unknown item: the command fails.
+            if !world.game.items.contains_key(&item_id) {
+                output.error(tr!(output.language, "item-unknown"));
+                return Ok(());
+            }
+            let creation =
+                Creation { bag: location::INVENTORY, item_id, count: quantity, charges, reason: reason::CHEAT };
+            let outcome = in_game.player.create_item(&world.game, &world.ids, in_game.guid, creation);
+            tracing::info!(character = in_game.player.details.character.id, item_id, quantity, "item added by command");
+            deliver(connection, world, in_game, outcome).await
+        }
+    }
+}
+
+/// Sends what an inventory operation sends: to the client, then to those who see the player, who also get its new
+/// entity when they see it next.
+async fn deliver<S, A, C>(
+    connection: &mut Connection<S>,
+    world: &World<A, C>,
+    in_game: &InGame,
+    outcome: Outcome,
+) -> Result<(), SessionError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    A: AuthStore,
+    C: CharacterStore,
+{
+    connection.send_packets(&outcome.to_self).await?;
+    if outcome.entity_changed || !outcome.to_others.is_empty() {
+        let entity = in_game.player.entity(0, world.config.realm_id);
+        world.players.update(in_game.guid, entity, outcome.to_others);
     }
     Ok(())
 }
@@ -269,7 +347,7 @@ fn local_formats(player: &PlayerState, formats: Vec<ChatFormat>) -> Vec<ChatForm
         .filter_map(|ChatFormat { start_index, stop_index, model }| {
             let model = match model {
                 ChatFormatModel::ItemGuid { item_guid } => {
-                    let item = player.details.character.items.iter().find(|i| i.id == item_guid)?;
+                    let item = player.inventory.find(item_guid)?;
                     ChatFormatModel::ItemId { item2_id: item.item_id }
                 }
                 model => model,
@@ -287,12 +365,16 @@ where
 {
     let Some((world_id, movement)) = world.players.leave(in_game.guid) else { return Ok(()) };
     let details = &in_game.player.details;
-    let save = logout_save(&world.game, &world.maps, details, world_id, &movement, in_game.since.elapsed()).await;
+    let mut save = logout_save(&world.game, &world.maps, details, world_id, &movement, in_game.since.elapsed()).await;
+    save.items = in_game.player.inventory.changes();
     world.characters.save_logout(details.character.id, &save).await?;
     tracing::info!(
         character = details.character.id,
         world = world_id,
         zone = save.position.world_zone_id,
+        items_created = save.items.created.len(),
+        items_changed = save.items.changed.len(),
+        items_deleted = save.items.deleted.len(),
         "left the world"
     );
     Ok(())

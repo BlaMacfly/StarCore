@@ -1,5 +1,6 @@
 //! The whole login down to the character screen, over TCP on ephemeral ports: STS, Auth, then the world server;
-//! then character creation and deletion, two players meeting in the game, and the creatures of the world database.
+//! then character creation and deletion, two players meeting in the game, the creatures of the world database, and a
+//! player's items.
 
 use starcore_auth::AuthConfig;
 use starcore_command::{Commands, Shutdown};
@@ -15,11 +16,15 @@ use starcore_protocol::messages::auth::ServerRealmInfo;
 use starcore_protocol::messages::chat::{Channel, ClientChat, ServerChat, ServerChatAccept, ServerChatResult};
 use starcore_protocol::messages::entity::{
     ClientCommands, ClientEntityCommand, EntityCommand, EntityModel, PackedVector3, ServerEntityCommand,
-    ServerEntityCreate, ServerEntityDestroy, ServerSetUnitPathType, entity_type,
+    ServerEntityCreate, ServerEntityDestroy, ServerEntityPropertiesUpdate, ServerEntityVisualUpdate,
+    ServerSetUnitPathType, entity_type,
+};
+use starcore_protocol::messages::item::{
+    ClientItemDelete, ClientItemMove, ClientItemSplit, ServerItemDelete, ServerItemStackCountUpdate, ServerItemSwap,
 };
 use starcore_protocol::messages::player::{
-    ClientEnteredWorld, ClientLogoutConfirm, ClientLogoutRequest, ServerChangeWorld, ServerLogout, ServerLogoutUpdate,
-    ServerPlayerCreate, ServerPlayerEnteredWorld,
+    ClientEnteredWorld, ClientLogoutConfirm, ClientLogoutRequest, ItemLocation, ServerChangeWorld, ServerItemAdd,
+    ServerLogout, ServerLogoutUpdate, ServerPlayerCreate, ServerPlayerEnteredWorld,
 };
 use starcore_protocol::messages::world::{
     AccountTier, CharacterModifyResult, CharacterSelectResult, ClientCharacterCreate, Customisations, RealmStatus,
@@ -28,7 +33,7 @@ use starcore_sts::StsConfig;
 use starcore_testkit::{AuthClient, AuthOutcome, StsClient, WorldClient};
 use starcore_world::customisation::{Customisation, CustomisationEntry};
 use starcore_world::game::channel;
-use starcore_world::game_data::{CreationEntry, CreatureEntry, ItemEntry};
+use starcore_world::game_data::{CreationEntry, CreatureEntry, GameFormula, ItemEntry, SlotModifiers};
 use starcore_world::names::NameFilter;
 use starcore_world::session::World;
 use starcore_world::{GameData, WorldConfig};
@@ -150,7 +155,8 @@ impl Drop for Servers {
     }
 }
 
-/// Game tables for one creation choice (exile human, male) and its level 50 variant.
+/// Game tables for one creation choice (exile human, male) and its level 50 variant; the chest it starts with,
+/// another chest worth 50 maximum health, and potions in stacks of 20.
 fn game_data() -> GameData {
     let item = ItemEntry {
         item2_type_id: 10,
@@ -159,6 +165,8 @@ fn game_data() -> GameData {
         max_stack_count: 1,
         ..Default::default()
     };
+    let better = ItemEntry { item_display_id: 322, power_level: 30, ..item };
+    let potion = ItemEntry { max_stack_count: 20, ..Default::default() };
     let entry = |start| CreationEntry {
         class_id: 1,
         race_id: 1,
@@ -188,7 +196,12 @@ fn game_data() -> GameData {
         values: [1, 0],
     };
     GameData {
-        items: HashMap::from([(100, item)]),
+        items: HashMap::from([(100, item), (101, better), (200, potion)]),
+        slot_modifiers: HashMap::from([(1, SlotModifiers { armor: 1.0, item_level: 1.0 })]),
+        game_formulas: HashMap::from([(
+            67,
+            GameFormula { datafloat0: 10.0, datafloat02: 1.0, datafloat03: 2.0, ..Default::default() },
+        )]),
         item_slots: HashMap::from([(10, 1)]),
         equipped_slot_flags: HashMap::from([(1, 1)]),
         item_family_flags: HashMap::from([(1, 0)]),
@@ -619,4 +632,87 @@ async fn creatures_stand_in_the_world() {
     let node: ServerEntityCreate = client.expect().await.unwrap();
     assert_eq!(node.model, EntityModel::Object { entity_type: entity_type::HARVEST_UNIT, creature_id: 900 });
     assert_eq!(node.guid, door.guid + 1, "the taxi was left out");
+}
+
+fn at(location: u16, bag_index: u32) -> ItemLocation {
+    ItemLocation { location, bag_index }
+}
+
+#[tokio::test]
+async fn items_are_created_worn_split_destroyed_and_saved() {
+    let servers = Servers::start().await;
+    servers.store.add_account_role(servers.account_id, role::ADMINISTRATOR);
+    let mut first = servers.world_client().await;
+    assert_eq!(first.create_character(&create(1, "Étoile Filante")).await.unwrap().character_id, 1);
+    let mut second = servers.world_client_for(OTHER_EMAIL).await;
+    assert_eq!(second.create_character(&create(1, "Gamma Ray")).await.unwrap().character_id, 2);
+    let entry = first.enter_world(1).await.unwrap();
+    let chest = find::<ServerPlayerCreate>(&entry).inventory[0].item.guid;
+    first.send(&ClientEnteredWorld { world_zone_id: 0 }).await.unwrap();
+    first.expect::<ServerPlayerEnteredWorld>().await.unwrap();
+    let entry = second.enter_world(2).await.unwrap();
+    let first_guid = entry
+        .iter()
+        .filter(|p| p.opcode == Opcode::ServerEntityCreate as u16)
+        .map(|p| p.decode_server::<ServerEntityCreate>().unwrap().guid)
+        .nth(1)
+        .unwrap();
+    second_arrival(&mut first).await;
+    second.send(&ClientEnteredWorld { world_zone_id: 0 }).await.unwrap();
+    second.expect::<ServerPlayerEnteredWorld>().await.unwrap();
+
+    // `!item add`: 25 potions make a full stack and one of 5, then a chest; nothing is written in the chat.
+    first.send(&say("!item add 200 25", 1)).await.unwrap();
+    first.expect::<ServerChatAccept>().await.unwrap();
+    let full: ServerItemAdd = first.expect().await.unwrap();
+    let five: ServerItemAdd = first.expect().await.unwrap();
+    let placed = |added: &ServerItemAdd| (added.item.item.location, added.item.item.stack_count, added.item.reason);
+    assert_eq!((placed(&full), placed(&five)), ((at(1, 0), 20, 4), (at(1, 1), 5, 4)), "the cheat reason");
+    first.send(&say("!item add 101", 2)).await.unwrap();
+    first.expect::<ServerChatAccept>().await.unwrap();
+    let better: ServerItemAdd = first.expect().await.unwrap();
+    assert_eq!((better.item.item.item2_id, better.item.item.location), (101, at(1, 2)));
+    let better = better.item.item.guid;
+    first.send(&say("!item add 4242", 3)).await.unwrap();
+    first.expect::<ServerChatAccept>().await.unwrap();
+    assert_eq!(first.expect::<ServerChat>().await.unwrap().text, "Invalid item id!");
+
+    // The better chest in place of the worn one: both clients see the new look and the new maximum health.
+    first.send(&ClientItemMove { from: at(1, 2), to: at(0, 0) }).await.unwrap();
+    let swap: ServerItemSwap = first.expect().await.unwrap();
+    assert_eq!((swap.to.item_guid, swap.from.item_guid), (better, chest));
+    assert_eq!((swap.to.drag_drop.location, swap.from.drag_drop.location), (0, 1));
+    for client in [&mut first, &mut second] {
+        let looks: ServerEntityVisualUpdate = client.expect().await.unwrap();
+        assert_eq!(looks.unit_id, first_guid);
+        assert_eq!(looks.item_visuals.iter().map(|v| (v.slot, v.display_id)).collect::<Vec<_>>(), [(1, 322), (20, 77)]);
+        let properties: ServerEntityPropertiesUpdate = client.expect().await.unwrap();
+        assert_eq!((properties.properties[0].property, properties.properties[0].value), (7, 50.0));
+    }
+
+    // 5 potions split off the full stack, and the other stack of 5 destroyed.
+    first.send(&ClientItemSplit { item_guid: full.item.item.guid, location: at(1, 5), count: 5 }).await.unwrap();
+    let split: ServerItemAdd = first.expect().await.unwrap();
+    assert_eq!((split.item.item.location, split.item.item.stack_count), (at(1, 5), 5));
+    let left: ServerItemStackCountUpdate = first.expect().await.unwrap();
+    assert_eq!((left.item_guid, left.stack_count), (full.item.item.guid, 15));
+    first.send(&ClientItemDelete { from: at(1, 1) }).await.unwrap();
+    assert_eq!(first.expect::<ServerItemDelete>().await.unwrap().item_guid, five.item.item.guid);
+    assert!(second.try_receive(Duration::from_millis(100)).await.unwrap().is_none(), "the others see nothing of it");
+
+    // Saved on leaving; the inventory is the same on coming back.
+    drop(first);
+    let save = saved(&servers.characters, 1).await;
+    let ids = |items: &[starcore_database::NewItem]| items.iter().map(|i| i.id).collect::<Vec<_>>();
+    assert_eq!(ids(&save.items.created), [better, full.item.item.guid, split.item.item.guid]);
+    assert_eq!(ids(&save.items.changed), [chest]);
+    assert!(save.items.deleted.is_empty(), "the stack destroyed was never saved");
+    let mut again = servers.world_client().await;
+    let entry = again.enter_world(1).await.unwrap();
+    let inventory: Vec<_> = find::<ServerPlayerCreate>(&entry)
+        .inventory
+        .iter()
+        .map(|i| (i.item.item2_id, i.item.location, i.item.stack_count))
+        .collect();
+    assert_eq!(inventory, [(101, at(0, 0), 1), (200, at(1, 0), 15), (100, at(1, 2), 1), (200, at(1, 5), 5)]);
 }

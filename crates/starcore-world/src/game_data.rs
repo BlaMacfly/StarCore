@@ -9,10 +9,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// `SecondaryItemFlags.Bag`, on `Item2Family.flags`.
-const FAMILY_BAG: u32 = 0x100;
+pub(crate) const FAMILY_BAG: u32 = 0x100;
 
 /// An `Item2` row.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ItemEntry {
     pub item2_type_id: u32,
     pub item_display_id: u32,
@@ -20,6 +20,39 @@ pub struct ItemEntry {
     pub power_level: u32,
     pub item2_family_id: u32,
     pub max_stack_count: u32,
+    pub item2_category_id: u32,
+    pub item_budget_id: u32,
+    pub item_stat_id: u32,
+    pub item_imbuement_id: u32,
+    /// `ItemFlags` of the table (0x8000 player versus player).
+    pub flags: u32,
+    pub support_power_percentage: f32,
+}
+
+/// An `Item2Category` row.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ItemCategory {
+    /// `SecondaryItemFlags`.
+    pub flags: u32,
+    pub armor_modifier: f32,
+}
+
+/// The modifiers of an `ItemSlot` row.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SlotModifiers {
+    pub armor: f32,
+    pub item_level: f32,
+}
+
+/// A `GameFormula` row: the constants of a formula.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct GameFormula {
+    pub dataint0: u32,
+    pub dataint01: u32,
+    pub datafloat0: f32,
+    pub datafloat01: f32,
+    pub datafloat02: f32,
+    pub datafloat03: f32,
 }
 
 /// A `CharacterCreation` row: a class, race, sex and faction choice of the creation screen, where it starts and
@@ -86,8 +119,10 @@ pub struct SpellLevel {
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct UnitProperty {
     pub default_value: f32,
-    /// `UnitPropertyFlags`: 0x01 static (the default value at every level).
+    /// `UnitPropertyFlags`: 0x01 static (the default value at every level), 0x04 given by item budgets.
     pub flags: u32,
+    /// What one point of an item's budget is worth.
+    pub value_per_point: f32,
 }
 
 /// The rows of `Creature2ArcheType`, `Creature2Difficulty` and `Creature2Tier` a `Creature2` row points to: their
@@ -117,6 +152,18 @@ pub struct GameData {
     pub item_family_flags: HashMap<u32, u32>,
     /// `ItemSlot.equippedSlotFlags` by id: bit n set when the slot can be equipped in equipped bag index n.
     pub equipped_slot_flags: HashMap<u32, u32>,
+    /// `ItemSlot.armorModifier` and `itemLevelModifier` by id.
+    pub slot_modifiers: HashMap<u32, SlotModifiers>,
+    /// `Item2Type.flags` (`SecondaryItemFlags`) by id.
+    pub item_type_flags: HashMap<u32, u32>,
+    /// `Item2Category` by id.
+    pub item_categories: HashMap<u32, ItemCategory>,
+    /// `ItemBudget.budget00` to `04` by id.
+    pub item_budgets: HashMap<u32, [f32; 5]>,
+    /// `ItemStat` by id: (`itemStatTypeEnum`, `itemStatData`) of its five columns.
+    pub item_stats: HashMap<u32, [(u32, u32); 5]>,
+    /// `GameFormula` by id.
+    pub game_formulas: HashMap<u32, GameFormula>,
     /// `CharacterCreation` by id.
     pub creation: HashMap<u32, CreationEntry>,
     /// `XpPerLevel` as (level, minXpForLevel), in file order.
@@ -166,6 +213,9 @@ impl GameData {
         let (type_id, display_id) = (table.column("item2TypeId")?, table.column("itemDisplayId")?);
         let (source_id, power_level) = (table.column("itemSourceId")?, table.column("powerLevel")?);
         let (family_id, max_stack) = (table.column("item2FamilyId")?, table.column("maxStackCount")?);
+        let (category_id, budget_id) = (table.column("item2CategoryId")?, table.column("itemBudgetId")?);
+        let (stat_id, imbuement_id) = (table.column("itemStatId")?, table.column("itemImbuementId")?);
+        let (flags, support) = (table.column("flags")?, table.column("supportPowerPercentage")?);
         data.items = table
             .rows()
             .map(|row| {
@@ -176,14 +226,63 @@ impl GameData {
                     power_level: row.get(power_level),
                     item2_family_id: row.get(family_id),
                     max_stack_count: row.get(max_stack),
+                    item2_category_id: row.get(category_id),
+                    item_budget_id: row.get(budget_id),
+                    item_stat_id: row.get(stat_id),
+                    item_imbuement_id: row.get(imbuement_id),
+                    flags: row.get(flags),
+                    support_power_percentage: row.get(support),
                 };
                 (row.id(), entry)
             })
             .collect();
 
         let table = open("Item2Type")?;
-        let slot = table.column("itemSlotId")?;
+        let (slot, flags) = (table.column("itemSlotId")?, table.column("flags")?);
         data.item_slots = table.rows().map(|row| (row.id(), row.get(slot))).collect();
+        data.item_type_flags = table.rows().map(|row| (row.id(), row.get(flags))).collect();
+
+        let table = open("Item2Category")?;
+        let (flags, armor) = (table.column("flags")?, table.column("armorModifier")?);
+        data.item_categories = table
+            .rows()
+            .map(|row| (row.id(), ItemCategory { flags: row.get(flags), armor_modifier: row.get(armor) }))
+            .collect();
+
+        let table = open("ItemBudget")?;
+        let budgets = (0..5).map(|i| table.column::<f32>(&format!("budget{i:02}"))).collect::<Result<Vec<_>, _>>()?;
+        data.item_budgets = table.rows().map(|row| (row.id(), std::array::from_fn(|i| row.get(budgets[i])))).collect();
+
+        let table = open("ItemStat")?;
+        let types =
+            (0..5).map(|i| table.column::<u32>(&format!("itemStatTypeEnum{i:02}"))).collect::<Result<Vec<_>, _>>()?;
+        let stat_data =
+            (0..5).map(|i| table.column::<u32>(&format!("itemStatData{i:02}"))).collect::<Result<Vec<_>, _>>()?;
+        data.item_stats = table
+            .rows()
+            .map(|row| (row.id(), std::array::from_fn(|i| (row.get(types[i]), row.get(stat_data[i])))))
+            .collect();
+
+        let table = open("GameFormula")?;
+        let (int0, int1) = (table.column("dataint0")?, table.column("dataint01")?);
+        let floats = ["datafloat0", "datafloat01", "datafloat02", "datafloat03"]
+            .map(|name| table.column::<f32>(name))
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        data.game_formulas = table
+            .rows()
+            .map(|row| {
+                let formula = GameFormula {
+                    dataint0: row.get(int0),
+                    dataint01: row.get(int1),
+                    datafloat0: row.get(floats[0]),
+                    datafloat01: row.get(floats[1]),
+                    datafloat02: row.get(floats[2]),
+                    datafloat03: row.get(floats[3]),
+                };
+                (row.id(), formula)
+            })
+            .collect();
 
         let table = open("ItemDisplaySourceEntry")?;
         let (source_id, type_id) = (table.column::<u32>("itemSourceId")?, table.column("item2TypeId")?);
@@ -237,7 +336,12 @@ impl GameData {
 
         let table = open("ItemSlot")?;
         let flags = table.column("equippedSlotFlags")?;
+        let (armor, item_level) = (table.column("armorModifier")?, table.column("itemLevelModifier")?);
         data.equipped_slot_flags = table.rows().map(|row| (row.id(), row.get(flags))).collect();
+        data.slot_modifiers = table
+            .rows()
+            .map(|row| (row.id(), SlotModifiers { armor: row.get(armor), item_level: row.get(item_level) }))
+            .collect();
 
         let table = open("CharacterCreation")?;
         let columns = (
@@ -332,9 +436,17 @@ impl GameData {
 
         let table = open("UnitProperty2")?;
         let (default_value, flags) = (table.column("defaultValue")?, table.column("flags")?);
+        let value_per_point = table.column("valuePerPoint")?;
         data.unit_properties = table
             .rows()
-            .map(|row| (row.id(), UnitProperty { default_value: row.get(default_value), flags: row.get(flags) }))
+            .map(|row| {
+                let property = UnitProperty {
+                    default_value: row.get(default_value),
+                    flags: row.get(flags),
+                    value_per_point: row.get(value_per_point),
+                };
+                (row.id(), property)
+            })
             .collect();
 
         let table = open("CreatureLevel")?;
@@ -388,7 +500,7 @@ impl GameData {
     }
 
     /// The `ItemSlot` id of an item's type, if that slot exists (NexusForever's `ItemInfo.SlotEntry`).
-    fn slot_entry(&self, item: &ItemEntry) -> Option<u32> {
+    pub(crate) fn slot_entry(&self, item: &ItemEntry) -> Option<u32> {
         let slot = *self.item_slots.get(&item.item2_type_id)?;
         self.equipped_slot_flags.contains_key(&slot).then_some(slot)
     }

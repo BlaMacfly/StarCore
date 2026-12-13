@@ -126,8 +126,10 @@ fn every_class_enters_the_world() {
             ..Default::default()
         };
         let Ok(character) = build(&game, &starts, &ids, 1, &request, entry) else { continue };
+        let items = character.items.len();
         let details = CharacterDetails { character, active_costume_index: -1, ..Default::default() };
         let player = PlayerState::new(&game, &[], details, &ids);
+        assert_eq!(player.inventory.items().count(), items, "creation {id}: every starting item in its bag");
         assert_eq!(player.level, 1);
         assert_eq!(player.properties.len(), all_properties().count());
         // Level 1 has health and move speed from CreatureLevel and UnitProperty2.
@@ -192,4 +194,37 @@ fn every_creature_of_the_client_spawns() {
         assert_eq!(sent_and_read(&create), create, "entity type {kind}");
     }
     assert_eq!(spawner.spawn(&row(1, entity_type::TAXI, creature, 1.0)), Err(NotSpawned::Taxi));
+}
+
+#[test]
+#[ignore = "needs client data: set STARCORE_TEST_DATA and run with --include-ignored"]
+fn every_item_of_the_client_has_its_properties() {
+    use starcore_world::items::item_properties;
+
+    let game = GameData::load(&tbl_dir()).unwrap();
+    let (mut with, mut not_finite, mut equippable, mut no_slot, mut bags, mut armor) = (0, 0, 0, 0, 0, 0);
+    for &id in game.items.keys() {
+        let properties = item_properties(&game, id);
+        if !properties.is_empty() {
+            with += 1;
+        }
+        if properties.iter().any(|(_, value)| !value.is_finite()) {
+            not_finite += 1;
+        }
+        if properties.iter().any(|&(property, value)| property == 42 && value > 0.0) {
+            armor += 1;
+        }
+        if game.is_equippable(id) {
+            equippable += 1;
+            if game.equipped_bag_indexes(id).is_empty() {
+                no_slot += 1;
+            }
+        }
+        if game.is_bag(id) {
+            bags += 1;
+        }
+    }
+    assert_eq!((not_finite, no_slot), (0, 0), "every value is a number, every equippable item has a slot");
+    assert!(with > 50_000 && armor > 25_000 && equippable > 50_000, "{with} with properties, {armor} with armor");
+    assert!(bags > 100, "{bags} bags");
 }

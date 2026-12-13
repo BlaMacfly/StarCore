@@ -345,7 +345,7 @@ mod tests {
     fn game() -> GameData {
         let mut game = GameData::default();
         for property in [7, 41] {
-            game.unit_properties.insert(property, UnitProperty { default_value: 0.0, flags: 0 });
+            game.unit_properties.insert(property, UnitProperty { default_value: 0.0, flags: 0, ..Default::default() });
         }
         for level in 1..=10 {
             let mut values = vec![0.0; 100];

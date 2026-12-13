@@ -8,10 +8,12 @@
 //! - [`character_create`], [`character_delete`]: creating and deleting characters;
 //! - [`realm_list`]: the realm selection screen;
 //! - [`player`]: a character as it enters the world, and the messages that bring it there;
+//! - [`inventory`]: its bags and what the client does with its items; [`items`]: what an equipped item gives;
+//!   [`equipment`]: what equipping changes on the player, and who is told;
 //! - [`entities`]: what the maps spawn from the world database (creatures, doors, mailboxes...);
 //! - [`players`]: the characters in the world and the entities around them, who sees whom and what, movement and
 //!   local chat;
-//! - [`game`]: a character in the world: entry, movement, chat, commands, logout and save;
+//! - [`game`]: a character in the world: entry, movement, chat, commands, inventory, logout and save;
 //! - [`session`], [`server`]: connections.
 
 pub mod account;
@@ -20,10 +22,14 @@ pub mod character_delete;
 pub mod character_list;
 pub mod customisation;
 pub mod entities;
+pub mod equipment;
 pub mod game;
 pub mod game_data;
+pub mod inventory;
+pub mod items;
 pub mod maps;
 pub mod names;
+pub mod net_dictionary;
 pub mod player;
 pub mod players;
 pub mod realm_list;
