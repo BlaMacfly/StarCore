@@ -273,3 +273,161 @@ pub struct ServerRealmList {
     pub realms: Vec<RealmInfo>,
     pub messages: Vec<RealmMessage>,
 }
+
+// ---------------------------------------------------------------- character creation, deletion and selection
+
+/// Customisation choices: a 32-bit count, then the labels, then the values (two parallel lists).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Customisations(pub Vec<(u32, u32)>);
+
+impl Field for Customisations {
+    fn write_field(&self, w: &mut BitWriter, _bits: Option<u32>) {
+        w.write_u32(self.0.len() as u32);
+        for (label, _) in &self.0 {
+            w.write_u32(*label);
+        }
+        for (_, value) in &self.0 {
+            w.write_u32(*value);
+        }
+    }
+
+    fn read_field(r: &mut BitReader<'_>, _bits: Option<u32>) -> Result<Self, ReadError> {
+        let count = r.read_u32()? as usize;
+        // Each entry takes 64 bits: a count beyond what is left is malformed, not a reason to allocate.
+        if count > r.bytes_remaining() / 8 {
+            return Err(ReadError::InvalidValue("customisation count beyond the end of the packet"));
+        }
+        let labels = (0..count).map(|_| r.read_u32()).collect::<Result<Vec<_>, _>>()?;
+        let values = (0..count).map(|_| r.read_u32()).collect::<Result<Vec<_>, _>>()?;
+        Ok(Self(labels.into_iter().zip(values).collect()))
+    }
+}
+
+/// Creates a character from a `CharacterCreation` entry (class, race, sex, faction, start, starting items).
+#[derive(Debug, Clone, Default, PartialEq, Message)]
+#[message(client, opcode = ClientCharacterCreate)]
+pub struct ClientCharacterCreate {
+    pub character_creation_id: u32,
+    pub name: String,
+    #[field(bits = 3)]
+    pub path: u8,
+    pub customisations: Customisations,
+    pub bones: Vec<f32>,
+}
+
+/// Outcome of a character creation, deletion, rename or transfer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Field)]
+#[field(bits = 6)]
+pub enum CharacterModifyResult {
+    #[default]
+    DeleteOk = 0x00,
+    DeleteFailed = 0x01,
+    DeleteFailedGuildMaster = 0x02,
+    CreateOk = 0x03,
+    CreateFailed = 0x04,
+    CreateFailedItems = 0x05,
+    CreateFailedUniqueName = 0x06,
+    CreateFailedActionBar = 0x07,
+    CreateFailedQuests = 0x08,
+    CreateFailedAccountFull = 0x09,
+    CreateFailedInvalidName = 0x0A,
+    CreateFailedFaction = 0x0B,
+    CreateFailedInternal = 0x0C,
+    RenameFailed = 0x0D,
+    RenameFailedInternal = 0x0E,
+    RenameFailedInvalidName = 0x0F,
+    RenameFailedUniqueName = 0x10,
+    RenameFailedNoRename = 0x11,
+    RenameOk = 0x12,
+    RenameFailedNoCurrency = 0x13,
+    RealmTransferFailedInvalidRealm = 0x14,
+    RealmTransferOk = 0x15,
+    RealmTransferFailedServerDown = 0x16,
+    RealmTransferFailedCharacterOnline = 0x17,
+    RealmTransferFailedInvalidCharacter = 0x18,
+    RealmTransferFailedCharacterLocked = 0x19,
+    RealmTransferFailedNoCurrency = 0x1A,
+    RealmTransferFailedDbError = 0x1B,
+    RealmTransferFailedHasAuction = 0x1C,
+    RealmTransferFailedInGuild = 0x1D,
+    RealmTransferFailedHasCreddExchange = 0x1E,
+    RealmTransferFailedCharacterBusy = 0x1F,
+    RealmTransferFailedHasMail = 0x20,
+    RealmTransferFailedServerFull = 0x21,
+    RedeemCreddFailedNoCredd = 0x22,
+    RedeemCreddFailedNoEntitlement = 0x23,
+    RedeemCreddFailedInternal = 0x24,
+    RedeemCreddOk = 0x25,
+    RedeemCreddFailedInvalidCredd = 0x26,
+    RedeemCreddFailedPlatformError = 0x27,
+    RedeemCreddFailedPlatformPermaFail = 0x28,
+    RedeemCreddFailedPlatformTempFail = 0x29,
+    DeleteFailedCharacterOnline = 0x2A,
+    RenameFailedCharacterOnline = 0x2B,
+    CreateFailedCharacterOnline = 0x2C,
+    RealmTransferFailedNoSubscription = 0x2D,
+    RealmTransferFailedInternal = 0x2E,
+    RealmTransferFailedMoney = 0x2F,
+    RealmTransferFailedCharacterCooldown = 0x30,
+    RenameFailedGameSessionMissing = 0x31,
+    RealmTransferFailedHasSavedInstance = 0x33,
+    UndeleteOk = 0x34,
+    UndeleteFailed = 0x35,
+    RealmTransferFailedFactionRestricted = 0x37,
+    CreateFailedMaxLevel = 0x38,
+    CreateFailedInsufficientFunds = 0x39,
+    CreateFailedMissingEntitlement = 0x3A,
+}
+
+/// Answer to `ClientCharacterCreate`.
+///
+/// NexusForever quirk kept: the result is written on 3 bits, so only results 0 to 7 reach the client intact
+/// (`CreateFailedInvalidName`, 0x0A, arrives as 0x02).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Message)]
+#[message(server, opcode = ServerCharacterCreate)]
+pub struct ServerCharacterCreate {
+    pub character_id: u64,
+    pub world_id: u32,
+    #[field(bits = 3)]
+    pub result: CharacterModifyResult,
+}
+
+/// Deletes one of the account's characters.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Message)]
+#[message(client, opcode = ClientCharacterDelete)]
+pub struct ClientCharacterDelete {
+    pub character_id: u64,
+}
+
+/// Answer to `ClientCharacterDelete`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Message)]
+#[message(server, opcode = ServerCharacterDeleteResult)]
+pub struct ServerCharacterDeleteResult {
+    pub result: CharacterModifyResult,
+    /// With `DeleteFailedGuildMaster`, selects the kind of guild named in the error.
+    pub data: u32,
+}
+
+/// Enters the world with one of the account's characters.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Message)]
+#[message(client, opcode = ClientCharacterSelect)]
+pub struct ClientCharacterSelect {
+    pub character_id: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Field)]
+#[field(bits = 3)]
+pub enum CharacterSelectResult {
+    FailedRename = 1,
+    #[default]
+    Failed = 2,
+    FailedDisabled = 3,
+    FailedCharacterInWorld = 4,
+}
+
+/// Refuses a `ClientCharacterSelect`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Message)]
+#[message(server, opcode = ServerCharacterSelectFail)]
+pub struct ServerCharacterSelectFail {
+    pub result: CharacterSelectResult,
+}

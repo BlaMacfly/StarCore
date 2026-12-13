@@ -479,6 +479,88 @@ string StsReply(uint statusCode, string status, StsWritable message, uint sequen
     };
 }
 
+// ---------------------------------------------------------------- world server: character creation, deletion, selection
+{
+    // Client messages: NexusForever only reads them, so the bytes are written here in its read order, then read back
+    // with its own message classes to prove the layout.
+    T ReadClient<T>(byte[] data) where T : IReadable, new()
+    {
+        var message = new T();
+        using var reader = new GamePacketReader(new MemoryStream(data));
+        message.Read(reader);
+        return message;
+    }
+
+    byte[] helloRealm = Bits(w =>
+    {
+        w.Write(0x1588u);
+        w.WriteBytes(Pattern(16, 11, 3));
+        w.Write(0x0102030405060708ul);
+        w.WriteStringWide("Joueur@StarHome.local");
+        w.Write(3u);
+    });
+    var helloRealmRead = ReadClient<W.Pregame.ClientHelloRealm>(helloRealm);
+    if (helloRealmRead.AccountId != 0x1588u || helloRealmRead.AccountString != "Joueur@StarHome.local"
+        || !helloRealmRead.SessionKey.SequenceEqual(Pattern(16, 11, 3)) || helloRealmRead.Unused != 0x0102030405060708ul
+        || helloRealmRead.Always3 != 3u)
+        throw new Exception("ClientHelloRealm");
+
+    byte[] create = Bits(w =>
+    {
+        w.Write(37u);
+        w.WriteStringWide("Étoile Filante");
+        w.Write((byte)2, 3u);
+        w.Write(3u);
+        w.Write(1u); w.Write(3u); w.Write(21u);
+        w.Write(5u); w.Write(0u); w.Write(12u);
+        w.Write(2u);
+        w.Write(0.25f); w.Write(-1.5f);
+    });
+    var createRead = ReadClient<W.Pregame.ClientCharacterCreate>(create);
+    if (createRead.CharacterCreationId != 37u || createRead.Name != "Étoile Filante" || createRead.Path != 2
+        || !createRead.Labels.SequenceEqual(new uint[] { 1, 3, 21 }) || !createRead.Values.SequenceEqual(new uint[] { 5, 0, 12 })
+        || !createRead.Bones.SequenceEqual(new float[] { 0.25f, -1.5f }))
+        throw new Exception("ClientCharacterCreate");
+
+    byte[] delete = Bits(w => w.Write(0x0000000100000002ul));
+    if (ReadClient<W.Pregame.ClientCharacterDelete>(delete).CharacterId != 0x0000000100000002ul)
+        throw new Exception("ClientCharacterDelete");
+    byte[] select = Bits(w => w.Write(42ul));
+    if (ReadClient<W.Pregame.ClientCharacterSelect>(select).CharacterId != 42ul)
+        throw new Exception("ClientCharacterSelect");
+
+    root["world_characters"] = new JsonObject
+    {
+        ["client_hello_realm"] = Hex(helloRealm),
+        ["client_character_create"] = Hex(create),
+        ["client_character_delete"] = Hex(delete),
+        ["client_character_select"] = Hex(select),
+        ["character_create_ok"] = Hex(Bits(new W.Pregame.ServerCharacterCreate
+        {
+            CharacterId = 0x0102030405060708ul,
+            WorldId = 3460,
+            Result = WStatic.CharacterModifyResult.CreateOk,
+        }.Write)),
+        // Written on 3 bits: 0x0A arrives as 0x02.
+        ["character_create_invalid_name"] = Hex(Bits(new W.Pregame.ServerCharacterCreate
+        {
+            Result = WStatic.CharacterModifyResult.CreateFailed_InvalidName,
+        }.Write)),
+        ["character_delete_ok"] = Hex(Bits(new W.Pregame.ServerCharacterDeleteResult { Result = WStatic.CharacterModifyResult.DeleteOk }.Write)),
+        ["character_delete_failed"] = Hex(Bits(new W.Pregame.ServerCharacterDeleteResult
+        {
+            Result = WStatic.CharacterModifyResult.DeleteFailed,
+            Data = 2,
+        }.Write)),
+        // 0x39 on 3 bits arrives as 0x01.
+        ["character_create_insufficient_funds"] = Hex(Bits(new W.Pregame.ServerCharacterCreate
+        {
+            Result = WStatic.CharacterModifyResult.CreateFailed_InsufficientFunds,
+        }.Write)),
+        ["character_select_fail"] = Hex(Bits(new W.Pregame.ServerCharacterSelectFail { Result = WStatic.CharacterSelectResult.Failed }.Write)),
+    };
+}
+
 // ---------------------------------------------------------------- password provider (account creation)
 {
     byte[] s = Pattern(16, 17, 3);

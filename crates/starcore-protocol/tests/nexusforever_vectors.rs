@@ -309,3 +309,74 @@ fn world_server_messages() {
     assert_eq!(payload(&realms), bytes(&world["realm_list"]));
     assert_eq!(read_back::<ServerRealmList>(&payload(&realms)), realms);
 }
+
+/// Reads a client message payload with StarCore's reader; it must also write back to the same bytes.
+fn client_payload<M: message::ClientMessage + message::ClientMessageWrite>(data: &[u8]) -> M {
+    let mut r = BitReader::new(data);
+    let message = M::read(&mut r).unwrap();
+    assert!(r.bytes_remaining() <= 1, "payload not fully read");
+    let mut w = BitWriter::new();
+    message.write(&mut w);
+    assert_eq!(w.finish(), data, "client message does not write back identically");
+    message
+}
+
+#[test]
+fn world_character_messages() {
+    use starcore_protocol::messages::world::*;
+    let v = vectors();
+    let world = &v["world_characters"];
+
+    let hello: ClientHelloRealm = client_payload(&bytes(&world["client_hello_realm"]));
+    let expected = ClientHelloRealm {
+        account_id: 0x1588,
+        session_key: pattern(16, 11, 3).try_into().unwrap(),
+        unused: 0x0102_0304_0506_0708,
+        account: "Joueur@StarHome.local".into(),
+        always_3: 3,
+    };
+    assert_eq!(hello, expected);
+
+    let create: ClientCharacterCreate = client_payload(&bytes(&world["client_character_create"]));
+    let expected = ClientCharacterCreate {
+        character_creation_id: 37,
+        name: "Étoile Filante".into(),
+        path: 2,
+        customisations: Customisations(vec![(1, 5), (3, 0), (21, 12)]),
+        bones: vec![0.25, -1.5],
+    };
+    assert_eq!(create, expected);
+    let delete: ClientCharacterDelete = client_payload(&bytes(&world["client_character_delete"]));
+    assert_eq!(delete.character_id, 0x0000_0001_0000_0002);
+    let select: ClientCharacterSelect = client_payload(&bytes(&world["client_character_select"]));
+    assert_eq!(select.character_id, 42);
+
+    let ok = ServerCharacterCreate {
+        character_id: 0x0102_0304_0506_0708,
+        world_id: 3460,
+        result: CharacterModifyResult::CreateOk,
+    };
+    assert_eq!(payload(&ok), bytes(&world["character_create_ok"]));
+    assert_eq!(read_back::<ServerCharacterCreate>(&payload(&ok)), ok);
+    // Results above 7 are cut to 3 bits, as NexusForever does.
+    let invalid =
+        ServerCharacterCreate { result: CharacterModifyResult::CreateFailedInvalidName, ..Default::default() };
+    assert_eq!(payload(&invalid), bytes(&world["character_create_invalid_name"]));
+    assert_eq!(
+        read_back::<ServerCharacterCreate>(&payload(&invalid)).result,
+        CharacterModifyResult::DeleteFailedGuildMaster
+    );
+    let funds =
+        ServerCharacterCreate { result: CharacterModifyResult::CreateFailedInsufficientFunds, ..Default::default() };
+    assert_eq!(payload(&funds), bytes(&world["character_create_insufficient_funds"]));
+
+    let deleted = ServerCharacterDeleteResult { result: CharacterModifyResult::DeleteOk, data: 0 };
+    assert_eq!(payload(&deleted), bytes(&world["character_delete_ok"]));
+    let refused = ServerCharacterDeleteResult { result: CharacterModifyResult::DeleteFailed, data: 2 };
+    assert_eq!(payload(&refused), bytes(&world["character_delete_failed"]));
+    assert_eq!(read_back::<ServerCharacterDeleteResult>(&payload(&refused)), refused);
+
+    let select_fail = ServerCharacterSelectFail { result: CharacterSelectResult::Failed };
+    assert_eq!(payload(&select_fail), bytes(&world["character_select_fail"]));
+    assert_eq!(read_back::<ServerCharacterSelectFail>(&payload(&select_fail)), select_fail);
+}
