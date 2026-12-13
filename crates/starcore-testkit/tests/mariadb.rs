@@ -500,6 +500,7 @@ async fn world_entities_on_mariadb() {
         "by id, with stats by stat; event entities (30) and other worlds (40) left out"
     );
     assert!(world.entities(1).await.unwrap().is_empty());
+    assert_eq!(world.entity_count().await.unwrap(), 3, "every world, without the event's");
 
     world.pool().close().await;
 }

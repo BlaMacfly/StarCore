@@ -11,6 +11,7 @@ use crate::account::WorldAccount;
 use crate::character_create::{self, Ids, StartLocations, start_locations};
 use crate::character_delete;
 use crate::character_list::character_screen;
+use crate::entities;
 use crate::game::{self, InGame};
 use crate::game_data::GameData;
 use crate::maps::Maps;
@@ -18,12 +19,13 @@ use crate::player::DEFAULT_DAY_LENGTH;
 use crate::players::{Packet, Players};
 use crate::realm_list::realm_list;
 use chrono::{Local, Utc};
+use futures::future::BoxFuture;
 use futures::{SinkExt, StreamExt};
 use starcore_command::Commands;
 use starcore_crypto::PacketCrypt;
 use starcore_crypto::packet_crypt::AUTH_MESSAGE;
 use starcore_database::rbac::role;
-use starcore_database::{AuthStore, BaseProperty, CharacterStore, DbError};
+use starcore_database::{AuthStore, BaseProperty, CharacterStore, DbError, WorldEntity, WorldStore};
 use starcore_locale::Language;
 use starcore_protocol::frame::{Frame, FrameCodec, FrameError};
 use starcore_protocol::message::{Packet as ClientPacket, encrypted_frame, unwrap_client_frame, wrap};
@@ -34,7 +36,7 @@ use starcore_protocol::messages::world::{
 use starcore_protocol::{CLIENT_BUILD, Opcode, ReadError, ServerMessage};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 use tokio_util::codec::Framed;
@@ -93,6 +95,23 @@ pub struct World<A, C> {
     pub maps: Maps,
     /// The commands players type in the chat after `!` (none: such lines are only acknowledged).
     pub commands: Option<Commands<A>>,
+    /// Where the entities of the worlds come from (none: the worlds are empty).
+    world_entities: Option<EntitySource>,
+    /// Held while a world's entities load, so that they load once.
+    world_loading: tokio::sync::Mutex<()>,
+}
+
+/// What reading a world's entities returns.
+type EntityRows = BoxFuture<'static, Result<Vec<WorldEntity>, DbError>>;
+
+/// Reads the entities of a world from a [`WorldStore`].
+#[derive(Clone)]
+struct EntitySource(Arc<dyn Fn(u16) -> EntityRows + Send + Sync>);
+
+impl std::fmt::Debug for EntitySource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EntitySource")
+    }
 }
 
 impl<A: AuthStore, C: CharacterStore> World<A, C> {
@@ -114,6 +133,8 @@ impl<A: AuthStore, C: CharacterStore> World<A, C> {
             players: Players::new(),
             maps,
             commands: None,
+            world_entities: None,
+            world_loading: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -121,6 +142,42 @@ impl<A: AuthStore, C: CharacterStore> World<A, C> {
     pub fn with_commands(mut self, commands: Commands<A>) -> Self {
         self.commands = Some(commands);
         self
+    }
+
+    /// Spawns the entities of NexusForever's world database in the worlds players enter.
+    pub fn with_world_store<W: WorldStore>(mut self, store: W) -> Self {
+        self.world_entities = Some(EntitySource(Arc::new(move |world_id| {
+            let store = store.clone();
+            Box::pin(async move { store.entities(world_id).await })
+        })));
+        self
+    }
+
+    /// Spawns the entities of a world the first time a player enters it (see [`crate::entities`]).
+    pub async fn load_world(&self, world_id: u16) -> Result<(), DbError> {
+        let Some(source) = &self.world_entities else { return Ok(()) };
+        if self.players.has_world(world_id) {
+            return Ok(());
+        }
+        let _loading = self.world_loading.lock().await;
+        if self.players.has_world(world_id) {
+            return Ok(());
+        }
+        let started = Instant::now();
+        let rows = (source.0)(world_id).await?;
+        let (spawns, left_out) = entities::spawns(&self.game, &rows);
+        for (id, reason) in &left_out {
+            tracing::debug!(world = world_id, entity = id, ?reason, "world entity not spawned");
+        }
+        let count = self.players.add_world(world_id, spawns);
+        tracing::info!(
+            world = world_id,
+            entities = count,
+            left_out = left_out.len(),
+            elapsed_ms = started.elapsed().as_millis(),
+            "world entities spawned"
+        );
+        Ok(())
     }
 }
 

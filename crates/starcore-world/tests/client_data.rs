@@ -2,10 +2,13 @@
 //! holding `tbl/`, e.g. `..\Server\Data`; a relative path starts at the repository root) and run
 //! `cargo test -p starcore-world --test client_data -- --include-ignored`.
 
-use starcore_database::AccountData;
 use starcore_database::rbac::permission;
+use starcore_database::{AccountData, WorldEntity};
+use starcore_protocol::message::{Packet, inner_packet};
+use starcore_protocol::messages::entity::{ServerEntityCreate, entity_type};
 use starcore_world::GameData;
 use starcore_world::account::WorldAccount;
+use starcore_world::entities::{NotSpawned, Spawner};
 use std::path::PathBuf;
 
 fn tbl_dir() -> PathBuf {
@@ -146,4 +149,47 @@ fn every_class_enters_the_world() {
     let map_dir = tbl_dir().with_file_name("map");
     let found = game.world_assets.values().filter(|asset| map_dir.join(Maps::file_name(asset)).is_file()).count();
     assert!(found >= 100, "{found} worlds have a base map");
+}
+
+/// The packet a client would read: written, then read back as the client's test double does.
+fn sent_and_read(create: &ServerEntityCreate) -> ServerEntityCreate {
+    let inner = inner_packet(create);
+    let packet =
+        Packet { opcode: u16::from_le_bytes([inner[0], inner[1]]), payload: inner[2..].to_vec(), encrypted: true };
+    packet.decode_server().unwrap()
+}
+
+#[test]
+#[ignore = "needs client data: set STARCORE_TEST_DATA and run with --include-ignored"]
+fn every_creature_of_the_client_spawns() {
+    let game = GameData::load(&tbl_dir()).unwrap();
+    assert!(game.creatures.len() > 50_000);
+    assert!(game.emote_stand_states.values().any(Option::is_some));
+    let mut spawner = Spawner::new(&game);
+    let mut creatures: Vec<u32> = game.creatures.keys().copied().collect();
+    creatures.sort_unstable();
+    // The stats NexusForever's world database gives creatures.
+    let row = |id: u32, entity_type: u8, creature: u32, level: f32| WorldEntity {
+        id,
+        entity_type,
+        creature,
+        world: 51,
+        stats: vec![(0, 1.0), (10, level), (13, 0.0), (14, 0.0), (15, 0.0), (20, 0.0), (21, 0.0), (22, 0.0)],
+        emote: Some(418),
+        ..Default::default()
+    };
+    for (i, &creature) in creatures.iter().enumerate() {
+        let spawn = spawner.spawn(&row(i as u32, entity_type::NON_PLAYER, creature, (i % 50) as f32 + 1.0)).unwrap();
+        let create = spawn.create(1, 0);
+        assert!(create.properties.iter().all(|p| p.value.is_finite()), "creature {creature}");
+        if i % 50 == 0 {
+            assert_eq!(sent_and_read(&create), create, "creature {creature}");
+        }
+    }
+    let creature = creatures[creatures.len() / 2];
+    for kind in [0, 2, 4, 5, 8, 10, 11, 12, 13, 14, 19, 32] {
+        let create = spawner.spawn(&row(1, kind, creature, 10.0)).unwrap().create(1, 0);
+        assert_eq!(sent_and_read(&create), create, "entity type {kind}");
+    }
+    assert_eq!(spawner.spawn(&row(1, entity_type::TAXI, creature, 1.0)), Err(NotSpawned::Taxi));
 }

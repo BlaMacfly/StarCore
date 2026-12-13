@@ -1,11 +1,12 @@
-//! The characters in the game, shared by every connection (NexusForever's maps): who sees whom, the movement each
-//! client sends to those who see it, and local chat.
+//! The characters in the game and the entities of their worlds, shared by every connection (NexusForever's maps): who
+//! sees whom and what, the movement each client sends to those who see it, and local chat.
 //!
 //! NexusForever splits a map into grids and checks the distance to the entities of the grids around a player;
-//! StarCore compares the distances between the players of a world directly, which gives the same result for players.
-//! Everything one connection sends another goes through the other's [`Outbox`] as an inner packet, which that
-//! connection encrypts with its own keys.
+//! StarCore compares the distances between the players of a world directly, and files the world's entities by cell
+//! ([`WorldEntities`]), which gives the same result. Everything one connection sends another goes through the other's
+//! [`Outbox`] as an inner packet, which that connection encrypts with its own keys.
 
+use crate::entities::{Spawn, WorldEntities};
 use crate::player::packet;
 use starcore_protocol::messages::entity::{
     EntityCommand, PackedF32, PackedVector3, ServerEntityCommand, ServerEntityCreate, ServerEntityDestroy,
@@ -30,8 +31,9 @@ fn shared(message: Vec<u8>) -> Packet {
     message.into()
 }
 
-fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a.iter().zip(b).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt()
+/// Whether `a` is closer than `range` to `b` (NexusForever's `SearchCheckRange`).
+fn in_range(a: [f32; 3], b: [f32; 3], range: f32) -> bool {
+    a.iter().zip(b).map(|(a, b)| (a - b) * (a - b)).sum::<f32>() < range * range
 }
 
 /// The command groups of NexusForever's `MovementManager`, in the order it sends them.
@@ -147,7 +149,10 @@ struct Present {
     movement: Movement,
     /// The entity's time counts from here (`TimeCommandGroup`, reset when the entity is created).
     entered: Instant,
+    /// The players it sees.
     visible: HashSet<u32>,
+    /// The world entities it sees.
+    seen_entities: HashSet<u32>,
     outbox: Outbox,
     /// While the player enters: what it is sent, which [`Players::enter`] returns instead of the outbox, so that the
     /// entities it sees come before the rest of the entry, as with NexusForever.
@@ -178,9 +183,22 @@ impl Present {
 struct State {
     last_guid: u32,
     players: HashMap<u32, Present>,
+    /// The entities of the worlds loaded so far.
+    worlds: HashMap<u16, WorldEntities>,
 }
 
 impl State {
+    /// The next guid no player or entity has (`EntityManager`'s counter, shared by every entity).
+    fn next_guid(&mut self) -> u32 {
+        loop {
+            self.last_guid = self.last_guid.wrapping_add(1).max(1);
+            let guid = self.last_guid;
+            if !self.players.contains_key(&guid) && !self.worlds.values().any(|world| world.contains(guid)) {
+                return guid;
+            }
+        }
+    }
+
     /// `Player.AddVisible`: the viewer receives the entity and its path.
     fn show(&mut self, viewer: u32, seen: u32) {
         let (Some(seen_player), Some(viewer_player)) = (self.players.get(&seen), self.players.get(&viewer)) else {
@@ -215,7 +233,7 @@ impl State {
             .players
             .iter()
             .filter(|&(&other, p)| {
-                other != guid && p.world_id == world_id && distance(p.movement.position, position) <= VISION_RANGE
+                other != guid && p.world_id == world_id && in_range(p.movement.position, position, VISION_RANGE)
             })
             .map(|(&other, _)| other)
             .collect();
@@ -231,6 +249,30 @@ impl State {
         for other in appearing {
             self.show(guid, other);
             self.show(other, guid);
+        }
+        self.update_entity_visibility(guid);
+    }
+
+    /// The world entities a player sees: `Player.AddVisible` sends their `ServerEntityCreate`, `RemoveVisible` a
+    /// `ServerEntityDestroy`.
+    fn update_entity_visibility(&mut self, guid: u32) {
+        let State { players, worlds, .. } = self;
+        let Some(me) = players.get_mut(&guid) else { return };
+        let Some(world) = worlds.get(&me.world_id) else { return };
+        let now = world.in_range(me.movement.position, VISION_RANGE);
+        let mut leaving: Vec<u32> = me.seen_entities.difference(&now).copied().collect();
+        let mut appearing: Vec<u32> = now.difference(&me.seen_entities).copied().collect();
+        leaving.sort_unstable();
+        appearing.sort_unstable();
+        for entity in leaving {
+            me.seen_entities.remove(&entity);
+            me.send(&shared(packet(&ServerEntityDestroy { guid: entity, unknown0: true })));
+        }
+        for entity in appearing {
+            if let Some(create) = world.create(entity) {
+                me.send(&shared(packet(&create)));
+                me.seen_entities.insert(entity);
+            }
         }
     }
 }
@@ -268,16 +310,43 @@ impl Players {
         self.state().players.values().map(|p| p.character_id).collect()
     }
 
+    /// Whether the entities of this world are loaded.
+    pub fn has_world(&self, world_id: u16) -> bool {
+        self.state().worlds.contains_key(&world_id)
+    }
+
+    /// Spawns the entities of a world, unless they are already, and shows them to the players there. Returns how
+    /// many the world has.
+    pub fn add_world(&self, world_id: u16, spawns: Vec<Spawn>) -> usize {
+        let mut state = self.state();
+        if let Some(world) = state.worlds.get(&world_id) {
+            return world.len();
+        }
+        let world = WorldEntities::new(spawns, || state.next_guid());
+        let count = world.len();
+        state.worlds.insert(world_id, world);
+        let present: Vec<u32> = state.players.iter().filter(|(_, p)| p.world_id == world_id).map(|(&g, _)| g).collect();
+        for guid in present {
+            state.update_entity_visibility(guid);
+        }
+        count
+    }
+
+    /// The guids of the world entities a player sees.
+    pub fn seen_entities(&self, guid: u32) -> Vec<u32> {
+        let state = self.state();
+        let mut seen: Vec<u32> =
+            state.players.get(&guid).map(|p| p.seen_entities.iter().copied().collect()).unwrap_or_default();
+        seen.sort_unstable();
+        seen
+    }
+
     /// Adds a player to its world (`Player.OnAddToMap`'s vision update). Returns its guid and what its client must
-    /// receive now: its own entity, then those of the players it sees. Those who see it are sent its entity through
-    /// their outboxes.
+    /// receive now: its own entity, then those of the players and the world entities it sees. Those who see it are
+    /// sent its entity through their outboxes.
     pub fn enter(&self, arrival: Arrival) -> (u32, Vec<Packet>) {
         let mut state = self.state();
-        state.last_guid = state.last_guid.wrapping_add(1).max(1);
-        while state.players.contains_key(&state.last_guid) {
-            state.last_guid = state.last_guid.wrapping_add(1).max(1);
-        }
-        let guid = state.last_guid;
+        let guid = state.next_guid();
         let present = Present {
             account_id: arrival.account_id,
             character_id: arrival.character_id,
@@ -287,6 +356,7 @@ impl Players {
             movement: arrival.movement,
             entered: Instant::now(),
             visible: HashSet::new(),
+            seen_entities: HashSet::new(),
             outbox: arrival.outbox,
             held: Some(Vec::new()),
         };
@@ -345,7 +415,7 @@ impl Players {
         let (world_id, position) = (me.world_id, me.movement.position);
         let message = shared(message);
         for (&other, player) in &mut state.players {
-            if other != guid && player.world_id == world_id && distance(player.movement.position, position) <= range {
+            if other != guid && player.world_id == world_id && in_range(player.movement.position, position, range) {
                 player.send(&message);
             }
         }
@@ -453,6 +523,63 @@ mod tests {
         assert_eq!(received(&mut inbox_c), [Opcode::ServerEntityDestroy]);
         assert_eq!(players.len(), 2);
         assert!(players.leave(b).is_none());
+    }
+
+    #[test]
+    fn players_see_the_world_entities_within_range() {
+        use crate::entities::spawns;
+        use crate::game_data::GameData;
+        use starcore_database::WorldEntity;
+
+        let players = Players::new();
+        // A player already there sees the entities as soon as the world loads.
+        let (first, mut first_inbox, _) = arrive(&players, 1, [0.0; 3]);
+        let row = |id: u32, x: f32| WorldEntity {
+            id,
+            entity_type: 5,
+            creature: 7,
+            world: 870,
+            position: [x, 0.0, 0.0],
+            ..Default::default()
+        };
+        let (spawned, left_out) = spawns(&GameData::default(), &[row(1, 50.0), row(2, 200.0), row(3, 1000.0)]);
+        assert!(left_out.is_empty());
+        assert!(!players.has_world(870));
+        assert_eq!(players.add_world(870, spawned.clone()), 3);
+        assert!(players.has_world(870));
+        assert_eq!(players.add_world(870, spawned), 3, "loaded once");
+        assert_eq!(received(&mut first_inbox), [Opcode::ServerEntityCreate]);
+        let near = players.seen_entities(first);
+        assert_eq!(near.len(), 1);
+        assert!(near[0] != first, "players and entities share the guids");
+
+        // A newcomer gets the entities it sees with its entry; walking brings others into view and takes them away.
+        let (second, mut second_inbox, seen) = arrive(&players, 2, [100.0, 0.0, 0.0]);
+        assert_eq!(
+            seen,
+            [
+                Opcode::ServerEntityCreate,
+                Opcode::ServerSetUnitPathType,
+                Opcode::ServerEntityCreate,
+                Opcode::ServerEntityCreate
+            ],
+            "the first player, then the entities at 50 and 200"
+        );
+        assert_eq!(players.seen_entities(second).len(), 2);
+        assert_eq!(received(&mut first_inbox), [Opcode::ServerEntityCreate, Opcode::ServerSetUnitPathType]);
+        players.moved(second, &[EntityCommand::SetPosition { position: [950.0, 0.0, 0.0], blend: false }]);
+        assert_eq!(
+            received(&mut second_inbox),
+            [
+                Opcode::ServerEntityDestroy,
+                Opcode::ServerEntityDestroy,
+                Opcode::ServerEntityDestroy,
+                Opcode::ServerEntityCreate
+            ],
+            "the first player and both entities go, the one at 1000 comes"
+        );
+        let (_, _, seen) = arrive(&players, 3, [0.0, 0.0, 50.0]);
+        assert_eq!(seen.len(), 3, "the first player (entity and path) and the entity at 50");
     }
 
     #[test]

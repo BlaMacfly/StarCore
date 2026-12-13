@@ -90,6 +90,15 @@ pub struct UnitProperty {
     pub flags: u32,
 }
 
+/// The rows of `Creature2ArcheType`, `Creature2Difficulty` and `Creature2Tier` a `Creature2` row points to: their
+/// `unitPropertyMultiplier`s scale a creature's properties.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct CreatureEntry {
+    pub archetype: u32,
+    pub difficulty: u32,
+    pub tier: u32,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct GameData {
     /// `Item2` by id.
@@ -133,6 +142,16 @@ pub struct GameData {
     pub world_assets: HashMap<u32, String>,
     /// `WorldZone` ids.
     pub world_zones: HashSet<u32>,
+    /// `Creature2` by id.
+    pub creatures: HashMap<u32, CreatureEntry>,
+    /// `Creature2ArcheType.unitPropertyMultiplier000` to `199` by id.
+    pub creature_archetypes: HashMap<u32, Vec<f32>>,
+    /// `Creature2Difficulty.unitPropertyMultiplier000` to `199` by id.
+    pub creature_difficulties: HashMap<u32, Vec<f32>>,
+    /// `Creature2Tier.unitPropertyMultiplier000` to `199` by id.
+    pub creature_tiers: HashMap<u32, Vec<f32>>,
+    /// `Emotes` by id: the `StandState` the emote puts its performer in, when it changes it (`ChangesStandState`).
+    pub emote_stand_states: HashMap<u32, Option<u32>>,
     pub customisation: Customisation,
     pub names: NameFilter,
 }
@@ -332,6 +351,36 @@ impl GameData {
         data.world_assets = table.rows().map(|row| (row.id(), row.get(asset))).collect();
 
         data.world_zones = open("WorldZone")?.rows().map(|row| row.id()).collect();
+
+        let table = open("Creature2")?;
+        let (archetype, difficulty) = (table.column("creature2ArcheTypeId")?, table.column("creature2DifficultyId")?);
+        let tier = table.column("creature2TierId")?;
+        data.creatures = table
+            .rows()
+            .map(|row| {
+                let entry = CreatureEntry {
+                    archetype: row.get(archetype),
+                    difficulty: row.get(difficulty),
+                    tier: row.get(tier),
+                };
+                (row.id(), entry)
+            })
+            .collect();
+        let multipliers = |name: &str| -> Result<HashMap<u32, Vec<f32>>, DataError> {
+            let table = open(name)?;
+            let columns = (0..200)
+                .map(|i| table.column::<f32>(&format!("unitPropertyMultiplier{i:03}")))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(table.rows().map(|row| (row.id(), columns.iter().map(|&c| row.get(c)).collect())).collect())
+        };
+        data.creature_archetypes = multipliers("Creature2ArcheType")?;
+        data.creature_difficulties = multipliers("Creature2Difficulty")?;
+        data.creature_tiers = multipliers("Creature2Tier")?;
+
+        let table = open("Emotes")?;
+        let (changes, stand_state) = (table.column::<bool>("ChangesStandState")?, table.column::<u32>("StandState")?);
+        data.emote_stand_states =
+            table.rows().map(|row| (row.id(), row.get(changes).then(|| row.get(stand_state)))).collect();
 
         data.customisation = Customisation::load(tbl_dir)?;
         data.names = NameFilter::load(tbl_dir)?;

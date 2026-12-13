@@ -92,6 +92,7 @@ where
         tracing::warn!(character = character_id, world = world_id, "character in an unknown world");
         return connection.send(&refuse(CharacterSelectResult::Failed)).await;
     }
+    world.load_world(world_id).await?;
     world.characters.set_online(character_id).await?;
     let player = PlayerState::new(&world.game, &world.base_properties, details, &world.ids);
     let character = &player.details.character;

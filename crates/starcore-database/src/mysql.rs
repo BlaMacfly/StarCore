@@ -844,6 +844,15 @@ impl WorldDatabase {
     pub async fn check_schema(&self) -> Result<SchemaStatus, DbError> {
         Ok(schema::check(&self.pool, schema::WORLD_MIGRATION).await?)
     }
+
+    /// How many entities the maps spawn, all worlds together (those of public events left out).
+    pub async fn entity_count(&self) -> Result<i64, DbError> {
+        Ok(sqlx::query_scalar(
+            "SELECT COUNT(*) FROM entity e WHERE NOT EXISTS (SELECT 1 FROM entity_event ev WHERE ev.id = e.id)",
+        )
+        .fetch_one(&self.pool)
+        .await?)
+    }
 }
 
 /// The `entity` columns of a spawn.

@@ -1,13 +1,13 @@
 //! The whole login down to the character screen, over TCP on ephemeral ports: STS, Auth, then the world server;
-//! then character creation and deletion, and two players meeting in the game.
+//! then character creation and deletion, two players meeting in the game, and the creatures of the world database.
 
 use starcore_auth::AuthConfig;
 use starcore_command::{Commands, Shutdown};
 use starcore_crypto::srp6::generate_salt_and_verifier;
 use starcore_database::rbac::{permission, role};
 use starcore_database::{
-    AuthStore, CharacterSummary, DeletionBlockers, LogoutSave, MemoryAuthStore, MemoryCharacterStore, Realm,
-    RealmMessageRow, StartLocation,
+    AuthStore, CharacterSummary, DeletionBlockers, LogoutSave, MemoryAuthStore, MemoryCharacterStore, MemoryWorldStore,
+    Realm, RealmMessageRow, StartLocation, WorldEntity,
 };
 use starcore_protocol::Opcode;
 use starcore_protocol::message::{Packet, ServerMessageRead};
@@ -15,7 +15,7 @@ use starcore_protocol::messages::auth::ServerRealmInfo;
 use starcore_protocol::messages::chat::{Channel, ClientChat, ServerChat, ServerChatAccept, ServerChatResult};
 use starcore_protocol::messages::entity::{
     ClientCommands, ClientEntityCommand, EntityCommand, EntityModel, PackedVector3, ServerEntityCommand,
-    ServerEntityCreate, ServerEntityDestroy, ServerSetUnitPathType,
+    ServerEntityCreate, ServerEntityDestroy, ServerSetUnitPathType, entity_type,
 };
 use starcore_protocol::messages::player::{
     ClientEnteredWorld, ClientLogoutConfirm, ClientLogoutRequest, ServerChangeWorld, ServerLogout, ServerLogoutUpdate,
@@ -28,7 +28,7 @@ use starcore_sts::StsConfig;
 use starcore_testkit::{AuthClient, AuthOutcome, StsClient, WorldClient};
 use starcore_world::customisation::{Customisation, CustomisationEntry};
 use starcore_world::game::channel;
-use starcore_world::game_data::{CreationEntry, ItemEntry};
+use starcore_world::game_data::{CreationEntry, CreatureEntry, ItemEntry};
 use starcore_world::names::NameFilter;
 use starcore_world::session::World;
 use starcore_world::{GameData, WorldConfig};
@@ -48,6 +48,8 @@ const MOTD: &str = "Bienvenue sur StarCore !";
 struct Servers {
     store: MemoryAuthStore,
     characters: MemoryCharacterStore,
+    /// The world database: empty until a test fills it, before the first player enters.
+    world_entities: MemoryWorldStore,
     account_id: u32,
     other_account_id: u32,
     sts: SocketAddr,
@@ -110,12 +112,14 @@ impl Servers {
             ..Default::default()
         };
         let commands = Commands::new(store.clone(), role::PLAYER, Shutdown::new(shutdown.clone()));
+        let world_entities = MemoryWorldStore::new();
         let world_state = World::new(store.clone(), characters.clone(), Arc::new(game_data()), config)
             .await
             .unwrap()
-            .with_commands(commands);
+            .with_commands(commands)
+            .with_world_store(world_entities.clone());
         tokio::spawn(starcore_world::serve(world_listener, world_state, shutdown.clone()));
-        Self { store, characters, account_id, other_account_id, sts, auth, world, shutdown }
+        Self { store, characters, world_entities, account_id, other_account_id, sts, auth, world, shutdown }
     }
 
     /// STS then Auth: the realm hand-off.
@@ -194,6 +198,7 @@ fn game_data() -> GameData {
         customisation: Customisation::new(&[(1, 0), (30, 167)], &[(2, 1, 1)], &[race, look]),
         names: NameFilter::new(&[("darn".into(), 0)]),
         world_assets: HashMap::from([(3460, "Map\\NewPlayerExperience".into())]),
+        creatures: HashMap::from([(900, CreatureEntry::default())]),
         ..Default::default()
     }
 }
@@ -555,4 +560,63 @@ async fn saved(characters: &MemoryCharacterStore, character_id: u64) -> LogoutSa
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     panic!("character {character_id} not saved");
+}
+
+#[tokio::test]
+async fn creatures_stand_in_the_world() {
+    let servers = Servers::start().await;
+    let start = [29.1, -853.8, -560.1];
+    let entity = |id: u32, entity_type: u8, x: f32| WorldEntity {
+        id,
+        entity_type,
+        creature: 900,
+        world: 3460,
+        position: [start[0] + x, start[1], start[2]],
+        rotation: [1.25, 0.0, 0.0],
+        display_info: 22283,
+        faction1: 171,
+        faction2: 171,
+        ..Default::default()
+    };
+    let vendor = WorldEntity { vendor: true, emote: Some(0), ..entity(10, entity_type::NON_PLAYER, 10.0) };
+    servers.world_entities.add_entity(vendor);
+    servers.world_entities.add_entity(entity(11, entity_type::DOOR, -20.0));
+    servers.world_entities.add_entity(entity(12, entity_type::TAXI, 5.0));
+    servers.world_entities.add_entity(entity(13, entity_type::HARVEST_UNIT, 400.0));
+    servers.world_entities.add_entity(WorldEntity { world: 22, ..entity(14, entity_type::HARVEST_UNIT, 0.0) });
+
+    let mut client = servers.world_client().await;
+    assert_eq!(client.create_character(&create(1, "Étoile Filante")).await.unwrap().character_id, 1);
+    let entry = client.enter_world(1).await.unwrap();
+    use Opcode::ServerEntityCreate as Create;
+    assert_eq!(opcodes(&entry), entry_opcodes(&[Create, Create], 2), "the vendor and the door; not the taxi");
+    let seen: Vec<ServerEntityCreate> =
+        entry.iter().filter(|p| p.opcode == Create as u16).map(|p| p.decode_server().unwrap()).collect();
+    let (player, vendor, door) = (&seen[0], &seen[1], &seen[2]);
+    assert_eq!(
+        vendor.model,
+        EntityModel::Creature { entity_type: entity_type::NON_PLAYER, creature_id: 900, quest_checklist_idx: 0 }
+    );
+    assert_eq!((vendor.create_flags, vendor.faction1, vendor.display_info), (0x04, 171, 22283));
+    assert_eq!(vendor.commands[1], EntityCommand::SetPosition { position: [39.1, -853.8, -560.1], blend: false });
+    assert_eq!(vendor.commands[4], EntityCommand::SetRotation { rotation: [1.25, 0.0, 0.0], blend: false });
+    assert_eq!(door.model, EntityModel::Object { entity_type: entity_type::DOOR, creature_id: 900 });
+    assert!(vendor.guid < door.guid && door.guid < player.guid, "the world's entities spawn before its first player");
+    client.send(&ClientEnteredWorld { world_zone_id: 0 }).await.unwrap();
+    client.expect::<ServerPlayerEnteredWorld>().await.unwrap();
+
+    // Walking to the harvest node: the vendor and the door go out of view, the node comes.
+    let movement = ClientEntityCommand {
+        time: 1000,
+        commands: ClientCommands(vec![EntityCommand::SetPosition {
+            position: [start[0] + 390.0, start[1], start[2]],
+            blend: true,
+        }]),
+    };
+    client.send(&movement).await.unwrap();
+    let gone: [ServerEntityDestroy; 2] = [client.expect().await.unwrap(), client.expect().await.unwrap()];
+    assert_eq!(gone.map(|d| d.guid), [vendor.guid, door.guid]);
+    let node: ServerEntityCreate = client.expect().await.unwrap();
+    assert_eq!(node.model, EntityModel::Object { entity_type: entity_type::HARVEST_UNIT, creature_id: 900 });
+    assert_eq!(node.guid, door.guid + 1, "the taxi was left out");
 }

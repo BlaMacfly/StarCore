@@ -20,6 +20,16 @@ password = ""
 name = "nexus_forever_character"
 max_connections = 8
 
+[database.world]
+# NexusForever's world database (what the maps spawn: creatures, doors, mailboxes...), read only. Without this
+# section, StarCore uses the character database's server and credentials, with the name below.
+host = "127.0.0.1"
+port = 3306
+user = "nexusforever"
+password = ""
+name = "nexus_forever_world"
+max_connections = 8
+
 [sts]
 # STS server: password check (SRP6) and game tokens. The client connects to port 6600.
 enabled = true

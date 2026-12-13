@@ -26,11 +26,23 @@ pub struct Databases {
     pub auth: DatabaseConfig,
     /// NexusForever's character database (`nexus_forever_character`), used by the world server.
     pub character: DatabaseConfig,
+    /// NexusForever's world database (`nexus_forever_world`), read by the world server. Absent: on the character
+    /// database's server, with its credentials (see [`Databases::world`]).
+    pub world: Option<DatabaseConfig>,
+}
+
+impl Databases {
+    /// The world database's settings: those of `[database.world]`, else the character database's with the world
+    /// database's name.
+    pub fn world(&self) -> DatabaseConfig {
+        self.world.clone().unwrap_or_else(|| DatabaseConfig { name: WORLD_DATABASE.into(), ..self.character.clone() })
+    }
 }
 
 /// Database names used when the configuration leaves them empty (NexusForever's).
 pub const AUTH_DATABASE: &str = "nexus_forever_auth";
 pub const CHARACTER_DATABASE: &str = "nexus_forever_character";
+pub const WORLD_DATABASE: &str = "nexus_forever_world";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -215,10 +227,13 @@ impl Default for LogSection {
 impl Config {
     pub fn parse(text: &str) -> Result<Self, toml::de::Error> {
         let mut config: Self = toml::from_str(text)?;
+        let Databases { auth, character, world } = &mut config.database;
         for (database, name) in
-            [(&mut config.database.auth, AUTH_DATABASE), (&mut config.database.character, CHARACTER_DATABASE)]
+            [(Some(auth), AUTH_DATABASE), (Some(character), CHARACTER_DATABASE), (world.as_mut(), WORLD_DATABASE)]
         {
-            if database.name.is_empty() {
+            if let Some(database) = database
+                && database.name.is_empty()
+            {
                 database.name = name.into();
             }
         }
@@ -259,6 +274,7 @@ mod tests {
         assert_eq!(config.auth.bind.port(), 23115);
         assert_eq!(config.database.auth.name, "nexus_forever_auth");
         assert_eq!(config.database.character.name, "nexus_forever_character");
+        assert_eq!(config.database.world().name, "nexus_forever_world");
         assert_eq!(config.world.bind.port(), 24000);
         assert_eq!(config.world.server_config().realm_id, 1);
         assert!(!config.soap.enabled);
@@ -287,6 +303,11 @@ mod tests {
             (CHARACTER_DATABASE, 3400)
         );
         assert_eq!(config.database.auth.name, AUTH_DATABASE);
+        let world = config.database.world();
+        assert_eq!((world.name.as_str(), world.port), (WORLD_DATABASE, 3400), "on the character database's server");
+        let config = Config::parse("[database.character]\nport = 3400\n[database.world]\nport = 3500\n").unwrap();
+        let world = config.database.world();
+        assert_eq!((world.name.as_str(), world.port), (WORLD_DATABASE, 3500));
     }
 
     #[test]

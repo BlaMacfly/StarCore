@@ -50,8 +50,8 @@ const UNIT_PROPERTY_STATIC: u32 = 0x01;
 /// `Property.MoveSpeedMultiplier`: `CreatureLevel` has 100 columns, so properties from here on use the last row,
 /// at `property - 100`.
 const PROPERTY_MOVE_SPEED_MULTIPLIER: u32 = 100;
-const PROPERTY_BASE_HEALTH: u8 = 7;
-const PROPERTY_SHIELD_CAPACITY_MAX: u8 = 41;
+pub(crate) const PROPERTY_BASE_HEALTH: u8 = 7;
+pub(crate) const PROPERTY_SHIELD_CAPACITY_MAX: u8 = 41;
 /// `AccountCurrencyType.PromotionToken`: NexusForever does not load it.
 const CURRENCY_PROMOTION_TOKEN: u8 = 13;
 /// `MatchType.None`.
@@ -82,7 +82,7 @@ pub fn all_properties() -> impl Iterator<Item = u32> {
 }
 
 /// `StatType` of a stat, from the attributes of NexusForever's `Stat` enum: 0 integer, 1 float, 2 data.
-fn stat_type(stat: u8) -> Option<u8> {
+pub(crate) fn stat_type(stat: u8) -> Option<u8> {
     match stat {
         0 | 10 | 11 | 13 | 14 | 15 | 17 | 20 | 21 | 22 | 26 => Some(0),
         1..=9 | 19 | 23..=25 => Some(1),
