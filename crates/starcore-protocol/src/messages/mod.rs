@@ -4,6 +4,7 @@
 pub mod auth;
 pub mod chat;
 pub mod entity;
+pub mod item;
 pub mod player;
 pub mod shared;
 pub mod world;

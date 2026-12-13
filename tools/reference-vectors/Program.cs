@@ -984,6 +984,77 @@ string StsReply(uint statusCode, string status, StsWritable message, uint sequen
         throw new Exception("ClientLogoutRequest");
 }
 
+// ---------------------------------------------------------------- world server: inventory and items
+{
+    T ReadClient<T>(byte[] data) where T : IReadable, new()
+    {
+        var message = new T();
+        using var reader = new GamePacketReader(new MemoryStream(data));
+        message.Read(reader);
+        return message;
+    }
+    // `ItemLocation` as the client writes it: 9-bit location, 32-bit bag index.
+    void Location(GamePacketWriter w, uint location, uint bagIndex) { w.Write(location, 9u); w.Write(bagIndex); }
+    W.Item.ItemDragDrop DragDrop(ulong guid, uint location, byte bagSlot) => new()
+    {
+        ItemGuid = guid,
+        DragDrop = new W.Item.InventoryId { Location = (GS.Entity.InventoryLocation)location, BagSlot = bagSlot },
+    };
+
+    byte[] clientMove = Bits(w => { Location(w, 0, 16); Location(w, 1, 300); });
+    var moveRead = ReadClient<W.Item.ClientItemMove>(clientMove);
+    if ((uint)moveRead.From.Location != 0 || moveRead.From.BagIndex != 16 || (uint)moveRead.To.Location != 1 || moveRead.To.BagIndex != 300)
+        throw new Exception("ClientItemMove");
+    byte[] clientSplit = Bits(w => { w.Write(0x0102030405060708ul); Location(w, 1, 7); w.Write(5u); });
+    var splitRead = ReadClient<W.Item.ClientItemSplit>(clientSplit);
+    if (splitRead.ItemGuid != 0x0102030405060708ul || (uint)splitRead.Location.Location != 1 || splitRead.Location.BagIndex != 7 || splitRead.Count != 5)
+        throw new Exception("ClientItemSplit");
+    byte[] clientDelete = Bits(w => Location(w, 2, 31));
+    var deleteRead = ReadClient<W.Item.ClientItemDelete>(clientDelete);
+    if ((uint)deleteRead.From.Location != 2 || deleteRead.From.BagIndex != 31)
+        throw new Exception("ClientItemDelete");
+
+    root["world_items"] = new JsonObject
+    {
+        ["client_item_move"] = Hex(clientMove),
+        ["client_item_split"] = Hex(clientSplit),
+        ["client_item_delete"] = Hex(clientDelete),
+        ["item_move"] = Hex(Bits(new W.Item.ServerItemMove { To = DragDrop(0x1122334455667788ul, 1, 15) }.Write)),
+        ["item_swap"] = Hex(Bits(new W.Item.ServerItemSwap { To = DragDrop(41, 0, 16), From = DragDrop(42, 1, 3) }.Write)),
+        // `Inventory.ItemLocationToDragDropData` for an item no longer in a bag (`InventoryLocation.None`).
+        ["item_swap_deleted"] = Hex(Bits(new W.Item.ServerItemSwap { To = DragDrop(41, ushort.MaxValue, 0), From = DragDrop(42, 1, 3) }.Write)),
+        ["item_delete"] = Hex(Bits(new W.Item.ServerItemDelete { ItemGuid = 43, Reason = WStatic.ItemUpdateReason.Loot }.Write)),
+        ["item_stack_count_update"] = Hex(Bits(new W.Item.ServerItemStackCountUpdate { ItemGuid = 44, StackCount = 17, Reason = WStatic.ItemUpdateReason.NoReason }.Write)),
+        ["item_error"] = Hex(Bits(new W.Item.ServerItemError { ItemGuid = 45, ErrorCode = WStatic.GenericError.ItemNotValidForSlot }.Write)),
+        ["entity_visual_update"] = Hex(Bits(new W.ServerEntityVisualUpdate
+        {
+            UnitId = 77,
+            Race = 4,
+            Sex = 1,
+            ItemVisuals =
+            {
+                new W.Shared.ItemVisual { Slot = GS.Entity.ItemSlot.ArmorChest, DisplayId = 0x7FFF, ColourSetId = 3, DyeData = 4 },
+                new W.Shared.ItemVisual { Slot = GS.Entity.ItemSlot.WeaponPrimary, DisplayId = 1234 },
+            },
+        }.Write)),
+        ["entity_properties_update"] = Hex(Bits(new W.ServerEntityPropertiesUpdate
+        {
+            UnitId = 77,
+            Properties =
+            {
+                new W.Shared.PropertyValue { Property = (GS.Entity.Property)7, BaseValue = 200f, Value = 263.5f },
+                new W.Shared.PropertyValue { Property = (GS.Entity.Property)42, BaseValue = 0f, Value = 12.25f },
+            },
+        }.Write)),
+        ["entity_health_update"] = Hex(Bits(new W.ServerEntityHealthUpdate { UnitId = 77, Health = 263 }.Write)),
+        ["entity_stat_update_integer"] = Hex(Bits(new W.ServerEntityStatUpdateInteger
+        {
+            UnitId = 77,
+            Stat = new W.Shared.StatValueUpdate { Stat = GS.Entity.Stat.Shield, Type = GS.Entity.StatType.Integer, Value = 450f },
+        }.Write)),
+    };
+}
+
 // ---------------------------------------------------------------- password provider (account creation)
 {
     byte[] s = Pattern(16, 17, 3);

@@ -999,3 +999,76 @@ fn world_entity_messages() {
     }
     assert_eq!(EntityModel::world(entity_type::TAXI, 1, 0), None, "NexusForever cannot build a taxi's model");
 }
+
+#[test]
+fn world_item_messages() {
+    use starcore_protocol::messages::entity::*;
+    use starcore_protocol::messages::item::*;
+    use starcore_protocol::messages::player::ItemLocation;
+    use starcore_protocol::messages::world::ItemVisual;
+    let v = vectors();
+    let e = &v["world_items"];
+
+    fn read_client<M: message::ClientMessage>(data: &[u8]) -> M {
+        let mut r = BitReader::new(data);
+        let message = M::read(&mut r).unwrap();
+        assert!(r.bytes_remaining() <= 1, "payload not fully read");
+        message
+    }
+    let at = |location, bag_index| ItemLocation { location, bag_index };
+    assert_eq!(
+        read_client::<ClientItemMove>(&bytes(&e["client_item_move"])),
+        ClientItemMove { from: at(0, 16), to: at(1, 300) }
+    );
+    assert_eq!(
+        read_client::<ClientItemSplit>(&bytes(&e["client_item_split"])),
+        ClientItemSplit { item_guid: 0x0102_0304_0506_0708, location: at(1, 7), count: 5 }
+    );
+    assert_eq!(read_client::<ClientItemDelete>(&bytes(&e["client_item_delete"])), ClientItemDelete { from: at(2, 31) });
+
+    check(e, "item_move", ServerItemMove { to: ItemDragDrop::new(0x1122_3344_5566_7788, 1, 15) });
+    check(e, "item_swap", ServerItemSwap { to: ItemDragDrop::new(41, 0, 16), from: ItemDragDrop::new(42, 1, 3) });
+    // An item that is in no bag any more: `None` overflows into the count, so it does not read back the same.
+    let deleted = ServerItemSwap { to: ItemDragDrop::new(41, LOCATION_NONE, 0), from: ItemDragDrop::new(42, 1, 3) };
+    check_written(e, "item_swap_deleted", &deleted);
+    assert_eq!(
+        read_back::<ServerItemSwap>(&payload(&deleted)).to.drag_drop,
+        InventoryId { bag_slot: 0, location: 0xFF, count: 0xFF }
+    );
+    assert_eq!(InventoryId::of(1, 300), InventoryId { bag_slot: 0xFF, location: LOCATION_NONE, count: 0 });
+    check(e, "item_delete", ServerItemDelete { item_guid: 43, reason: reason::LOOT });
+    check(
+        e,
+        "item_stack_count_update",
+        ServerItemStackCountUpdate { item_guid: 44, stack_count: 17, reason: reason::NO_REASON },
+    );
+    check(e, "item_error", ServerItemError { item_guid: 45, error_code: error::ITEM_NOT_VALID_FOR_SLOT });
+
+    check(
+        e,
+        "entity_visual_update",
+        ServerEntityVisualUpdate {
+            unit_id: 77,
+            race: 4,
+            sex: 1,
+            item_visuals: vec![
+                ItemVisual { slot: 1, display_id: 0x7FFF, colour_set_id: 3, dye_data: 4 },
+                ItemVisual { slot: 20, display_id: 1234, ..Default::default() },
+            ],
+            ..Default::default()
+        },
+    );
+    check(
+        e,
+        "entity_properties_update",
+        ServerEntityPropertiesUpdate {
+            unit_id: 77,
+            properties: vec![
+                PropertyValue { property: 7, base_value: 200.0, value: 263.5 },
+                PropertyValue { property: 42, base_value: 0.0, value: 12.25 },
+            ],
+        },
+    );
+    check(e, "entity_health_update", ServerEntityHealthUpdate { unit_id: 77, health: 263, unknown0: false });
+    check(e, "entity_stat_update_integer", ServerEntityStatUpdateInteger { unit_id: 77, stat: 20, value: 450 });
+}

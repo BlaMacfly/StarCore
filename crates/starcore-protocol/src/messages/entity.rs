@@ -911,6 +911,55 @@ pub struct ServerSetUnitPathType {
     pub path: u8,
 }
 
+/// What a unit looks like now: every visual it has (`WorldEntity.BuildVisualUpdate`; a player's adds its race and
+/// sex).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Message)]
+#[message(server, opcode = ServerEntityVisualUpdate)]
+pub struct ServerEntityVisualUpdate {
+    pub unit_id: u32,
+    #[field(bits = 5)]
+    pub race: u8,
+    #[field(bits = 2)]
+    pub sex: u8,
+    #[field(bits = 18)]
+    pub creature_id: u32,
+    #[field(bits = 17)]
+    pub display_info: u32,
+    #[field(bits = 15)]
+    pub outfit_info: u16,
+    pub item_color_set_id: u32,
+    pub unknown6: bool,
+    pub item_visuals: Vec<ItemVisual>,
+}
+
+/// The properties of a unit that changed.
+#[derive(Debug, Clone, Default, PartialEq, Message)]
+#[message(server, opcode = ServerEntityPropertiesUpdate)]
+pub struct ServerEntityPropertiesUpdate {
+    pub unit_id: u32,
+    #[field(count = 8)]
+    pub properties: Vec<PropertyValue>,
+}
+
+/// Another unit's health, which refreshes its health bar.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Message)]
+#[message(server, opcode = ServerEntityHealthUpdate)]
+pub struct ServerEntityHealthUpdate {
+    pub unit_id: u32,
+    pub health: u32,
+    pub unknown0: bool,
+}
+
+/// An integer stat of a unit changed (`StatValueUpdate`: the stat, then the value with no type).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Message)]
+#[message(server, opcode = ServerEntityStatUpdateInteger)]
+pub struct ServerEntityStatUpdateInteger {
+    pub unit_id: u32,
+    #[field(bits = 5)]
+    pub stat: u8,
+    pub value: u32,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
