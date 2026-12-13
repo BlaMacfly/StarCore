@@ -664,11 +664,83 @@ pub struct PlayerEntityModel {
     pub title: u16,
 }
 
-/// An entity's type (6 bits) and the model that goes with it. Only players are modelled so far.
+/// `EntityType` values.
+pub mod entity_type {
+    pub const NON_PLAYER: u8 = 0;
+    pub const CHEST: u8 = 1;
+    pub const DESTRUCTIBLE: u8 = 2;
+    pub const VEHICLE: u8 = 3;
+    pub const DOOR: u8 = 4;
+    pub const HARVEST_UNIT: u8 = 5;
+    pub const CORPSE_UNIT: u8 = 6;
+    pub const MOUNT: u8 = 7;
+    pub const COLLECTABLE_UNIT: u8 = 8;
+    pub const TAXI: u8 = 9;
+    pub const SIMPLE: u8 = 10;
+    pub const PLATFORM: u8 = 11;
+    pub const MAIL_BOX: u8 = 12;
+    pub const AI_TURRET: u8 = 13;
+    pub const INSTANCE_PORTAL: u8 = 14;
+    pub const BIND_POINT: u8 = 19;
+    pub const PLAYER: u8 = 20;
+    pub const SIMPLE_COLLIDABLE: u8 = 32;
+}
+
+/// Entity types whose model is a creature id and a quest checklist index.
+const CREATURE_MODELS: [u8; 6] = [
+    entity_type::NON_PLAYER,
+    entity_type::COLLECTABLE_UNIT,
+    entity_type::SIMPLE,
+    entity_type::PLATFORM,
+    entity_type::AI_TURRET,
+    entity_type::SIMPLE_COLLIDABLE,
+];
+/// Entity types whose model is a creature id only.
+const OBJECT_MODELS: [u8; 5] = [
+    entity_type::DESTRUCTIBLE,
+    entity_type::DOOR,
+    entity_type::HARVEST_UNIT,
+    entity_type::MAIL_BOX,
+    entity_type::BIND_POINT,
+];
+
+/// An entity's type (6 bits) and the model that goes with it: players, and the entity types of NexusForever's world
+/// database.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EntityModel {
     /// `EntityType.Player` (20).
     Player(PlayerEntityModel),
+    /// A creature (18 bits) and its quest checklist index: `NonPlayerEntityModel`, `CollectableUnitEntityModel`,
+    /// `SimpleEntityModel`, `PlatformEntityModel`, `AiTurretEntityModel`, `SimpleCollidableEntityModel`.
+    Creature { entity_type: u8, creature_id: u32, quest_checklist_idx: u8 },
+    /// A creature (18 bits) only: `DestructibleEntityModel`, `DoorEntityModel`, `HarvestUnitEntityModel`,
+    /// `MailboxEntityModel`, `BindpointEntityModel`.
+    Object { entity_type: u8, creature_id: u32 },
+    /// `InstancePortalEntityModel` (14).
+    InstancePortal { creature_id: u32, remaining_time_ms: u32 },
+}
+
+impl EntityModel {
+    /// The model of a world database entity of this type, if StarCore models it.
+    pub fn world(entity_type: u8, creature_id: u32, quest_checklist_idx: u8) -> Option<Self> {
+        if CREATURE_MODELS.contains(&entity_type) {
+            Some(Self::Creature { entity_type, creature_id, quest_checklist_idx })
+        } else if OBJECT_MODELS.contains(&entity_type) {
+            Some(Self::Object { entity_type, creature_id })
+        } else if entity_type == entity_type::INSTANCE_PORTAL {
+            Some(Self::InstancePortal { creature_id, remaining_time_ms: 0 })
+        } else {
+            None
+        }
+    }
+
+    pub fn entity_type(&self) -> u8 {
+        match self {
+            Self::Player(_) => entity_type::PLAYER,
+            Self::Creature { entity_type, .. } | Self::Object { entity_type, .. } => *entity_type,
+            Self::InstancePortal { .. } => entity_type::INSTANCE_PORTAL,
+        }
+    }
 }
 
 impl Default for EntityModel {
@@ -679,18 +751,39 @@ impl Default for EntityModel {
 
 impl Field for EntityModel {
     fn write_field(&self, w: &mut BitWriter, _bits: Option<u32>) {
+        w.write_bits(u64::from(self.entity_type()), 6);
         match self {
-            Self::Player(model) => {
-                w.write_bits(20, 6);
-                model.write_field(w, None);
+            Self::Player(model) => model.write_field(w, None),
+            Self::Creature { creature_id, quest_checklist_idx, .. } => {
+                w.write_bits(u64::from(*creature_id), 18);
+                w.write_u8(*quest_checklist_idx);
+            }
+            Self::Object { creature_id, .. } => w.write_bits(u64::from(*creature_id), 18),
+            Self::InstancePortal { creature_id, remaining_time_ms } => {
+                w.write_bits(u64::from(*creature_id), 18);
+                w.write_u32(*remaining_time_ms);
             }
         }
     }
     fn read_field(r: &mut BitReader<'_>, _bits: Option<u32>) -> Result<Self, ReadError> {
-        match r.read_bits(6)? {
-            20 => Ok(Self::Player(PlayerEntityModel::read_field(r, None)?)),
-            _ => Err(ReadError::InvalidValue("entity type StarCore does not model")),
+        let entity_type = r.read_bits(6)? as u8;
+        if entity_type == entity_type::PLAYER {
+            return Ok(Self::Player(PlayerEntityModel::read_field(r, None)?));
         }
+        if !CREATURE_MODELS.contains(&entity_type)
+            && !OBJECT_MODELS.contains(&entity_type)
+            && entity_type != entity_type::INSTANCE_PORTAL
+        {
+            return Err(ReadError::InvalidValue("entity type StarCore does not model"));
+        }
+        let creature_id = r.read_bits(18)? as u32;
+        Ok(if CREATURE_MODELS.contains(&entity_type) {
+            Self::Creature { entity_type, creature_id, quest_checklist_idx: r.read_u8()? }
+        } else if OBJECT_MODELS.contains(&entity_type) {
+            Self::Object { entity_type, creature_id }
+        } else {
+            Self::InstancePortal { creature_id, remaining_time_ms: r.read_u32()? }
+        })
     }
 }
 

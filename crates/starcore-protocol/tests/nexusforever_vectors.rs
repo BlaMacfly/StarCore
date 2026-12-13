@@ -924,3 +924,78 @@ fn chat_messages() {
     );
     check(e, "chat_result", ServerChatResult { channel: say, chat_result: 17, chat_message_id: 12 });
 }
+
+#[test]
+fn world_entity_messages() {
+    use EntityCommand::*;
+    use starcore_protocol::Field;
+    use starcore_protocol::messages::entity::*;
+    let v = vectors();
+    let e = &v["world_entry"];
+
+    check(
+        e,
+        "creature_create",
+        ServerEntityCreate {
+            guid: 4242,
+            model: EntityModel::Creature {
+                entity_type: entity_type::NON_PLAYER,
+                creature_id: 0x3FFFF,
+                quest_checklist_idx: 6,
+            },
+            create_flags: 4,
+            stats: vec![
+                StatValue { stat: 0, value: StatData::Integer(2372) },
+                StatValue { stat: 10, value: StatData::Integer(8) },
+                StatValue { stat: 12, value: StatData::Data(3, 0) },
+            ],
+            time: 12,
+            commands: vec![
+                SetPlatform { unit_id: 0 },
+                SetPosition { position: [4174.411, -1044.904, -3997.365], blend: false },
+                SetVelocityDefaults { blend: false },
+                SetMoveDefaults { blend: false },
+                SetRotation { rotation: [-1.416983, 0.0, 0.0], blend: false },
+                SetScale { scale: PackedF32(1.0), blend: false },
+                SetStateDefault { strafe: false },
+                SetModeDefault { unused: false },
+            ],
+            properties: vec![PropertyValue { property: 7, base_value: 2372.0, value: 2372.0 }],
+            faction1: 171,
+            faction2: 171,
+            world_placement: Tagged::Value(WorldPlacement { active_prop_id: 0x0102_0304_0506_0708, socket_id: 0x3FFF }),
+            display_info: 22283,
+            outfit_info: 9032,
+            ..Default::default()
+        },
+    );
+
+    let models = &e["entity_models"];
+    let creature = |entity_type, creature_id, quest_checklist_idx| EntityModel::Creature {
+        entity_type,
+        creature_id,
+        quest_checklist_idx,
+    };
+    let object = |entity_type, creature_id| EntityModel::Object { entity_type, creature_id };
+    for (key, model) in [
+        ("non_player", creature(entity_type::NON_PLAYER, 312, 1)),
+        ("collectable_unit", creature(entity_type::COLLECTABLE_UNIT, 2, 3)),
+        ("simple", creature(entity_type::SIMPLE, 4, 5)),
+        ("platform", creature(entity_type::PLATFORM, 6, 7)),
+        ("ai_turret", creature(entity_type::AI_TURRET, 8, 9)),
+        ("simple_collidable", creature(entity_type::SIMPLE_COLLIDABLE, 10, 11)),
+        ("destructible", object(entity_type::DESTRUCTIBLE, 12)),
+        ("door", object(entity_type::DOOR, 13)),
+        ("harvest_unit", object(entity_type::HARVEST_UNIT, 14)),
+        ("mail_box", object(entity_type::MAIL_BOX, 15)),
+        ("bind_point", object(entity_type::BIND_POINT, 0x3FFFF)),
+        ("instance_portal", EntityModel::InstancePortal { creature_id: 17, remaining_time_ms: 60000 }),
+    ] {
+        let bytes = bytes(&models[key]);
+        assert_eq!(written(|w| model.write_field(w, None)), bytes, "{key}");
+        assert_eq!(EntityModel::read_field(&mut BitReader::new(&bytes), None).unwrap(), model, "{key}: read back");
+        let built = EntityModel::world(model.entity_type(), 312, 1).map(|m| m.entity_type());
+        assert_eq!(built, Some(model.entity_type()), "{key}: built from the world database's type");
+    }
+    assert_eq!(EntityModel::world(entity_type::TAXI, 1, 0), None, "NexusForever cannot build a taxi's model");
+}

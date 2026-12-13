@@ -440,7 +440,7 @@ async fn two_players_meet_in_the_world() {
     // NexusForever stores no rotation when it creates a character: new characters face yaw 0.
     assert_eq!((world.world_id, world.position, world.yaw), (3460, [29.1, -853.8, -560.1], 0.0));
     let own: ServerEntityCreate = find(&entry);
-    let EntityModel::Player(model) = &own.model;
+    let EntityModel::Player(model) = &own.model else { panic!("a player has a player model") };
     assert_eq!((model.id, model.name.as_str(), model.realm_id), (1, "Étoile Filante", 1));
     assert_eq!(own.visible_items.iter().map(|v| (v.slot, v.display_id)).collect::<Vec<_>>(), [(1, 321), (20, 77)]);
     let create_packet: ServerPlayerCreate = find(&entry);

@@ -686,6 +686,56 @@ string StsReply(uint statusCode, string status, StsWritable message, uint sequen
         OutfitInfo = 9,
     };
 
+    // ---- world entities: a creature as NexusForever spawns it from the world database, and every model it uses
+    var creatureCreate = new W.ServerEntityCreate
+    {
+        Guid = 4242,
+        Type = GS.Entity.EntityType.NonPlayer,
+        EntityModel = new WE.Model.NonPlayerEntityModel { CreatureId = 0x3FFFF, QuestChecklistIdx = 6 },
+        CreateFlags = (GS.Entity.EntityCreateFlag)4,
+        Stats =
+        {
+            new W.Shared.StatValueInitial { Stat = (GS.Entity.Stat)0, Type = GS.Entity.StatType.Integer, Value = 2372 },
+            new W.Shared.StatValueInitial { Stat = (GS.Entity.Stat)10, Type = GS.Entity.StatType.Integer, Value = 8 },
+            new W.Shared.StatValueInitial { Stat = (GS.Entity.Stat)12, Type = GS.Entity.StatType.Data, Value = 3, Data = 0 },
+        },
+        Time = 12,
+        Commands =
+        {
+            Command(EC.SetPlatform, new WEC.SetPlatformCommand { UnitId = 0 }),
+            Command(EC.SetPosition, new WEC.SetPositionCommand { Position = v(4174.411f, -1044.904f, -3997.365f) }),
+            Command(EC.SetVelocityDefaults, new WEC.SetVelocityDefaultsCommand()),
+            Command(EC.SetMoveDefaults, new WEC.SetMoveDefaultsCommand()),
+            Command(EC.SetRotation, new WEC.SetRotationCommand { Rotation = v(-1.416983f, 0, 0) }),
+            Command(EC.SetScale, new WEC.SetScaleCommand { Scale = 1f }),
+            Command(EC.SetStateDefault, new WEC.SetStateDefaultCommand()),
+            Command(EC.SetModeDefault, new WEC.SetModeDefaultCommand()),
+        },
+        Properties = { new W.Shared.PropertyValue { Property = (GS.Entity.Property)7, BaseValue = 2372f, Value = 2372f } },
+        Faction1 = (GS.Reputation.Faction)171,
+        Faction2 = (GS.Reputation.Faction)171,
+        WorldPlacementData = new W.ServerEntityCreate.WorldPlacement { Type = 1, ActivePropId = 0x0102030405060708ul, SocketId = 0x3FFF },
+        DisplayInfo = 22283,
+        OutfitInfo = 9032,
+    };
+    // Each model as ServerEntityCreate writes it: the 6-bit type, then the model.
+    string ModelBits(GS.Entity.EntityType type, WE.IEntityModel model) => Hex(Bits(w => { w.Write(type, 6u); model.Write(w); }));
+    var entityModels = new JsonObject
+    {
+        ["non_player"] = ModelBits(GS.Entity.EntityType.NonPlayer, new WE.Model.NonPlayerEntityModel { CreatureId = 312, QuestChecklistIdx = 1 }),
+        ["collectable_unit"] = ModelBits(GS.Entity.EntityType.CollectableUnit, new WE.Model.CollectableUnitEntityModel { CreatureId = 2, QuestChecklistIdx = 3 }),
+        ["simple"] = ModelBits(GS.Entity.EntityType.Simple, new WE.Model.SimpleEntityModel { CreatureId = 4, QuestChecklistIdx = 5 }),
+        ["platform"] = ModelBits(GS.Entity.EntityType.Platform, new WE.Model.PlatformEntityModel { CreatureId = 6, QuestChecklistIdx = 7 }),
+        ["ai_turret"] = ModelBits(GS.Entity.EntityType.AiTurret, new WE.Model.AiTurretEntityModel { CreatureId = 8, QuestChecklistIdx = 9 }),
+        ["simple_collidable"] = ModelBits(GS.Entity.EntityType.SimpleCollidable, new WE.Model.SimpleCollidableEntityModel { CreatureId = 10, QuestChecklistIdx = 11 }),
+        ["destructible"] = ModelBits(GS.Entity.EntityType.Destructible, new WE.Model.DestructibleEntityModel { CreatureId = 12 }),
+        ["door"] = ModelBits(GS.Entity.EntityType.Door, new WE.Model.DoorEntityModel { CreatureId = 13 }),
+        ["harvest_unit"] = ModelBits(GS.Entity.EntityType.HarvestUnit, new WE.Model.HarvestUnitEntityModel { CreatureId = 14 }),
+        ["mail_box"] = ModelBits(GS.Entity.EntityType.MailBox, new WE.Model.MailboxEntityModel { CreatureId = 15 }),
+        ["bind_point"] = ModelBits(GS.Entity.EntityType.BindPoint, new WE.Model.BindpointEntityModel { CreatureId = 0x3FFFF }),
+        ["instance_portal"] = ModelBits(GS.Entity.EntityType.InstancePortal, new WE.Model.InstancePortalEntityModel { CreatureId = 17, RemainingTimeMs = 60000 }),
+    };
+
     // ---- movement: the commands a client sends, in NexusForever's read order, then relayed as NexusForever does
     // NexusForever's singletons resolve through its legacy service provider.
     var legacyServices = new ServiceCollection();
@@ -913,6 +963,8 @@ string StsReply(uint statusCode, string status, StsWritable message, uint sequen
         ["player_changed"] = Hex(Bits(new W.ServerPlayerChanged { Guid = 77, Unknown1 = 1 }.Write)),
         ["set_unit_path_type"] = Hex(Bits(new W.ServerSetUnitPathType { UnitId = 77, Path = (GS.PlayerPath.Path)3 }.Write)),
         ["entity_create"] = Hex(Bits(entityCreate.Write)),
+        ["creature_create"] = Hex(Bits(creatureCreate.Write)),
+        ["entity_models"] = entityModels,
         ["client_entity_command"] = Hex(clientCommands),
         ["entity_command_relayed"] = Hex(Bits(relayed.Write)),
         ["entity_command_server"] = Hex(Bits(serverOnly.Write)),
