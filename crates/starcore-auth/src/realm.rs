@@ -1,0 +1,103 @@
+//! Realm selection: the first realm of the `server` table whose world server accepts TCP connections.
+//!
+//! NexusForever's auth server keeps the realm list in memory, reloads it every 60 seconds and marks each realm online
+//! or offline by connecting to it every 15 seconds. StarCore checks when a client logs in instead, which gives the same
+//! answer without a background task.
+
+use starcore_database::{Realm, RealmMessageRow};
+use starcore_protocol::messages::auth::RealmMessage;
+use std::net::{IpAddr, Ipv4Addr};
+use std::time::Duration;
+use tokio::net::TcpStream;
+
+/// A realm that answered, with the address to give the client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnlineRealm {
+    pub realm: Realm,
+    pub address: Ipv4Addr,
+}
+
+/// The realm's IPv4 address: the client only takes 4 bytes. A host name resolves to its first IPv4 address.
+pub async fn resolve(host: &str) -> Option<Ipv4Addr> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => Some(v4),
+            IpAddr::V6(_) => None,
+        };
+    }
+    tokio::net::lookup_host((host, 0)).await.ok()?.find_map(|address| match address.ip() {
+        IpAddr::V4(v4) => Some(v4),
+        IpAddr::V6(_) => None,
+    })
+}
+
+/// The first realm, in id order, whose world server accepts a connection within `timeout`.
+pub async fn first_online(realms: Vec<Realm>, timeout: Duration) -> Option<OnlineRealm> {
+    for realm in realms {
+        let Some(address) = resolve(&realm.host).await else {
+            tracing::warn!(realm = realm.id, host = %realm.host, "realm host has no IPv4 address");
+            continue;
+        };
+        match tokio::time::timeout(timeout, TcpStream::connect((address, realm.port))).await {
+            Ok(Ok(_)) => return Some(OnlineRealm { realm, address }),
+            _ => tracing::debug!(realm = realm.id, %address, port = realm.port, "realm offline"),
+        }
+    }
+    None
+}
+
+/// Realm messages as the client expects them (NexusForever's `ServerMessageInfo`): one entry per index, each holding
+/// a list of texts indexed by language, with empty strings for missing languages.
+pub fn realm_messages(rows: &[RealmMessageRow]) -> Vec<RealmMessage> {
+    let mut indexes: Vec<u8> = rows.iter().map(|row| row.index).collect();
+    indexes.sort_unstable();
+    indexes.dedup();
+    indexes
+        .into_iter()
+        .map(|index| {
+            let group: Vec<&RealmMessageRow> = rows.iter().filter(|row| row.index == index).collect();
+            let count = group.iter().map(|row| usize::from(row.language) + 1).max().unwrap_or(0);
+            let mut messages = vec![String::new(); count];
+            for row in group {
+                messages[usize::from(row.language)] = row.message.clone();
+            }
+            RealmMessage { index: index.into(), messages }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn groups_messages_by_index_and_language() {
+        let row = |index, language, message: &str| RealmMessageRow { index, language, message: message.into() };
+        let rows = [row(2, 1, "Willkommen"), row(1, 0, "Hello"), row(2, 0, "Welcome"), row(1, 2, "Bonjour")];
+        let messages = realm_messages(&rows);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].index, 1);
+        assert_eq!(messages[0].messages, ["Hello", "", "Bonjour"]);
+        assert_eq!(messages[1].messages, ["Welcome", "Willkommen"]);
+    }
+
+    #[tokio::test]
+    async fn resolves_ipv4_only() {
+        assert_eq!(resolve("127.0.0.1").await, Some(Ipv4Addr::LOCALHOST));
+        assert_eq!(resolve("::1").await, None);
+    }
+
+    #[tokio::test]
+    async fn picks_the_first_realm_that_answers() {
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let open = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let open_port = open.local_addr().unwrap().port();
+        let realm = |id, port| Realm { id, name: format!("Realm {id}"), host: "127.0.0.1".into(), port, realm_type: 0 };
+
+        let online = first_online(vec![realm(1, closed_port), realm(2, open_port)], Duration::from_secs(2)).await;
+        assert_eq!(online.map(|r| r.realm.id), Some(2));
+        assert_eq!(first_online(vec![realm(1, closed_port)], Duration::from_secs(2)).await, None);
+    }
+}

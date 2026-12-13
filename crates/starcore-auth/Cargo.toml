@@ -1,0 +1,27 @@
+[package]
+name = "starcore-auth"
+description = "Auth server of WildStar 16042 (port 23115): game token check and realm hand-off"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+chrono.workspace = true
+futures.workspace = true
+hex.workspace = true
+starcore-crypto.workspace = true
+starcore-database.workspace = true
+starcore-protocol.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true
