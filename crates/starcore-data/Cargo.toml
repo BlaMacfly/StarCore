@@ -1,0 +1,15 @@
+[package]
+name = "starcore-data"
+description = "Readers for WildStar 16042 game data extracted from the client: game tables (.tbl), text tables (.bin)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[lints]
+workspace = true

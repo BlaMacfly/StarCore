@@ -1427,6 +1427,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "starcore-data"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "starcore-database"
 version = "0.1.0"
 dependencies = [
