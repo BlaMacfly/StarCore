@@ -285,7 +285,8 @@ async fn console(
                 None => break,
             },
         };
-        let output = commands.execute(CommandContext { permissions: &permissions, language }, &line).await;
+        let output =
+            commands.execute(CommandContext { permissions: &permissions, language, player: false }, &line).await;
         for line in output.lines {
             if line.error { eprintln!("{}", line.text) } else { println!("{}", line.text) }
         }

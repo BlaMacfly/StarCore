@@ -215,7 +215,7 @@ async fn handle<A: AuthStore>(
     }
     let language =
         request.header("Accept-Language").and_then(Language::from_accept_language).unwrap_or(shared.config.language);
-    let context = Context { permissions: &data.permissions, language };
+    let context = Context { permissions: &data.permissions, language, player: false };
     let output = tokio::select! {
         output = shared.commands.execute(context, &command) => output,
         () = shutdown.cancelled() => {

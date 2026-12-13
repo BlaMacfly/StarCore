@@ -10,11 +10,21 @@ pub struct Line {
     pub text: String,
 }
 
+/// What a command asks the game to do to the player who typed it: the command system knows nothing of the world, the
+/// game session does it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    /// `item add`: `Inventory.ItemCreate` into the inventory, with the cheat reason.
+    ItemAdd { item_id: u32, quantity: u32, charges: u32 },
+}
+
 /// The output of one command line, in one language.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Output {
     pub language: Language,
     pub lines: Vec<Line>,
+    /// For the game session, in order, before the lines are shown.
+    pub actions: Vec<Action>,
     /// The command's names as typed, without its parameters (empty if no command was reached): for logs, which must
     /// not show parameters such as passwords.
     pub path: String,
@@ -22,7 +32,7 @@ pub struct Output {
 
 impl Output {
     pub fn new(language: Language) -> Self {
-        Self { language, lines: Vec::new(), path: String::new() }
+        Self { language, lines: Vec::new(), actions: Vec::new(), path: String::new() }
     }
 
     pub fn info(&mut self, text: String) {

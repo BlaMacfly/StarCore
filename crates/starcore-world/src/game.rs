@@ -157,7 +157,11 @@ where
                     .await?;
                 if let Some(commands) = &world.commands {
                     let context =
-                        CommandContext { permissions: &account.data.permissions, language: world.config.language };
+                        CommandContext {
+                        permissions: &account.data.permissions,
+                        language: world.config.language,
+                        player: true,
+                    };
                     let output = commands.execute(context, line).await;
                     tracing::info!(account = account.id, command = %output.path, "command typed in the game");
                     for line in &output.lines {

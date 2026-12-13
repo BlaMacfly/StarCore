@@ -5,7 +5,8 @@
 //! and runs. Everything it writes is translated ([`starcore_locale`]) into the language of whoever typed it.
 //!
 //! The same commands serve every way in: the server console (with the `Console` role's permissions), SOAP
-//! (`starcore-soap`, with the permissions of the authenticated account) and, later, the game's chat.
+//! (`starcore-soap`, with the permissions of the authenticated account) and the game's chat. Commands acting on the
+//! player who typed them (`item add`) return an [`Action`] that the game session carries out.
 //!
 //! Deliberate differences: NexusForever answers "account already exists" and "account not found" as plain messages;
 //! StarCore writes them as errors, so that a SOAP client gets a fault, as TrinityCore's commands do. An empty email or
@@ -16,7 +17,7 @@ mod params;
 mod shutdown;
 mod tree;
 
-pub use output::{Line, Output};
+pub use output::{Action, Line, Output};
 pub use shutdown::Shutdown;
 
 use params::{Params, format_duration};
@@ -30,6 +31,8 @@ use tree::{CommandId, Invocation, Value, Walk};
 pub struct Context<'a> {
     pub permissions: &'a BTreeSet<u32>,
     pub language: Language,
+    /// Whether a player in the game typed it: commands acting on a player need one.
+    pub player: bool,
 }
 
 /// Runs command lines.
@@ -54,7 +57,8 @@ impl<A: AuthStore> Commands<A> {
     pub async fn execute(&self, context: Context<'_>, line: &str) -> Output {
         let mut output = Output::new(context.language);
         let mut params = Params::new(line.trim());
-        let walked = Walk { permissions: context.permissions, output: &mut output }.run(&mut params);
+        let walked =
+            Walk { permissions: context.permissions, player: context.player, output: &mut output }.run(&mut params);
         match walked {
             Ok(Some(invocation)) => self.run(invocation, &mut output).await,
             Ok(None) => {}
@@ -122,6 +126,16 @@ impl<A: AuthStore> Commands<A> {
                     output.error(tr!(language, "realm-shutdown-pending"));
                 }
             }
+            CommandId::ItemAdd => {
+                let mut unsigned = |default| match values.next() {
+                    Some(Value::Unsigned(value)) => value,
+                    _ => default,
+                };
+                let item_id = unsigned(0);
+                // NexusForever's defaults: one item, one charge.
+                let (quantity, charges) = (unsigned(1), unsigned(1));
+                output.actions.push(Action::ItemAdd { item_id, quantity, charges });
+            }
             CommandId::RealmShutdownCancel => {
                 if self.shutdown.cancel() {
                     tracing::info!("scheduled shutdown cancelled by command");
@@ -153,7 +167,7 @@ mod tests {
     }
 
     async fn lines(commands: &Commands<MemoryAuthStore>, permissions: &BTreeSet<u32>, line: &str) -> Vec<String> {
-        let output = commands.execute(Context { permissions, language: Language::English }, line).await;
+        let output = commands.execute(Context { permissions, language: Language::English, player: false }, line).await;
         output.lines.into_iter().map(|line| if line.error { format!("! {}", line.text) } else { line.text }).collect()
     }
 
@@ -228,6 +242,7 @@ mod tests {
                 "Showing help for: help",
                 "Category: acc, account - A collection of commands to modify game accounts.",
                 "Category: help, h, ? - Display help information for supplied category or command.",
+                "Category: item - A collection of commands to manage items for a character.",
                 "Category: realm - A collection of commands to manage the realm.",
             ]
         );
@@ -254,8 +269,9 @@ mod tests {
                 "! No help exists for this command, it's either an invalid command or you don't have permission to access it!"
             ]
         );
-        let french =
-            commands.execute(Context { permissions: &all, language: Language::French }, "realm shutdown").await;
+        let french = commands
+            .execute(Context { permissions: &all, language: Language::French, player: false }, "realm shutdown")
+            .await;
         assert_eq!(french.lines[0].text, "Aide pour : realm shutdown");
         assert_eq!(french.lines[2].text, "Commande : start - Programme l'arrêt du royaume.");
         assert_eq!(french.lines[3].text, "Paramètre : span - Délai avant l'arrêt (format : jj:hh:mm:ss)");
@@ -275,7 +291,10 @@ mod tests {
         assert_eq!(lines(&commands, &all, "realm shutdown cancel").await, ["The realm shutdown is cancelled."]);
         assert_eq!(lines(&commands, &all, "realm shutdown start 1:00:00:00:00").await, [INVALID]);
         let output = commands
-            .execute(Context { permissions: &all, language: Language::English }, "realm shutdown start 00:00:30")
+            .execute(
+                Context { permissions: &all, language: Language::English, player: false },
+                "realm shutdown start 00:00:30",
+            )
             .await;
         assert_eq!(output.path, "realm shutdown start");
         tokio::time::sleep(Duration::from_secs(29)).await;
@@ -285,16 +304,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn items_are_added_to_the_player_who_typed_the_command() {
+        let (commands, _) = commands();
+        let all = all();
+        let in_game = |line: &'static str| {
+            let commands = commands.clone();
+            let all = all.clone();
+            async move {
+                commands.execute(Context { permissions: &all, language: Language::English, player: true }, line).await
+            }
+        };
+        let output = in_game("item add 1234").await;
+        assert_eq!(
+            output.actions,
+            [Action::ItemAdd { item_id: 1234, quantity: 1, charges: 1 }],
+            "NexusForever's defaults"
+        );
+        assert!(output.lines.is_empty());
+        assert_eq!(output.path, "item add");
+        let output = in_game("item add 1234 20 0").await;
+        assert_eq!(output.actions, [Action::ItemAdd { item_id: 1234, quantity: 20, charges: 0 }]);
+        for line in ["item add", "item add potion", "item add 1234 -1", "item add 99999999999"] {
+            let output = in_game(line).await;
+            assert!(output.actions.is_empty(), "{line}");
+            assert_eq!(output.lines[0].text, INVALID[2..], "{line}");
+        }
+        // From the console or SOAP there is no player to give it to; the category's help still shows.
+        assert_eq!(lines(&commands, &all, "item add 1234").await, ["! Invalid target for this command!"]);
+        assert_eq!(
+            lines(&commands, &all, "item").await,
+            [
+                "Showing help for: item",
+                "item - A collection of commands to manage items for a character.",
+                "Command: add - Add an item to inventory, optionally specifying quantity and charges.",
+                "Parameter: itemId - Item id to create.",
+                "Parameter: quantity - [optional] Quantity of item to create.",
+                "Parameter: charges - [optional] Amount of charges to add to the item.",
+            ]
+        );
+        let only_category: BTreeSet<u32> = [permission::ITEM].into();
+        let output = commands
+            .execute(Context { permissions: &only_category, language: Language::English, player: true }, "item add 1")
+            .await;
+        assert!(output.actions.is_empty());
+        assert_eq!(output.lines[0].text, UNKNOWN[2..]);
+    }
+
+    #[tokio::test]
     async fn output_paths_leave_parameters_out() {
         let (commands, _) = commands();
         let all = all();
         let created = commands
-            .execute(Context { permissions: &all, language: Language::English }, "account create a@b.c secret")
+            .execute(
+                Context { permissions: &all, language: Language::English, player: false },
+                "account create a@b.c secret",
+            )
             .await;
         assert_eq!((created.path.as_str(), created.failed()), ("account create", false));
         assert_eq!(created.text("\r\n"), "Account a@b.c created successfully\r\n");
         let refused = commands
-            .execute(Context { permissions: &all, language: Language::English }, "account create a@b.c secret")
+            .execute(
+                Context { permissions: &all, language: Language::English, player: false },
+                "account create a@b.c secret",
+            )
             .await;
         assert!(refused.failed());
     }

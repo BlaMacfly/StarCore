@@ -23,6 +23,9 @@ pub(crate) struct Node {
     pub(crate) permission: u32,
     /// Message id of its description.
     pub(crate) help: &'static str,
+    /// Its commands act on a player in the game (NexusForever's `CommandTarget(typeof(IPlayer))` on a category):
+    /// typed elsewhere, they get the invalid target answer.
+    pub(crate) player_target: bool,
     pub(crate) kind: Kind,
 }
 
@@ -41,6 +44,7 @@ pub(crate) enum CommandId {
     AccountDelete,
     RealmShutdownStart,
     RealmShutdownCancel,
+    ItemAdd,
 }
 
 #[derive(Debug)]
@@ -62,6 +66,8 @@ pub(crate) enum ParamKind {
     Role,
     /// `TimeSpanParameterConverter`.
     Duration,
+    /// `uint`: a decimal number.
+    Unsigned,
 }
 
 /// A parameter's value; `Missing` for an optional parameter left out.
@@ -70,6 +76,7 @@ pub(crate) enum Value {
     Text(String),
     Role(u32),
     Duration(Duration),
+    Unsigned(u32),
     Missing,
 }
 
@@ -79,6 +86,7 @@ pub(crate) enum Failure {
     NoPermission,
     NoCommand,
     InvalidParameters,
+    InvalidTarget,
 }
 
 impl Failure {
@@ -87,6 +95,7 @@ impl Failure {
             // the same text for both, against command scraping
             Failure::NoPermission | Failure::NoCommand => "command-unknown",
             Failure::InvalidParameters => "command-invalid-parameters",
+            Failure::InvalidTarget => "command-invalid-target",
         }
     }
 }
@@ -108,11 +117,13 @@ pub(crate) static ROOT: &[Node] = &[
         names: &["acc", "account"],
         permission: permission::ACCOUNT,
         help: "cmd-account",
+        player_target: false,
         kind: Kind::Category(&[
             Node {
                 names: &["create"],
                 permission: permission::ACCOUNT_CREATE,
                 help: "cmd-account-create",
+                player_target: false,
                 kind: Kind::Command(
                     CommandId::AccountCreate,
                     &[
@@ -126,6 +137,7 @@ pub(crate) static ROOT: &[Node] = &[
                 names: &["delete"],
                 permission: permission::ACCOUNT_DELETE,
                 help: "cmd-account-delete",
+                player_target: false,
                 kind: Kind::Command(
                     CommandId::AccountDelete,
                     &[param("email", "cmd-account-delete-email", ParamKind::Text, false)],
@@ -133,20 +145,49 @@ pub(crate) static ROOT: &[Node] = &[
             },
         ]),
     },
-    Node { names: &["help", "h", "?"], permission: permission::HELP, help: "cmd-help", kind: Kind::Help },
+    Node {
+        names: &["help", "h", "?"],
+        permission: permission::HELP,
+        help: "cmd-help",
+        player_target: false,
+        kind: Kind::Help,
+    },
+    Node {
+        names: &["item"],
+        permission: permission::ITEM,
+        help: "cmd-item",
+        player_target: true,
+        kind: Kind::Category(&[Node {
+            names: &["add"],
+            permission: permission::ITEM_ADD,
+            help: "cmd-item-add",
+            player_target: false,
+            kind: Kind::Command(
+                CommandId::ItemAdd,
+                &[
+                    param("itemId", "cmd-item-add-id", ParamKind::Unsigned, false),
+                    param("quantity", "cmd-item-add-quantity", ParamKind::Unsigned, true),
+                    param("charges", "cmd-item-add-charges", ParamKind::Unsigned, true),
+                ],
+            ),
+        }]),
+    },
     Node {
         names: &["realm"],
         permission: permission::REALM,
         help: "cmd-realm",
+        player_target: false,
         kind: Kind::Category(&[Node {
             names: &["shutdown"],
             permission: permission::REALM_SHUTDOWN,
             help: "cmd-realm-shutdown",
+            player_target: false,
             kind: Kind::Category(&[
                 Node {
                     names: &["start"],
                     permission: permission::REALM_SHUTDOWN_START,
                     help: "cmd-realm-shutdown-start",
+                    player_target: false,
                     kind: Kind::Command(
                         CommandId::RealmShutdownStart,
                         &[param("span", "cmd-realm-shutdown-start-time", ParamKind::Duration, false)],
@@ -156,6 +197,7 @@ pub(crate) static ROOT: &[Node] = &[
                     names: &["cancel"],
                     permission: permission::REALM_SHUTDOWN_CANCEL,
                     help: "cmd-realm-shutdown-cancel",
+                    player_target: false,
                     kind: Kind::Command(CommandId::RealmShutdownCancel, &[]),
                 },
             ]),
@@ -179,6 +221,8 @@ fn find(nodes: &'static [Node], name: &str) -> Option<&'static Node> {
 #[derive(Debug)]
 pub(crate) struct Walk<'a> {
     pub(crate) permissions: &'a BTreeSet<u32>,
+    /// Whether a player in the game typed the line.
+    pub(crate) player: bool,
     pub(crate) output: &'a mut Output,
 }
 
@@ -213,6 +257,9 @@ impl Walk<'_> {
                     self.describe(node, true);
                     return Ok(None);
                 };
+                if node.player_target && !self.player {
+                    return Err(Failure::InvalidTarget);
+                }
                 let child = find(children, name).ok_or(Failure::NoCommand)?;
                 self.invoke(child, params)
             }
@@ -235,6 +282,9 @@ impl Walk<'_> {
                         ParamKind::Role => Value::Role(params::role(word(params)?).ok_or(Failure::InvalidParameters)?),
                         ParamKind::Duration => {
                             Value::Duration(params::duration(word(params)?).ok_or(Failure::InvalidParameters)?)
+                        }
+                        ParamKind::Unsigned => {
+                            Value::Unsigned(word(params)?.parse().map_err(|_| Failure::InvalidParameters)?)
                         }
                     };
                     values.push(value);
