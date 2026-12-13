@@ -1,6 +1,6 @@
 [package]
 name = "starcore-server"
-description = "The starcore executable: configuration, logging, login servers and account commands"
+description = "The starcore executable: configuration, logging, servers, console and account commands"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -17,8 +17,11 @@ anyhow.workspace = true
 clap.workspace = true
 serde.workspace = true
 starcore-auth.workspace = true
+starcore-command.workspace = true
 starcore-crypto.workspace = true
 starcore-database.workspace = true
+starcore-locale.workspace = true
+starcore-soap.workspace = true
 starcore-sts.workspace = true
 starcore-world.workspace = true
 tokio.workspace = true

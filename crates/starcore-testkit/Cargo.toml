@@ -21,9 +21,12 @@ tokio.workspace = true
 tokio-util.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
 chrono.workspace = true
 sqlx.workspace = true
+starcore-command.workspace = true
 starcore-database.workspace = true
+starcore-soap.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
 [lints]

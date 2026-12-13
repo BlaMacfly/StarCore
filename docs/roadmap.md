@@ -213,12 +213,35 @@ startup: StarCore must be the only server creating characters in its character d
 The real-client test needs the world port (24000) as well as STS and Auth: StarHome's NexusForever services stopped,
 or the StarHome launcher closed.
 
-### Phase 3 — In the world
+### Phase 3 — In the world *(in progress)*
 
 `.nfmap` reader, maps/grids/cells with lazy activation, entities and `ServerEntityCreate`, player creation sequence up to
 `ServerPlayerEnteredWorld`, movement (relaying entity commands first), visibility, say/yell/emote, creature spawns from
 the world database, persistence on logout, first GM commands (translated). Done when a character can enter the world,
 move, see creatures and other players, chat, log out and find itself back where it left.
+
+Status (2026-12-13), step 1 done — commands, console and SOAP:
+
+- `starcore-locale`: Fluent translations of the server's messages, `en-US` (reference) and `fr-FR`, compiled in; a
+  missing message falls back to English, and a test keeps both languages' message lists identical.
+- `starcore-command`: NexusForever's command system — categories and commands guarded by RBAC permissions (the same
+  answer for unknown and forbidden commands), its parameter converters (quoted strings, roles, .NET `TimeSpan`
+  forms), generated help, translated output. Commands so far: `help`, `account create|delete`,
+  `realm shutdown start|cancel` (the server stops when the delay is over; announcements to players come with chat).
+- The server console: commands typed in StarCore's window run with the `Console` role's permissions.
+- `starcore-soap` (addition, asked for by the project's owner): SOAP remote commands as TrinityCore and AzerothCore
+  offer them — `executeCommand` over HTTP (port 7878, off by default), HTTP Basic credentials of an account holding
+  the `Administrator` role, the command run with that account's permissions, output in `result` with `\r\n` line
+  ends, failures as SOAP faults carrying the output, any request namespace (`urn:TC`, `urn:AC`) echoed back. Added:
+  AzerothCore's allowed-address list, a pause before answering wrong credentials, size and time limits,
+  `Accept-Language`. Checked with tests over TCP, on MariaDB, and with Windows PowerShell's `Invoke-WebRequest` and
+  curl.
+
+Deliberate differences: "account already exists" and "account not found" are errors (NexusForever writes them as plain
+messages), so that SOAP clients get a fault as with TrinityCore; an unreadable parameter gets the invalid-parameters
+message (NexusForever prints the .NET exception); the help lists each command once.
+
+Next steps: the world entry (`ClientCharacterSelect` → `ServerPlayerEnteredWorld`), maps, movement, chat.
 
 ### Phase 4 — Core gameplay
 

@@ -47,7 +47,10 @@ principale du projet).
 | `crates/starcore-sts` | serveur STS (port 6600) : connexion SRP6, jetons de jeu |
 | `crates/starcore-auth` | serveur Auth (port 23115) : contrôle du jeton, envoi vers un royaume |
 | `crates/starcore-world` | serveur de monde (port 24000) : connexion au royaume, écran des personnages, création et suppression de personnages, liste des royaumes |
-| `crates/starcore-server` | l'exécutable `starcore` : configuration, journaux, serveurs, commandes de comptes |
+| `crates/starcore-locale` | traductions des messages du serveur (Fluent) : `en-US`, `fr-FR` |
+| `crates/starcore-command` | commandes du serveur (celles de NexusForever) : permissions RBAC, paramètres, aide, arrêt |
+| `crates/starcore-soap` | commandes à distance par SOAP, compatibles avec l'`executeCommand` de TrinityCore et d'AzerothCore |
+| `crates/starcore-server` | l'exécutable `starcore` : configuration, journaux, serveurs, console, commandes de comptes |
 | `crates/starcore-testkit` | client sans interface et MariaDB jetable pour les tests d'intégration |
 | `starcore.example.toml` | modèle de configuration |
 | `tools/reference-vectors` | programme C# qui enregistre les sorties exactes de NexusForever |
@@ -91,6 +94,7 @@ starcore account create joueur@exemple.fr MonMotDePasse  # --role game-master|ad
 starcore account list
 starcore check                                          # bases, versions du schéma, tables de jeu
 starcore run                                            # STS (6600), Auth (23115), Monde (24000) ; Ctrl+C arrête
+                                                        # (et SOAP, 7878, s'il est activé)
 ```
 
 Le client se dirige vers StarCore comme vers NexusForever (`/auth=` et `/sts=` sur sa ligne de commande). Le royaume où
@@ -103,6 +107,29 @@ Les nouveaux personnages apparaissent là où l'indique la table `character_crea
 les migrations de NexusForever). Comme NexusForever, StarCore numérote les nouveaux personnages et objets à la suite
 des plus grands identifiants trouvés au démarrage : il doit donc être le seul serveur à créer des personnages dans
 cette base.
+
+### Commandes : console et SOAP
+
+`starcore run` lit les commandes tapées dans sa fenêtre (`help` les liste ; le rôle `Console` de NexusForever décide de
+ce qui est permis) : `account create quelqun@exemple.fr MotDePasse GameMaster`, `account delete …`,
+`realm shutdown start 00:05:00`, `realm shutdown cancel`. D'autres viendront avec le monde du jeu. La langue des
+réponses se règle dans `[console]` (`fr-FR`).
+
+Avec `[soap] enabled = true`, les mêmes commandes s'ouvrent aux autres programmes comme TrinityCore et AzerothCore
+ouvrent les leurs : SOAP 1.1 sur HTTP, port 7878, une seule opération `executeCommand(command) → result`,
+identifiants HTTP Basic d'un compte qui a le rôle `Administrator` (son adresse e-mail et son mot de passe). Les outils
+écrits pour ces serveurs (pages d'inscription, robots Discord, panneaux d'administration) fonctionnent tels quels,
+qu'ils utilisent l'espace de noms `urn:TC` ou `urn:AC`. Une commande qui échoue reçoit une erreur SOAP (`Fault`) qui
+contient sa sortie ; `Accept-Language: fr` donne la sortie en français. Depuis PowerShell :
+
+```powershell
+$body = '<?xml version="1.0"?><SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/" xmlns:ns1="urn:TC"><SOAP-ENV:Body><ns1:executeCommand><command>help</command></ns1:executeCommand></SOAP-ENV:Body></SOAP-ENV:Envelope>'
+$identifiants = Get-Credential   # adresse e-mail et mot de passe d'un compte Administrator
+Invoke-WebRequest -Uri http://127.0.0.1:7878/ -Method Post -Body $body -ContentType 'text/xml' -Credential $identifiants -Headers @{ 'Accept-Language' = 'fr' }
+```
+
+Le HTTP simple laisse voir le mot de passe sur le réseau : gardez SOAP sur `127.0.0.1`, ou derrière un proxy TLS ;
+`allowed_ips` limite les clients autorisés.
 
 ## Données du jeu
 

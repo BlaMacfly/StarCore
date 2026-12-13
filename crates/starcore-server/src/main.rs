@@ -13,9 +13,14 @@ mod config;
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use config::Config;
+use starcore_command::{Commands, Context as CommandContext, Shutdown};
+use starcore_database::rbac::role;
 use starcore_database::schema::{self, SchemaStatus};
-use starcore_database::{AuthDatabase, CharacterDatabase, CharacterStore};
+use starcore_database::{AuthDatabase, AuthStore, CharacterDatabase, CharacterStore};
+use starcore_locale::Language;
 use starcore_world::GameData;
+use std::collections::BTreeSet;
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -167,7 +172,7 @@ fn load_game_data(config: &Config) -> anyhow::Result<GameData> {
 }
 
 async fn run(config: Config) -> anyhow::Result<()> {
-    if !config.sts.enabled && !config.auth.enabled && !config.world.enabled {
+    if !config.sts.enabled && !config.auth.enabled && !config.world.enabled && !config.soap.enabled {
         bail!("no server is enabled in the configuration");
     }
     let database = connect_checked(&config).await?;
@@ -177,6 +182,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
         None
     };
     let shutdown = CancellationToken::new();
+    let commands = Commands::new(database.clone(), config.world.default_role, Shutdown::new(shutdown.clone()));
     let mut servers = tokio::task::JoinSet::new();
     if config.sts.enabled {
         let listener = TcpListener::bind(config.sts.bind)
@@ -204,8 +210,22 @@ async fn run(config: Config) -> anyhow::Result<()> {
         .context("cannot read the character database")?;
         servers.spawn(starcore_world::serve(listener, state, shutdown.clone()));
     }
+    if config.soap.enabled {
+        let listener = TcpListener::bind(config.soap.bind)
+            .await
+            .with_context(|| format!("cannot listen on {}", config.soap.bind))?;
+        let soap = config.soap.server_config(config.world.default_role);
+        servers.spawn(starcore_soap::serve(listener, database.clone(), commands.clone(), soap, shutdown.clone()));
+    }
+    if config.console.enabled && std::io::stdin().is_terminal() {
+        let permissions = database.role_permissions(role::CONSOLE).await.context("cannot read the Console role")?;
+        tokio::spawn(console(commands.clone(), permissions, config.console.language, shutdown.clone()));
+    }
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "StarCore started; Ctrl+C stops it");
-    tokio::signal::ctrl_c().await.context("cannot wait for Ctrl+C")?;
+    tokio::select! {
+        signal = tokio::signal::ctrl_c() => signal.context("cannot wait for Ctrl+C")?,
+        () = shutdown.cancelled() => {}
+    }
     tracing::info!("stopping");
     shutdown.cancel();
     while servers.join_next().await.is_some() {}
@@ -214,6 +234,44 @@ async fn run(config: Config) -> anyhow::Result<()> {
         characters.pool().close().await;
     }
     Ok(())
+}
+
+/// Commands typed in the server's window, run with the `Console` role's permissions (NexusForever's
+/// `ConsoleCommandContext`). Stdin is read on a thread of its own, which the process leaves behind when it stops.
+async fn console(
+    commands: Commands<AuthDatabase>,
+    permissions: BTreeSet<u32>,
+    language: Language,
+    shutdown: CancellationToken,
+) {
+    let (sender, mut lines) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let reader = std::thread::Builder::new().name("console".into()).spawn(move || {
+        for line in std::io::stdin().lines() {
+            let Ok(line) = line else { break };
+            if sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    if let Err(error) = reader {
+        tracing::warn!(%error, "cannot read the console");
+        return;
+    }
+    tracing::info!("console commands enabled: type `help`");
+    loop {
+        let line = tokio::select! {
+            () = shutdown.cancelled() => break,
+            line = lines.recv() => match line {
+                Some(line) if line.trim().is_empty() => continue,
+                Some(line) => line,
+                None => break,
+            },
+        };
+        let output = commands.execute(CommandContext { permissions: &permissions, language }, &line).await;
+        for line in output.lines {
+            if line.error { eprintln!("{}", line.text) } else { println!("{}", line.text) }
+        }
+    }
 }
 
 fn print_schema(expected: &str, status: SchemaStatus) -> anyhow::Result<()> {
@@ -258,7 +316,9 @@ async fn account(config: &Config, command: AccountCommand) -> anyhow::Result<()>
             }
             let (salt, verifier) = starcore_crypto::srp6::generate_salt_and_verifier(&email, &password)
                 .context("random number generator failure")?;
-            let id = database.create_account(&email, &salt, &verifier, role as u32).await?;
+            let Some(id) = database.create_account(&email, &salt, &verifier, role as u32).await? else {
+                bail!("an account with the email {email} already exists");
+            };
             println!("Account {id} created: {email} ({role:?}).");
         }
         AccountCommand::Delete { email } => {

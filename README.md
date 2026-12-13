@@ -45,7 +45,10 @@ The plan, phase by phase, is in [`docs/roadmap.md`](docs/roadmap.md); the study 
 | `crates/starcore-sts` | STS server (port 6600): SRP6 login, game tokens |
 | `crates/starcore-auth` | Auth server (port 23115): game token check, realm hand-off |
 | `crates/starcore-world` | World server (port 24000): realm login, character screen, character creation and deletion, realm list |
-| `crates/starcore-server` | the `starcore` executable: configuration, logs, servers, account commands |
+| `crates/starcore-locale` | translations of the server's messages (Fluent): `en-US`, `fr-FR` |
+| `crates/starcore-command` | server commands (NexusForever's): RBAC permissions, parameters, help, shutdown |
+| `crates/starcore-soap` | SOAP remote commands, compatible with TrinityCore's and AzerothCore's `executeCommand` |
+| `crates/starcore-server` | the `starcore` executable: configuration, logs, servers, console, account commands |
 | `crates/starcore-testkit` | headless client and disposable MariaDB for integration tests |
 | `starcore.example.toml` | configuration template |
 | `tools/reference-vectors` | C# program recording NexusForever's exact outputs |
@@ -88,6 +91,7 @@ starcore account create player@example.com MyPassword   # --role game-master|adm
 starcore account list
 starcore check                                          # databases, schema versions, game tables
 starcore run                                            # STS (6600), Auth (23115), World (24000); Ctrl+C stops
+                                                        # (and SOAP, 7878, when enabled)
 ```
 
 The client is pointed at StarCore as at NexusForever (`/auth=` and `/sts=` on its command line). The realm it is sent
@@ -98,6 +102,29 @@ those, or disable StarCore's servers you do not want (`enabled = false`).
 New characters start where the `character_create` table of the character database says (NexusForever's migrations
 fill it). Like NexusForever, StarCore numbers new characters and items after the highest ids it finds at startup, so
 it must be the only server creating characters in that database.
+
+### Commands: console and SOAP
+
+`starcore run` reads commands typed in its window (`help` lists them; NexusForever's `Console` role decides what is
+allowed): `account create someone@example.com Password GameMaster`, `account delete …`,
+`realm shutdown start 00:05:00`, `realm shutdown cancel`. More come with the game world. The language of the answers
+is set in `[console]` (`fr-FR`).
+
+With `[soap] enabled = true`, the same commands are open to other programs the way TrinityCore and AzerothCore open
+theirs: SOAP 1.1 over HTTP on port 7878, one operation `executeCommand(command) → result`, HTTP Basic credentials of
+an account holding the `Administrator` role (its email and password). Tools written for those servers (account
+registration pages, Discord bots, panels) work unchanged, whether they use the `urn:TC` or `urn:AC` namespace. A
+command that fails is answered with a SOAP fault carrying its output; `Accept-Language: fr` gets the output in
+French. From PowerShell:
+
+```powershell
+$body = '<?xml version="1.0"?><SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/" xmlns:ns1="urn:TC"><SOAP-ENV:Body><ns1:executeCommand><command>help</command></ns1:executeCommand></SOAP-ENV:Body></SOAP-ENV:Envelope>'
+$credentials = Get-Credential   # an Administrator account's email and password
+Invoke-WebRequest -Uri http://127.0.0.1:7878/ -Method Post -Body $body -ContentType 'text/xml' -Credential $credentials
+```
+
+(PowerShell 7 also needs `-AllowUnencryptedAuthentication` for plain HTTP.) Plain HTTP shows the password to the
+network: keep SOAP on `127.0.0.1`, or behind a TLS proxy; `allowed_ips` limits the clients.
 
 ## Game data
 

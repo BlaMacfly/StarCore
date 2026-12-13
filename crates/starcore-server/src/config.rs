@@ -2,7 +2,8 @@
 
 use serde::Deserialize;
 use starcore_database::DatabaseConfig;
-use std::net::SocketAddr;
+use starcore_locale::Language;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -13,6 +14,8 @@ pub struct Config {
     pub sts: StsSection,
     pub auth: AuthSection,
     pub world: WorldSection,
+    pub soap: SoapSection,
+    pub console: ConsoleSection,
     pub log: LogSection,
 }
 
@@ -125,6 +128,61 @@ impl WorldSection {
     }
 }
 
+/// A language tag (`en-US`, `fr-FR`…) of a language StarCore has translations for.
+fn language<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Language, D::Error> {
+    let tag = String::deserialize(deserializer)?;
+    tag.parse().map_err(serde::de::Error::custom)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SoapSection {
+    pub enabled: bool,
+    pub bind: SocketAddr,
+    /// Language of command output when a request names none (`Accept-Language`).
+    #[serde(deserialize_with = "language")]
+    pub language: Language,
+    /// Client addresses allowed to connect; empty: any.
+    pub allowed_ips: Vec<IpAddr>,
+}
+
+impl Default for SoapSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind: SocketAddr::from(([127, 0, 0, 1], starcore_soap::DEFAULT_PORT)),
+            language: Language::English,
+            allowed_ips: Vec::new(),
+        }
+    }
+}
+
+impl SoapSection {
+    pub fn server_config(&self, default_role: u32) -> starcore_soap::SoapConfig {
+        starcore_soap::SoapConfig {
+            default_role,
+            language: self.language,
+            allowed_ips: self.allowed_ips.iter().map(|ip| ip.to_canonical()).collect(),
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ConsoleSection {
+    /// Read commands typed in the server's window (when it has one).
+    pub enabled: bool,
+    #[serde(deserialize_with = "language")]
+    pub language: Language,
+}
+
+impl Default for ConsoleSection {
+    fn default() -> Self {
+        Self { enabled: true, language: Language::English }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LogSection {
@@ -189,6 +247,22 @@ mod tests {
         assert_eq!(config.database.character.name, "nexus_forever_character");
         assert_eq!(config.world.bind.port(), 24000);
         assert_eq!(config.world.server_config().realm_id, 1);
+        assert!(!config.soap.enabled);
+        assert_eq!((config.soap.bind.port(), config.soap.language), (7878, Language::English));
+        assert!(config.console.enabled);
+    }
+
+    #[test]
+    fn soap_and_console_languages() {
+        let config = Config::parse(
+            "[soap]\nenabled = true\nlanguage = \"fr-FR\"\nallowed_ips = [\"127.0.0.1\", \"::1\"]\n\
+             [console]\nlanguage = \"fr\"\n",
+        )
+        .unwrap();
+        assert_eq!((config.soap.language, config.console.language), (Language::French, Language::French));
+        assert_eq!(config.soap.server_config(1).allowed_ips.len(), 2);
+        let error = Config::parse("[console]\nlanguage = \"xx\"\n").unwrap_err().to_string();
+        assert!(error.contains("unknown language"), "{error}");
     }
 
     #[test]

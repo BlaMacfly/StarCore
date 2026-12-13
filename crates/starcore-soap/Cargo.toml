@@ -1,0 +1,29 @@
+[package]
+name = "starcore-soap"
+description = "SOAP remote commands (TrinityCore and AzerothCore's executeCommand) for StarCore"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+base64.workspace = true
+hex.workspace = true
+roxmltree.workspace = true
+starcore-command.workspace = true
+starcore-crypto.workspace = true
+starcore-database.workspace = true
+starcore-locale.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+starcore-crypto.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true

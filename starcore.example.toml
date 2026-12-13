@@ -49,6 +49,23 @@ realm_check_timeout_ms = 2000
 # Client data extracted by NexusForever's tools: the folder holding `tbl/` (relative to this file). Never distribute it.
 data_directory = "data"
 
+[soap]
+# SOAP remote commands, as TrinityCore and AzerothCore offer them (`executeCommand`, namespace urn:TC or urn:AC):
+# registration pages, bots and panels written for those servers work unchanged. HTTP Basic credentials are an
+# account's email and password; the account needs the Administrator role. Plain HTTP shows the password to the
+# network: keep the default 127.0.0.1, or put a TLS proxy in front.
+enabled = false
+bind = "127.0.0.1:7878"
+# Language of the command output when the request has no Accept-Language header: en-US or fr-FR.
+language = "en-US"
+# Client addresses allowed to connect, e.g. ["127.0.0.1", "::1"]; empty: any.
+allowed_ips = []
+
+[console]
+# Commands typed in StarCore's window (`help` lists them), with the permissions of NexusForever's Console role.
+enabled = true
+language = "en-US"
+
 [log]
 # tracing filter; the RUST_LOG environment variable overrides it.
 level = "info"

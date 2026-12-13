@@ -6,8 +6,9 @@
 //! ephemeral port, never StarHome's.
 
 use starcore_auth::AuthConfig;
+use starcore_command::{Commands, Shutdown};
 use starcore_crypto::srp6::generate_salt_and_verifier;
-use starcore_database::rbac::permission;
+use starcore_database::rbac::{permission, role};
 use starcore_database::schema::SchemaStatus;
 use starcore_database::{
     ActionShortcut, AuthDatabase, AuthStore, CharacterDatabase, CharacterStore, DatabaseConfig, DbError,
@@ -15,6 +16,7 @@ use starcore_database::{
 };
 use starcore_protocol::messages::auth::LoginResult;
 use starcore_protocol::messages::world::AccountTier;
+use starcore_soap::SoapConfig;
 use starcore_sts::StsConfig;
 use starcore_testkit::mariadb::{BIN_VARIABLE, DisposableMariaDb};
 use starcore_testkit::{AuthClient, AuthOutcome, StsClient, WorldClient};
@@ -46,6 +48,25 @@ fn config(server: &DisposableMariaDb, name: &str) -> DatabaseConfig {
     }
 }
 
+/// One SOAP `executeCommand` call with HTTP Basic credentials (`email:password`); the raw answer.
+async fn soap_request(address: std::net::SocketAddr, credentials: &str, command: &str) -> String {
+    use base64::Engine;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let body = format!(
+        r#"<?xml version="1.0"?><SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/" xmlns:ns1="urn:TC"><SOAP-ENV:Body><ns1:executeCommand><command>{command}</command></ns1:executeCommand></SOAP-ENV:Body></SOAP-ENV:Envelope>"#
+    );
+    let request = format!(
+        "POST / HTTP/1.1\r\nAuthorization: Basic {}\r\nContent-Length: {}\r\n\r\n{body}",
+        base64::engine::general_purpose::STANDARD.encode(credentials),
+        body.len()
+    );
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).await.unwrap();
+    answer
+}
+
 async fn start_server() -> DisposableMariaDb {
     let bin = DisposableMariaDb::bin_from_env().unwrap_or_else(|| panic!("set {BIN_VARIABLE}"));
     tokio::task::spawn_blocking(move || DisposableMariaDb::start(&bin)).await.unwrap().unwrap()
@@ -61,8 +82,8 @@ async fn auth_database_and_login_on_mariadb() {
 
     // Accounts: creation, case-insensitive lookups and uniqueness (utf8mb4_general_ci).
     let (salt, verifier) = generate_salt_and_verifier(EMAIL, PASSWORD).unwrap();
-    let id = db.create_account(EMAIL, &salt, &verifier, 1).await.unwrap();
-    assert!(matches!(db.create_account("PLAYER@example.com", &salt, &verifier, 1).await, Err(DbError::Integrity(_))));
+    let id = db.create_account(EMAIL, &salt, &verifier, 1).await.unwrap().unwrap();
+    assert_eq!(db.create_account("PLAYER@example.com", &salt, &verifier, 1).await.unwrap(), None, "email taken");
     let account = db.account_by_email("Player@Example.COM").await.unwrap().unwrap();
     assert_eq!((account.id, account.salt.as_str(), account.verifier.as_str()), (id, salt.as_str(), verifier.as_str()));
     assert!(db.account_by_email("nobody@example.com").await.unwrap().is_none());
@@ -123,6 +144,33 @@ async fn auth_database_and_login_on_mariadb() {
     assert_eq!(stored.session_key, starcore_protocol::Guid(realm.session_key).to_hex());
     assert_eq!(stored.game_token, token.parse::<starcore_protocol::Guid>().unwrap().to_hex());
     shutdown.cancel();
+    let shutdown = CancellationToken::new();
+
+    // Roles, the Console role's permissions and a SOAP command backed by this database.
+    assert_eq!(db.account_data(id, 1).await.unwrap().roles, [1]);
+    let console = db.role_permissions(role::CONSOLE).await.unwrap();
+    assert!(console.contains(&permission::ACCOUNT) && console.contains(&permission::ACCOUNT_CREATE));
+    assert!(db.role_permissions(role::PLAYER).await.unwrap().is_empty(), "no role_permission rows");
+    let (salt, verifier) = generate_salt_and_verifier("admin@example.com", "admin pass").unwrap();
+    let admin = db.create_account("admin@example.com", &salt, &verifier, role::ADMINISTRATOR).await.unwrap().unwrap();
+    assert_eq!(db.account_data(admin, 1).await.unwrap().roles, [role::ADMINISTRATOR]);
+    let soap_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let soap = soap_listener.local_addr().unwrap();
+    let commands = Commands::new(db.clone(), 1, Shutdown::new(shutdown.clone()));
+    let soap_task = tokio::spawn(starcore_soap::serve(
+        soap_listener,
+        db.clone(),
+        commands,
+        SoapConfig::default(),
+        shutdown.clone(),
+    ));
+    let answer = soap_request(soap, "admin@example.com:admin pass", "account create Soap@Example.com secret").await;
+    assert!(answer.starts_with("HTTP/1.1 200 OK"), "{answer}");
+    assert!(answer.contains("<result>Account soap@example.com created successfully&#xD;\n</result>"), "{answer}");
+    let created = db.account_by_email("soap@example.com").await.unwrap().unwrap();
+    assert_eq!(db.account_data(created.id, 1).await.unwrap().roles, [1], "the default role");
+    shutdown.cancel();
+    soap_task.await.unwrap();
 
     // Deletion takes the account's rows in other tables with it.
     server
@@ -130,7 +178,7 @@ async fn auth_database_and_login_on_mariadb() {
         .unwrap();
     assert!(db.delete_account("PLAYER@EXAMPLE.COM").await.unwrap());
     assert!(!db.delete_account(EMAIL).await.unwrap());
-    assert_eq!((count(&db, "account_role").await, count(&db, "account_suspension").await), (0, 0));
+    assert_eq!((count(&db, "account_role").await, count(&db, "account_suspension").await), (2, 0), "the admins'");
     db.pool().close().await;
 }
 
@@ -146,7 +194,7 @@ async fn world_database_and_character_list_on_mariadb() {
 
     // Account data: currencies, entitlements, unlocks, permissions through roles and grants.
     let (salt, verifier) = generate_salt_and_verifier(EMAIL, PASSWORD).unwrap();
-    let id = auth.create_account(EMAIL, &salt, &verifier, 1).await.unwrap();
+    let id = auth.create_account(EMAIL, &salt, &verifier, 1).await.unwrap().unwrap();
     let auth_sql = |sql: String| server.sql(Some("nexus_forever_auth"), &sql).unwrap();
     auth_sql(format!(
         "INSERT INTO account_currency VALUES ({id}, 11, 5), ({id}, 6, 1500); \
