@@ -3,11 +3,11 @@
 use crate::model::{
     Account, AccountData, AccountSummary, ActionShortcut, BaseProperty, CharacterDetails, CharacterSummary,
     DeletionBlockers, EquippedItem, LogoutSave, NewCharacter, NewItem, Realm, RealmMessageRow, StartLocation,
-    Suspension,
+    Suspension, WorldEntity,
 };
 use crate::rbac::{RoleDefinition, effective_permissions};
 use crate::schema::{self, SchemaStatus};
-use crate::{AuthStore, CharacterStore, DatabaseConfig, DbError};
+use crate::{AuthStore, CharacterStore, DatabaseConfig, DbError, WorldStore};
 use chrono::NaiveDateTime;
 use sqlx::Connection;
 use sqlx::mysql::{MySqlConnection, MySqlPool, MySqlPoolOptions};
@@ -821,5 +821,105 @@ impl CharacterStore for CharacterDatabase {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+}
+
+/// NexusForever's world database on MariaDB, read only.
+#[derive(Debug, Clone)]
+pub struct WorldDatabase {
+    pool: MySqlPool,
+}
+
+impl WorldDatabase {
+    /// Opens a connection pool. Fails if the database cannot be reached.
+    pub async fn connect(config: &DatabaseConfig) -> Result<Self, DbError> {
+        Ok(Self { pool: open_pool(config).await? })
+    }
+
+    pub fn pool(&self) -> &MySqlPool {
+        &self.pool
+    }
+
+    /// Checks that the schema is NexusForever's world schema at the expected migration.
+    pub async fn check_schema(&self) -> Result<SchemaStatus, DbError> {
+        Ok(schema::check(&self.pool, schema::WORLD_MIGRATION).await?)
+    }
+}
+
+/// The `entity` columns of a spawn.
+#[derive(sqlx::FromRow)]
+#[sqlx(rename_all = "camelCase")]
+struct EntityRow {
+    id: u32,
+    #[sqlx(rename = "type")]
+    entity_type: u8,
+    creature: u32,
+    world: u16,
+    area: u16,
+    x: f32,
+    y: f32,
+    z: f32,
+    rx: f32,
+    ry: f32,
+    rz: f32,
+    display_info: u32,
+    outfit_info: u16,
+    faction1: u16,
+    faction2: u16,
+    quest_checklist_idx: u8,
+    active_prop_id: u64,
+    world_socket_id: u16,
+    emote: Option<u16>,
+    vendor: i64,
+}
+
+impl WorldStore for WorldDatabase {
+    async fn entities(&self, world_id: u16) -> Result<Vec<WorldEntity>, DbError> {
+        // `entity_emote` and `entity_vendor` are one-to-one with `entity` (NexusForever's model).
+        let rows: Vec<EntityRow> = sqlx::query_as(
+            "SELECT e.id, e.type, e.creature, e.world, e.area, e.x, e.y, e.z, e.rx, e.ry, e.rz, e.displayInfo, \
+             e.outfitInfo, e.faction1, e.faction2, e.questChecklistIdx, e.activePropId, e.worldSocketId, \
+             (SELECT MIN(m.emoteId) FROM entity_emote m WHERE m.id = e.id) AS emote, \
+             EXISTS (SELECT 1 FROM entity_vendor v WHERE v.id = e.id) AS vendor \
+             FROM entity e \
+             WHERE e.world = ? AND NOT EXISTS (SELECT 1 FROM entity_event ev WHERE ev.id = e.id) \
+             ORDER BY e.id",
+        )
+        .bind(world_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let stats: Vec<(u32, u8, f32)> = sqlx::query_as(
+            "SELECT s.id, s.stat, s.value FROM entity_stats s JOIN entity e ON e.id = s.id \
+             WHERE e.world = ? ORDER BY s.id, s.stat",
+        )
+        .bind(world_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut by_entity: HashMap<u32, Vec<(u8, f32)>> = HashMap::new();
+        for (id, stat, value) in stats {
+            by_entity.entry(id).or_default().push((stat, value));
+        }
+        Ok(rows
+            .into_iter()
+            .map(|r| WorldEntity {
+                id: r.id,
+                entity_type: r.entity_type,
+                creature: r.creature,
+                world: r.world,
+                area: r.area,
+                position: [r.x, r.y, r.z],
+                rotation: [r.rx, r.ry, r.rz],
+                display_info: r.display_info,
+                outfit_info: r.outfit_info,
+                faction1: r.faction1,
+                faction2: r.faction2,
+                quest_checklist_idx: r.quest_checklist_idx,
+                active_prop_id: r.active_prop_id,
+                world_socket_id: r.world_socket_id,
+                stats: by_entity.remove(&r.id).unwrap_or_default(),
+                emote: r.emote,
+                vendor: r.vendor != 0,
+            })
+            .collect())
     }
 }

@@ -1,5 +1,5 @@
-//! StarCore against a real MariaDB carrying NexusForever's auth and character schemas: every query of `AuthDatabase`
-//! and `CharacterDatabase`, then the whole login (STS, Auth, World) backed by them.
+//! StarCore against a real MariaDB carrying NexusForever's auth, character and world schemas: every query of
+//! `AuthDatabase`, `CharacterDatabase` and `WorldDatabase`, then the whole login (STS, Auth, World) backed by them.
 //!
 //! Needs MariaDB binaries: set `STARCORE_TEST_MARIADB_BIN` (e.g. `..\Server\Database\mariadb\bin`) and run
 //! `cargo test -p starcore-testkit --test mariadb -- --include-ignored`. The server is a disposable instance on an
@@ -12,7 +12,8 @@ use starcore_database::rbac::{permission, role};
 use starcore_database::schema::SchemaStatus;
 use starcore_database::{
     ActionShortcut, AuthDatabase, AuthStore, BaseProperty, CharacterDatabase, CharacterPosition, CharacterStore,
-    DatabaseConfig, DbError, DeletionBlockers, EquippedItem, LogoutSave, NewCharacter, NewItem, Realm,
+    DatabaseConfig, DbError, DeletionBlockers, EquippedItem, LogoutSave, NewCharacter, NewItem, Realm, WorldDatabase,
+    WorldEntity, WorldStore,
 };
 use starcore_protocol::messages::auth::LoginResult;
 use starcore_protocol::messages::world::AccountTier;
@@ -437,4 +438,68 @@ async fn world_database_and_character_list_on_mariadb() {
 
     auth.pool().close().await;
     characters.pool().close().await;
+}
+
+#[tokio::test]
+#[ignore = "needs MariaDB binaries: set STARCORE_TEST_MARIADB_BIN and run with --include-ignored"]
+async fn world_entities_on_mariadb() {
+    let server = start_server().await;
+    server.create_world_database("nexus_forever_world").unwrap();
+    let world = WorldDatabase::connect(&config(&server, "nexus_forever_world")).await.unwrap();
+    assert_eq!(world.check_schema().await.unwrap(), SchemaStatus::Expected);
+
+    server
+        .sql(
+            Some("nexus_forever_world"),
+            "INSERT INTO entity (id, type, creature, world, area, x, y, z, rx, ry, rz, displayInfo, outfitInfo, \
+             faction1, faction2, questChecklistIdx, activePropId, worldSocketId) VALUES \
+             (20, 0, 23453, 870, 1234, 1.5, -2.5, 3.25, -1.5, 0, 0, 22283, 9032, 171, 171, 0, 0, 0), \
+             (10, 4, 70000, 870, 1234, 4, 5, 6, 0, 0, 0, 1, 0, 0, 0, 3, 18446744073709551615, 16383), \
+             (30, 0, 1, 870, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), \
+             (40, 0, 1, 22, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0); \
+             INSERT INTO entity_stats VALUES (20, 15, 2), (20, 10, 8), (20, 0, 2372), (30, 10, 1); \
+             INSERT INTO entity_emote VALUES (20, 418); \
+             INSERT INTO entity_vendor (id) VALUES (20); \
+             INSERT INTO entity_event VALUES (30, 1, 0);",
+        )
+        .unwrap();
+    assert_eq!(
+        world.entities(870).await.unwrap(),
+        [
+            WorldEntity {
+                id: 10,
+                entity_type: 4,
+                creature: 70000,
+                world: 870,
+                area: 1234,
+                position: [4.0, 5.0, 6.0],
+                display_info: 1,
+                quest_checklist_idx: 3,
+                active_prop_id: u64::MAX,
+                world_socket_id: 16383,
+                ..Default::default()
+            },
+            WorldEntity {
+                id: 20,
+                entity_type: 0,
+                creature: 23453,
+                world: 870,
+                area: 1234,
+                position: [1.5, -2.5, 3.25],
+                rotation: [-1.5, 0.0, 0.0],
+                display_info: 22283,
+                outfit_info: 9032,
+                faction1: 171,
+                faction2: 171,
+                stats: vec![(0, 2372.0), (10, 8.0), (15, 2.0)],
+                emote: Some(418),
+                vendor: true,
+                ..Default::default()
+            },
+        ],
+        "by id, with stats by stat; event entities (30) and other worlds (40) left out"
+    );
+    assert!(world.entities(1).await.unwrap().is_empty());
+
+    world.pool().close().await;
 }

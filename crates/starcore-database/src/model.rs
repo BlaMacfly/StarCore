@@ -254,3 +254,31 @@ pub struct DeletionBlockers {
     /// Guilds the character leads.
     pub guilds_led: u32,
 }
+
+/// An `entity` row of the world database with its `entity_stats`: something a map spawns (NexusForever's
+/// `EntityModel`). Splines are not read: NexusForever loads them but never starts them.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WorldEntity {
+    pub id: u32,
+    /// `EntityType`.
+    pub entity_type: u8,
+    /// `Creature2` id.
+    pub creature: u32,
+    pub world: u16,
+    pub area: u16,
+    pub position: [f32; 3],
+    pub rotation: [f32; 3],
+    pub display_info: u32,
+    pub outfit_info: u16,
+    pub faction1: u16,
+    pub faction2: u16,
+    pub quest_checklist_idx: u8,
+    pub active_prop_id: u64,
+    pub world_socket_id: u16,
+    /// `entity_stats` (stat, value), by stat.
+    pub stats: Vec<(u8, f32)>,
+    /// `entity_emote`: the emote it plays from the start.
+    pub emote: Option<u16>,
+    /// Whether it has an `entity_vendor` row.
+    pub vendor: bool,
+}

@@ -2,10 +2,10 @@
 
 use crate::model::{
     Account, AccountData, BaseProperty, CharacterDetails, CharacterSummary, DeletionBlockers, EquippedItem, LogoutSave,
-    NewCharacter, Realm, RealmMessageRow, StartLocation, Suspension,
+    NewCharacter, Realm, RealmMessageRow, StartLocation, Suspension, WorldEntity,
 };
 use crate::rbac::{self, RoleDefinition, effective_permissions, permission, role};
-use crate::{AuthStore, CharacterStore, DbError};
+use crate::{AuthStore, CharacterStore, DbError, WorldStore};
 use chrono::NaiveDateTime;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -498,5 +498,36 @@ mod tests {
         store.add_account("twin@example.com", "00", "11");
         store.add_account("TWIN@example.com", "00", "11");
         assert!(matches!(store.account_by_email("twin@example.com").await, Err(DbError::Integrity(_))));
+    }
+}
+
+/// The world database in memory, for tests.
+#[derive(Debug, Clone, Default)]
+pub struct MemoryWorldStore {
+    entities: Arc<Mutex<Vec<WorldEntity>>>,
+}
+
+impl MemoryWorldStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_entity(&self, entity: WorldEntity) {
+        self.entities.lock().unwrap_or_else(|p| p.into_inner()).push(entity);
+    }
+}
+
+impl WorldStore for MemoryWorldStore {
+    async fn entities(&self, world_id: u16) -> Result<Vec<WorldEntity>, DbError> {
+        let mut entities: Vec<WorldEntity> = self
+            .entities
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|e| e.world == world_id)
+            .cloned()
+            .collect();
+        entities.sort_by_key(|e| e.id);
+        Ok(entities)
     }
 }

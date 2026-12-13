@@ -6,7 +6,8 @@
 //!
 //! The login servers depend on the [`AuthStore`] trait rather than on MariaDB directly, so that they can be tested
 //! against [`MemoryAuthStore`]. [`AuthDatabase`] is the MariaDB implementation. The world server likewise uses
-//! [`CharacterStore`]: [`CharacterDatabase`] or [`MemoryCharacterStore`].
+//! [`CharacterStore`] ([`CharacterDatabase`] or [`MemoryCharacterStore`]) and [`WorldStore`] ([`WorldDatabase`] or
+//! [`MemoryWorldStore`]), which it only reads.
 
 mod config;
 mod memory;
@@ -16,13 +17,13 @@ pub mod rbac;
 pub mod schema;
 
 pub use config::DatabaseConfig;
-pub use memory::{MemoryAuthStore, MemoryCharacterStore};
+pub use memory::{MemoryAuthStore, MemoryCharacterStore, MemoryWorldStore};
 pub use model::{
     Account, AccountData, AccountSummary, ActionShortcut, BaseProperty, CharacterDetails, CharacterPosition,
     CharacterSummary, DeletionBlockers, EquippedItem, LogoutSave, NewCharacter, NewItem, Realm, RealmMessageRow,
-    StartLocation, Suspension,
+    StartLocation, Suspension, WorldEntity,
 };
-pub use mysql::{AuthDatabase, CharacterDatabase};
+pub use mysql::{AuthDatabase, CharacterDatabase, WorldDatabase};
 
 use chrono::NaiveDateTime;
 use std::collections::BTreeSet;
@@ -161,4 +162,11 @@ pub trait CharacterStore: Clone + Send + Sync + 'static {
 
     /// Writes where a character left the game, its play time, and marks it offline.
     fn save_logout(&self, character_id: u64, save: &LogoutSave) -> impl Future<Output = Result<(), DbError>> + Send;
+}
+
+/// What the world server reads from the world database (`nexus_forever_world`). StarCore never writes to it.
+pub trait WorldStore: Clone + Send + Sync + 'static {
+    /// The entities a world's map spawns, by id, with their stats (`WorldDatabase.GetEntities`): those of public
+    /// events (`entity_event`) are left out, as the events spawn them.
+    fn entities(&self, world_id: u16) -> impl Future<Output = Result<Vec<WorldEntity>, DbError>> + Send;
 }
