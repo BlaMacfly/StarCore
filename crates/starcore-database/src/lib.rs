@@ -5,18 +5,22 @@
 //! written against ([`schema`]).
 //!
 //! The login servers depend on the [`AuthStore`] trait rather than on MariaDB directly, so that they can be tested
-//! against [`MemoryAuthStore`]. [`AuthDatabase`] is the MariaDB implementation.
+//! against [`MemoryAuthStore`]. [`AuthDatabase`] is the MariaDB implementation. The world server likewise uses
+//! [`CharacterStore`]: [`CharacterDatabase`] or [`MemoryCharacterStore`].
 
 mod config;
 mod memory;
 mod model;
 mod mysql;
+pub mod rbac;
 pub mod schema;
 
 pub use config::DatabaseConfig;
-pub use memory::MemoryAuthStore;
-pub use model::{Account, AccountSummary, Realm, RealmMessageRow, Suspension};
-pub use mysql::AuthDatabase;
+pub use memory::{MemoryAuthStore, MemoryCharacterStore};
+pub use model::{
+    Account, AccountData, AccountSummary, CharacterSummary, EquippedItem, Realm, RealmMessageRow, Suspension,
+};
+pub use mysql::{AuthDatabase, CharacterDatabase};
 
 use std::future::Future;
 
@@ -63,4 +67,17 @@ pub trait AuthStore: Clone + Send + Sync + 'static {
 
     /// The realm messages (`server_message` table).
     fn realm_messages(&self) -> impl Future<Output = Result<Vec<RealmMessageRow>, DbError>> + Send;
+    /// The account's currencies, entitlements, unlocks and permissions. `default_role` stands in for the account's
+    /// roles when it has none (NexusForever's `RealmConfig.DefaultRole`, `Player` by default).
+    fn account_data(
+        &self,
+        account_id: u32,
+        default_role: u32,
+    ) -> impl Future<Output = Result<AccountData, DbError>> + Send;
+}
+
+/// What the world server needs from the character database (`nexus_forever_character`).
+pub trait CharacterStore: Clone + Send + Sync + 'static {
+    /// The account's characters that are not deleted, by id.
+    fn characters(&self, account_id: u32) -> impl Future<Output = Result<Vec<CharacterSummary>, DbError>> + Send;
 }

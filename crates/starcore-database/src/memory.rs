@@ -1,14 +1,56 @@
-//! In-memory [`AuthStore`], for tests and for running the login servers without a database.
+//! In-memory stores, for tests and for running the servers without a database.
 
-use crate::model::{Account, Realm, RealmMessageRow, Suspension};
-use crate::{AuthStore, DbError};
+use crate::model::{Account, AccountData, CharacterSummary, Realm, RealmMessageRow, Suspension};
+use crate::rbac::{self, RoleDefinition, effective_permissions, permission, role};
+use crate::{AuthStore, CharacterStore, DbError};
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct State {
     accounts: Vec<(Account, Vec<Suspension>)>,
     realms: Vec<Realm>,
     messages: Vec<RealmMessageRow>,
+    roles: Vec<RoleDefinition>,
+    known_permissions: BTreeSet<u32>,
+    /// (account id, role id)
+    account_roles: Vec<(u32, u32)>,
+    /// (account id, permission id)
+    account_permissions: Vec<(u32, u32)>,
+    /// (account id, currency id, amount)
+    currencies: Vec<(u32, u8, u64)>,
+    /// (account id, entitlement id, amount)
+    entitlements: Vec<(u32, u8, u32)>,
+    /// (account id, entry)
+    generic_unlocks: Vec<(u32, u32)>,
+}
+
+impl Default for State {
+    /// NexusForever's seeded roles (no `role_permission` rows) and the permissions StarCore checks.
+    fn default() -> Self {
+        let roles = [
+            (role::PLAYER, rbac::ROLE_INCLUSIVE),
+            (role::GAME_MASTER, rbac::ROLE_INCLUSIVE),
+            (role::ADMINISTRATOR, rbac::ROLE_EXCLUSIVE),
+            (role::CONSOLE, rbac::ROLE_EXCLUSIVE),
+            (role::WEB_SOCKET, rbac::ROLE_EXCLUSIVE),
+        ]
+        .into_iter()
+        .map(|(id, flags)| RoleDefinition { id, flags, permissions: Vec::new() })
+        .collect();
+        Self {
+            accounts: Vec::new(),
+            realms: Vec::new(),
+            messages: Vec::new(),
+            roles,
+            known_permissions: [permission::SIGNATURE, permission::GM_FLAG].into(),
+            account_roles: Vec::new(),
+            account_permissions: Vec::new(),
+            currencies: Vec::new(),
+            entitlements: Vec::new(),
+            generic_unlocks: Vec::new(),
+        }
+    }
 }
 
 /// An auth database held in memory. Email comparisons ignore ASCII case, like MariaDB's `utf8mb4_general_ci`.
@@ -60,6 +102,30 @@ impl MemoryAuthStore {
     }
 
     /// A copy of the account with this id.
+    pub fn add_account_role(&self, account_id: u32, role: u32) {
+        self.state().account_roles.push((account_id, role));
+    }
+
+    pub fn grant_permission(&self, account_id: u32, permission: u32) {
+        self.state().account_permissions.push((account_id, permission));
+    }
+
+    pub fn set_currency(&self, account_id: u32, currency: u8, amount: u64) {
+        let mut state = self.state();
+        state.currencies.retain(|&(a, c, _)| (a, c) != (account_id, currency));
+        state.currencies.push((account_id, currency, amount));
+    }
+
+    pub fn set_entitlement(&self, account_id: u32, entitlement: u8, amount: u32) {
+        let mut state = self.state();
+        state.entitlements.retain(|&(a, e, _)| (a, e) != (account_id, entitlement));
+        state.entitlements.push((account_id, entitlement, amount));
+    }
+
+    pub fn add_generic_unlock(&self, account_id: u32, entry: u32) {
+        self.state().generic_unlocks.push((account_id, entry));
+    }
+
     pub fn account(&self, id: u32) -> Option<Account> {
         self.state().accounts.iter().find(|(a, _)| a.id == id).map(|(a, _)| a.clone())
     }
@@ -117,8 +183,78 @@ impl AuthStore for MemoryAuthStore {
     async fn realm_messages(&self) -> Result<Vec<RealmMessageRow>, DbError> {
         Ok(self.state().messages.clone())
     }
+
+    async fn account_data(&self, account_id: u32, default_role: u32) -> Result<AccountData, DbError> {
+        let state = self.state();
+        let mut role_ids: Vec<u32> =
+            state.account_roles.iter().filter(|(a, _)| *a == account_id).map(|&(_, r)| r).collect();
+        if role_ids.is_empty() {
+            role_ids.push(default_role);
+        }
+        let roles: Vec<RoleDefinition> = state.roles.iter().filter(|r| role_ids.contains(&r.id)).cloned().collect();
+        let own: Vec<u32> =
+            state.account_permissions.iter().filter(|(a, _)| *a == account_id).map(|&(_, p)| p).collect();
+        let mut currencies: Vec<(u8, u64)> =
+            state.currencies.iter().filter(|(a, ..)| *a == account_id).map(|&(_, c, n)| (c, n)).collect();
+        currencies.sort_unstable();
+        let mut entitlements: Vec<(u8, u32)> =
+            state.entitlements.iter().filter(|(a, ..)| *a == account_id).map(|&(_, e, n)| (e, n)).collect();
+        entitlements.sort_unstable();
+        let mut generic_unlocks: Vec<u32> =
+            state.generic_unlocks.iter().filter(|(a, _)| *a == account_id).map(|&(_, e)| e).collect();
+        generic_unlocks.sort_unstable();
+        Ok(AccountData {
+            currencies,
+            entitlements,
+            generic_unlocks,
+            permissions: effective_permissions(&roles, &own, &state.known_permissions),
+        })
+    }
 }
 
+/// A character database held in memory.
+#[derive(Debug, Clone, Default)]
+pub struct MemoryCharacterStore {
+    /// Characters, and whether they are deleted.
+    characters: Arc<Mutex<Vec<(CharacterSummary, bool)>>>,
+}
+
+impl MemoryCharacterStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn characters_mut(&self) -> MutexGuard<'_, Vec<(CharacterSummary, bool)>> {
+        self.characters.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Adds a character as is (its id must be unique).
+    pub fn add_character(&self, character: CharacterSummary) {
+        self.characters_mut().push((character, false));
+    }
+
+    /// Marks a character deleted, as `deleteTime` does.
+    pub fn mark_deleted(&self, id: u64) {
+        for (character, deleted) in self.characters_mut().iter_mut() {
+            if character.id == id {
+                *deleted = true;
+            }
+        }
+    }
+}
+
+impl CharacterStore for MemoryCharacterStore {
+    async fn characters(&self, account_id: u32) -> Result<Vec<CharacterSummary>, DbError> {
+        let mut characters: Vec<CharacterSummary> = self
+            .characters_mut()
+            .iter()
+            .filter(|(c, deleted)| c.account_id == account_id && !deleted)
+            .map(|(c, _)| c.clone())
+            .collect();
+        characters.sort_by_key(|c| c.id);
+        Ok(characters)
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

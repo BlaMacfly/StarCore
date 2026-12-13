@@ -1,11 +1,15 @@
-//! MariaDB implementation of the auth database, on NexusForever's `nexus_forever_auth` schema.
+//! MariaDB implementations, on NexusForever's `nexus_forever_auth` and `nexus_forever_character` schemas.
 
-use crate::model::{Account, AccountSummary, Realm, RealmMessageRow, Suspension};
+use crate::model::{
+    Account, AccountData, AccountSummary, CharacterSummary, EquippedItem, Realm, RealmMessageRow, Suspension,
+};
+use crate::rbac::{RoleDefinition, effective_permissions};
 use crate::schema::{self, SchemaStatus};
-use crate::{AuthStore, DatabaseConfig, DbError};
+use crate::{AuthStore, CharacterStore, DatabaseConfig, DbError};
 use chrono::NaiveDateTime;
 use sqlx::Connection;
 use sqlx::mysql::{MySqlConnection, MySqlPool, MySqlPoolOptions};
+use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
 
 /// `SELECT` of the account columns StarCore uses, with a static `WHERE` clause (sqlx only takes static SQL).
@@ -37,19 +41,23 @@ pub struct AuthDatabase {
     pool: MySqlPool,
 }
 
+/// Opens a connection pool. Fails if the database cannot be reached.
+async fn open_pool(config: &DatabaseConfig) -> Result<MySqlPool, DbError> {
+    let options = config.connect_options();
+    // One plain connection first: when the server is down or refuses the login, the pool would only report a
+    // timeout and hide the reason.
+    MySqlConnection::connect_with(&options).await?.close().await?;
+    Ok(MySqlPoolOptions::new()
+        .max_connections(config.max_connections)
+        .acquire_timeout(Duration::from_secs(10))
+        .connect_with(options)
+        .await?)
+}
+
 impl AuthDatabase {
     /// Opens a connection pool. Fails if the database cannot be reached.
     pub async fn connect(config: &DatabaseConfig) -> Result<Self, DbError> {
-        let options = config.connect_options();
-        // One plain connection first: when the server is down or refuses the login, the pool would only report a
-        // timeout and hide the reason.
-        MySqlConnection::connect_with(&options).await?.close().await?;
-        let pool = MySqlPoolOptions::new()
-            .max_connections(config.max_connections)
-            .acquire_timeout(Duration::from_secs(10))
-            .connect_with(options)
-            .await?;
-        Ok(Self { pool })
+        Ok(Self { pool: open_pool(config).await? })
     }
 
     pub fn pool(&self) -> &MySqlPool {
@@ -194,5 +202,192 @@ impl AuthStore for AuthDatabase {
                 .fetch_all(&self.pool)
                 .await?;
         Ok(rows.into_iter().map(|(index, language, message)| RealmMessageRow { index, language, message }).collect())
+    }
+
+    async fn account_data(&self, account_id: u32, default_role: u32) -> Result<AccountData, DbError> {
+        let currencies: Vec<(u8, u64)> =
+            sqlx::query_as("SELECT currencyId, amount FROM account_currency WHERE id = ? ORDER BY currencyId")
+                .bind(account_id)
+                .fetch_all(&self.pool)
+                .await?;
+        let entitlements: Vec<(u8, u32)> =
+            sqlx::query_as("SELECT entitlementId, amount FROM account_entitlement WHERE id = ? ORDER BY entitlementId")
+                .bind(account_id)
+                .fetch_all(&self.pool)
+                .await?;
+        let generic_unlocks: Vec<(u32,)> =
+            sqlx::query_as("SELECT entry FROM account_generic_unlock WHERE id = ? ORDER BY entry")
+                .bind(account_id)
+                .fetch_all(&self.pool)
+                .await?;
+
+        let mut role_ids: Vec<(u32, u32)> = sqlx::query_as(
+            "SELECT r.id, r.flags FROM role r JOIN account_role ar ON ar.roleId = r.id WHERE ar.id = ? ORDER BY r.id",
+        )
+        .bind(account_id)
+        .fetch_all(&self.pool)
+        .await?;
+        if role_ids.is_empty() {
+            role_ids = sqlx::query_as("SELECT id, flags FROM role WHERE id = ?")
+                .bind(default_role)
+                .fetch_all(&self.pool)
+                .await?;
+        }
+        let mut roles = Vec::with_capacity(role_ids.len());
+        for (id, flags) in role_ids {
+            let permissions: Vec<(u32,)> = sqlx::query_as("SELECT permissionId FROM role_permission WHERE id = ?")
+                .bind(id)
+                .fetch_all(&self.pool)
+                .await?;
+            roles.push(RoleDefinition { id, flags, permissions: permissions.into_iter().map(|(p,)| p).collect() });
+        }
+        let own: Vec<(u32,)> = sqlx::query_as("SELECT permissionId FROM account_permission WHERE id = ?")
+            .bind(account_id)
+            .fetch_all(&self.pool)
+            .await?;
+        let known: Vec<(u32,)> = sqlx::query_as("SELECT id FROM permission").fetch_all(&self.pool).await?;
+        let known: BTreeSet<u32> = known.into_iter().map(|(p,)| p).collect();
+        let own: Vec<u32> = own.into_iter().map(|(p,)| p).collect();
+
+        Ok(AccountData {
+            currencies,
+            entitlements,
+            generic_unlocks: generic_unlocks.into_iter().map(|(e,)| e).collect(),
+            permissions: effective_permissions(&roles, &own, &known),
+        })
+    }
+}
+
+/// The character database.
+#[derive(Debug, Clone)]
+pub struct CharacterDatabase {
+    pool: MySqlPool,
+}
+
+impl CharacterDatabase {
+    /// Opens a connection pool. Fails if the database cannot be reached.
+    pub async fn connect(config: &DatabaseConfig) -> Result<Self, DbError> {
+        Ok(Self { pool: open_pool(config).await? })
+    }
+
+    pub fn pool(&self) -> &MySqlPool {
+        &self.pool
+    }
+
+    /// Checks that the schema is NexusForever's character schema at the expected migration.
+    pub async fn check_schema(&self) -> Result<SchemaStatus, DbError> {
+        Ok(schema::check(&self.pool, schema::CHARACTER_MIGRATION).await?)
+    }
+}
+
+/// Rows of a child table (alias `t`, keyed by `$key`) for one account's live characters, ordered by character.
+macro_rules! of_account_characters {
+    ($columns:literal, $table:literal, $key:literal, $extra:literal, $order:literal) => {
+        concat!(
+            "SELECT t.",
+            $key,
+            ", ",
+            $columns,
+            " FROM ",
+            $table,
+            " t JOIN `character` c ON c.id = t.",
+            $key,
+            " WHERE c.accountId = ? AND c.deleteTime IS NULL",
+            $extra,
+            " ORDER BY t.",
+            $key,
+            ", ",
+            $order
+        )
+    };
+}
+
+type CharacterRow = (u64, u32, String, u8, u8, u8, u8, u16, u32, u16, u16, f32, f32, f32, i8, Option<NaiveDateTime>);
+
+impl CharacterStore for CharacterDatabase {
+    async fn characters(&self, account_id: u32) -> Result<Vec<CharacterSummary>, DbError> {
+        // NexusForever lists `character` rows by account and keeps those without deleteTime; its AccountId index
+        // returns them by id.
+        let rows: Vec<CharacterRow> = sqlx::query_as(
+            "SELECT id, accountId, name, sex, race, class, level, factionId, activePath, worldId, worldZoneId, \
+             locationX, locationY, locationZ, activeCostumeIndex, lastOnline \
+             FROM `character` WHERE accountId = ? AND deleteTime IS NULL ORDER BY id",
+        )
+        .bind(account_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut characters: Vec<CharacterSummary> = rows
+            .into_iter()
+            .map(|row| CharacterSummary {
+                id: row.0,
+                account_id: row.1,
+                name: row.2,
+                sex: row.3,
+                race: row.4,
+                class: row.5,
+                level: row.6,
+                faction_id: row.7,
+                active_path: row.8,
+                world_id: row.9,
+                world_zone_id: row.10,
+                location: [row.11, row.12, row.13],
+                active_costume_index: row.14,
+                last_online: row.15,
+                ..Default::default()
+            })
+            .collect();
+        let index: HashMap<u64, usize> = characters.iter().enumerate().map(|(i, c)| (c.id, i)).collect();
+
+        let appearance: Vec<(u64, u8, u16)> =
+            sqlx::query_as(of_account_characters!("t.slot, t.displayId", "character_appearance", "id", "", "t.slot"))
+                .bind(account_id)
+                .fetch_all(&self.pool)
+                .await?;
+        for (id, slot, display_id) in appearance {
+            if let Some(&i) = index.get(&id) {
+                characters[i].appearance.push((slot, display_id));
+            }
+        }
+
+        let bones: Vec<(u64, f32)> =
+            sqlx::query_as(of_account_characters!("t.bone", "character_bone", "id", "", "t.boneIndex"))
+                .bind(account_id)
+                .fetch_all(&self.pool)
+                .await?;
+        for (id, bone) in bones {
+            if let Some(&i) = index.get(&id) {
+                characters[i].bones.push(bone);
+            }
+        }
+
+        // Stat 10 is `Level`.
+        let levels: Vec<(u64, f32)> =
+            sqlx::query_as(of_account_characters!("t.value", "character_stats", "id", " AND t.stat = 10", "t.stat"))
+                .bind(account_id)
+                .fetch_all(&self.pool)
+                .await?;
+        for (id, value) in levels {
+            if let Some(&i) = index.get(&id) {
+                characters[i].level_stat = Some(value);
+            }
+        }
+
+        // Location 0 is `Equipped`.
+        let items: Vec<(u64, u32, u32)> = sqlx::query_as(of_account_characters!(
+            "t.bagIndex, t.itemId",
+            "item",
+            "ownerId",
+            " AND t.location = 0",
+            "t.bagIndex"
+        ))
+        .bind(account_id)
+        .fetch_all(&self.pool)
+        .await?;
+        for (id, bag_index, item_id) in items {
+            if let Some(&i) = index.get(&id) {
+                characters[i].equipped.push(EquippedItem { bag_index, item_id });
+            }
+        }
+        Ok(characters)
     }
 }

@@ -11,7 +11,8 @@ pub struct DatabaseConfig {
     pub port: u16,
     pub user: String,
     pub password: String,
-    /// Database (schema) name, e.g. `nexus_forever_auth`.
+    /// Database (schema) name, e.g. `nexus_forever_auth`. Empty by default: the program picks the usual name of the
+    /// database it connects to.
     pub name: String,
     /// Maximum number of pooled connections.
     pub max_connections: u32,
@@ -24,7 +25,7 @@ impl Default for DatabaseConfig {
             port: 3306,
             user: "nexusforever".into(),
             password: String::new(),
-            name: "nexus_forever_auth".into(),
+            name: String::new(),
             max_connections: 8,
         }
     }
