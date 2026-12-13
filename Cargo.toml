@@ -18,6 +18,8 @@ starcore-database = { path = "crates/starcore-database" }
 starcore-sts = { path = "crates/starcore-sts" }
 starcore-auth = { path = "crates/starcore-auth" }
 starcore-testkit = { path = "crates/starcore-testkit" }
+starcore-macros = { path = "crates/starcore-macros" }
+starcore-data = { path = "crates/starcore-data" }
 
 # third party
 anyhow = "1.0"
@@ -29,10 +31,13 @@ getrandom = "0.4"
 hex = "0.4"
 num-bigint = "0.5"
 num-traits = "0.2"
+proc-macro2 = "1.0"
+quote = "1.0"
 roxmltree = "0.21"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.11"
+syn = { version = "2.0", features = ["full"] }
 sqlx = { version = "0.9", default-features = false, features = ["mysql", "runtime-tokio", "chrono", "macros"] }
 thiserror = "2.0"
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal"] }

@@ -167,3 +167,145 @@ fn client_hello_auth_from_the_client() {
     // re-encoding gives the client's bytes back
     assert_eq!(message::encrypt_client_message(&message, &auth_crypt()).to_bytes(), wire);
 }
+
+fn payload<M: ServerMessage>(message: &M) -> Vec<u8> {
+    message::encode_payload(message)
+}
+
+/// Decodes a payload back with the test client's reader: every field must survive the round trip.
+fn read_back<M: message::ServerMessageRead>(data: &[u8]) -> M {
+    let mut r = BitReader::new(data);
+    let message = M::read(&mut r).unwrap();
+    assert!(r.bytes_remaining() <= 1, "payload not fully read");
+    message
+}
+
+#[test]
+fn world_server_messages() {
+    use starcore_protocol::messages::world::*;
+    let v = vectors();
+    let world = &v["world"];
+
+    // The world ServerHello travels encrypted with the build key, inside ServerRealmEncrypted.
+    let hello = ServerHello {
+        auth_version: 16042,
+        realm_id: 1,
+        realm_group_id: 21,
+        auth_message: 0x0979_98A0,
+        connection_type: 11,
+        ..Default::default()
+    };
+    assert_eq!(message::inner_packet(&hello), bytes(&world["server_hello_inner"]));
+    assert_eq!(
+        message::encrypted_frame(&hello, &auth_crypt(), Opcode::ServerRealmEncrypted).to_bytes(),
+        bytes(&world["server_hello_frame"])
+    );
+
+    let currencies = ServerAccountCurrencies {
+        currencies: vec![
+            AccountCurrency { currency_type: 6, amount: 1500 },
+            AccountCurrency { currency_type: 11, amount: 0x01_2345_6789 },
+        ],
+    };
+    assert_eq!(payload(&currencies), bytes(&world["account_currencies"]));
+    assert_eq!(read_back::<ServerAccountCurrencies>(&payload(&currencies)), currencies);
+    assert_eq!(payload(&ServerAccountCurrencies::default()), bytes(&world["account_currencies_empty"]));
+
+    let unlocks = ServerGenericUnlockAccountList { entry_ids: vec![1, 500, 70000] };
+    assert_eq!(payload(&unlocks), bytes(&world["generic_unlocks"]));
+
+    let entitlements = ServerAccountEntitlements {
+        entitlements: vec![
+            AccountEntitlement { entitlement_id: 12, count: 3 },
+            AccountEntitlement { entitlement_id: 50, count: 1 },
+        ],
+    };
+    assert_eq!(payload(&entitlements), bytes(&world["entitlements"]));
+
+    let tier = ServerAccountTier { tier: AccountTier::Signature };
+    assert_eq!(payload(&tier), bytes(&world["account_tier"]));
+    assert_eq!(read_back::<ServerAccountTier>(&payload(&tier)), tier);
+    assert_eq!(payload(&ServerMaxCharacterLevelAchieved { level: 50 }), bytes(&world["max_character_level"]));
+
+    let visual = |slot, display_id, colour_set_id, dye_data| ItemVisual { slot, display_id, colour_set_id, dye_data };
+    let first = CharacterListEntry {
+        id: 0x0102_0304_0506_0708,
+        name: "Étoile".into(),
+        sex: 1,
+        race: 4,
+        class: 3,
+        faction: 167,
+        level: 50,
+        appearance: vec![visual(100, 1234, 0, 0), visual(101, 32767, 16383, 0xDEAD_BEEF)],
+        gear: vec![visual(1, 4321, 7, 0x1234_5678)],
+        world_id: 870,
+        world_zone_id: 1234,
+        realm_id: 1,
+        location: WorldLocation { position: [0.0; 3], yaw: 1.5, pitch: -0.25 },
+        path: 3,
+        is_locked: false,
+        requires_rename: true,
+        gear_mask: 0xFFFF_FFFF,
+        labels: Labels(vec![(1, 2), (30, 40)]),
+        bones: vec![0.5, -1.0, 0.0],
+        last_logged_out_days: -1.25,
+    };
+    let second =
+        CharacterListEntry { id: 2, name: "B".into(), race: 1, class: 1, faction: 166, level: 1, ..Default::default() };
+    let list = ServerCharacterList {
+        server_time: 0x01DB_4C2A_1234_5678,
+        characters: vec![first, second],
+        enabled_character_creation_ids: vec![1, 2],
+        disabled_character_creation_ids: vec![3],
+        realm_id: 1,
+        character_remove_identity: Identity { realm_id: 1, id: 99 },
+        character_remove_time: 5,
+        character_reservation_count: 6,
+        max_number_characters: 10,
+        additional_count: 2,
+        faction_restriction: 166,
+        free_level_50: true,
+    };
+    assert_eq!(payload(&list), bytes(&world["character_list"]));
+    assert_eq!(read_back::<ServerCharacterList>(&payload(&list)), list);
+    let empty = ServerCharacterList { server_time: 1, realm_id: 1, max_number_characters: 12, ..Default::default() };
+    assert_eq!(payload(&empty), bytes(&world["character_list_empty"]));
+
+    let realms = ServerRealmList {
+        unused: 7,
+        realms: vec![
+            RealmInfo {
+                realm_id: 1,
+                realm_name: "StarCore".into(),
+                realm_type: RealmType::Pvp,
+                status: RealmStatus::Up,
+                account_realm_data: AccountRealmData { realm_id: 1, ..Default::default() },
+                ..Default::default()
+            },
+            RealmInfo {
+                realm_id: 2,
+                realm_name: "Down".into(),
+                realm_note_string_id: 12,
+                flags: 3,
+                realm_type: RealmType::Pve,
+                status: RealmStatus::Down,
+                unused1: 9,
+                unused2: pattern(16, 3, 1).try_into().unwrap(),
+                account_realm_data: AccountRealmData {
+                    realm_id: 2,
+                    character_count: 3,
+                    last_played_character: "Étoile".into(),
+                    last_played_time: 123_456_789,
+                },
+                unused3: 1,
+                unused4: 2,
+                unused5: 3,
+                unused6: 4,
+                ..Default::default()
+            },
+        ],
+        messages: vec![RealmMessage { index: 0, messages: vec!["Welcome".into(), "Willkommen".into()] }],
+    };
+    assert_eq!(payload(&realms), bytes(&world["realm_list"]));
+    assert_eq!(read_back::<ServerRealmList>(&payload(&realms)), realms);
+}

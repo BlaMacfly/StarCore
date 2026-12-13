@@ -17,6 +17,9 @@ using StsWritable = NexusForever.Network.Sts.IWritable;
 using NexusForever.Network.Sts.Model;
 using NexusForever.StsServer.Network.Packet;
 using NetMessage = NexusForever.Network.Message.Model.Shared.Message;
+using W = NexusForever.Network.World.Message.Model;
+using WStatic = NexusForever.Network.World.Message.Static;
+using GS = NexusForever.Game.Static;
 
 static string Hex(byte[] b) => Convert.ToHexString(b);
 static byte[] Pattern(int length, int mul, int add) => Enumerable.Range(0, length).Select(i => (byte)((i * mul + add) & 0xFF)).ToArray();
@@ -360,6 +363,119 @@ string StsReply(uint statusCode, string status, StsWritable message, uint sequen
         ["game_token"] = StsReply(200, "OK", new RequestGameTokenResponse { Token = tokenGuid.ToString() }, 6),
         ["game_token_db_hex"] = Convert.ToHexString(tokenGuid.ToByteArray()),
         ["game_token_string"] = tokenGuid.ToString(),
+    };
+}
+
+// ---------------------------------------------------------------- world server: up to the character list
+{
+    var worldHello = new ServerHello { AuthVersion = 16042, RealmId = 1, RealmGroupId = 21, AuthMessage = 0x97998A0, ConnectionType = 11 };
+    byte[] helloInner = Bits(w => { w.Write(GameMessageOpcode.ServerHello, 16u); worldHello.Write(w); });
+    var buildCrypt = new PacketCrypt(PacketCrypt.GetKeyFromAuthBuildAndMessage());
+    byte[] helloEncrypted = buildCrypt.Encrypt(helloInner, helloInner.Length);
+
+    W.Shared.ItemVisual Visual(GS.Entity.ItemSlot slot, ushort display, ushort colour, uint dye)
+        => new W.Shared.ItemVisual { Slot = slot, DisplayId = display, ColourSetId = colour, DyeData = dye };
+
+    var first = new W.Pregame.ServerCharacterList.Character
+    {
+        Id = 0x0102030405060708ul,
+        Name = "Étoile",
+        Sex = GS.Entity.Sex.Female,
+        Race = GS.Entity.Race.Aurin,
+        Class = GS.Entity.Class.Esper,
+        Faction = 167,
+        Level = 50,
+        WorldId = 870,
+        WorldZoneId = 1234,
+        RealmId = 1,
+        Path = 3,
+        IsLocked = false,
+        RequiresRename = true,
+        GearMask = 0xFFFFFFFF,
+        LastLoggedOutDays = -1.25f,
+    };
+    first.Appearance.Add(Visual((GS.Entity.ItemSlot)100, 1234, 0, 0));
+    first.Appearance.Add(Visual((GS.Entity.ItemSlot)101, 32767, 16383, 0xDEADBEEF));
+    first.Gear.Add(Visual((GS.Entity.ItemSlot)1, 4321, 7, 0x12345678));
+    first.Location.Yaw = 1.5f;
+    first.Location.Pitch = -0.25f;
+    first.Labels.Add(1); first.Values.Add(2);
+    first.Labels.Add(30); first.Values.Add(40);
+    first.Bones.AddRange(new[] { 0.5f, -1f, 0f });
+    var second = new W.Pregame.ServerCharacterList.Character { Id = 2, Name = "B", Sex = GS.Entity.Sex.Male, Race = GS.Entity.Race.Human, Class = GS.Entity.Class.Warrior, Faction = 166, Level = 1 };
+
+    var list = new W.Pregame.ServerCharacterList
+    {
+        ServerTime = 0x01DB4C2A12345678ul,
+        RealmId = 1,
+        CharacterRemoveIdentity = new W.Shared.Identity { RealmId = 1, Id = 99 },
+        CharacterRemoveTime = 5,
+        CharacterReservationCount = 6,
+        MaxNumberCharacters = 10,
+        AdditionalCount = 2,
+        FactionRestriction = (GS.Reputation.Faction)166,
+        FreeLevel50 = true,
+    };
+    list.Characters.Add(first);
+    list.Characters.Add(second);
+    list.EnabledCharacterCreationIds.AddRange(new uint[] { 1, 2 });
+    list.DisabledCharacterCreationIds.Add(3);
+
+    var realmList = new W.Pregame.ServerRealmList { Unused = 7 };
+    realmList.Realms.Add(new W.Pregame.RealmInfo
+    {
+        RealmId = 1,
+        RealmName = "StarCore",
+        RealmNoteStringId = 0,
+        Flags = (GS.Pregame.RealmFlag)0,
+        Type = GS.Pregame.RealmType.PVP,
+        Status = WStatic.RealmStatus.Up,
+        Population = WStatic.RealmPopulation.Low,
+        AccountRealmInfo = new W.Pregame.RealmInfo.AccountRealmData { RealmId = 1 },
+    });
+    realmList.Realms.Add(new W.Pregame.RealmInfo
+    {
+        RealmId = 2,
+        RealmName = "Down",
+        RealmNoteStringId = 12,
+        Flags = (GS.Pregame.RealmFlag)3,
+        Type = GS.Pregame.RealmType.PVE,
+        Status = WStatic.RealmStatus.Down,
+        Population = WStatic.RealmPopulation.Low,
+        Unused1 = 9,
+        Unused2 = Pattern(16, 3, 1),
+        AccountRealmInfo = new W.Pregame.RealmInfo.AccountRealmData { RealmId = 2, CharacterCount = 3, LastPlayedCharacter = "Étoile", LastPlayedTime = 123456789ul },
+        Unused3 = 1, Unused4 = 2, Unused5 = 3, Unused6 = 4,
+    });
+    realmList.Messages.Add(new NetMessage { Index = 0, Messages = new List<string> { "Welcome", "Willkommen" } });
+
+    root["world"] = new JsonObject
+    {
+        ["server_hello_inner"] = Hex(helloInner),
+        ["server_hello_frame"] = Hex(Frame(GameMessageOpcode.ServerRealmEncrypted, new W.ServerRealmEncrypted { Data = helloEncrypted })),
+        ["account_currencies"] = Hex(Bits(new W.AccountInventory.ServerAccountCurrencies
+        {
+            AccountCurrencies = new List<W.AccountInventory.AccountCurrency>
+            {
+                new() { Type = (GS.AccountInventory.AccountCurrencyType)6, Amount = 1500 },
+                new() { Type = (GS.AccountInventory.AccountCurrencyType)11, Amount = 0x0123456789ul },
+            }
+        }.Write)),
+        ["account_currencies_empty"] = Hex(Bits(new W.AccountInventory.ServerAccountCurrencies().Write)),
+        ["generic_unlocks"] = Hex(Bits(new W.GenericUnlock.ServerGenericUnlockAccountList { GenericUnlockEntryIds = new List<uint> { 1, 500, 70000 } }.Write)),
+        ["entitlements"] = Hex(Bits(new W.AccountInventory.ServerAccountEntitlements
+        {
+            AccountEntitlements = new List<W.AccountInventory.ServerAccountEntitlements.AccountEntitlement>
+            {
+                new() { EntitlementId = (GS.Entity.EntitlementType)12, Count = 3 },
+                new() { EntitlementId = (GS.Entity.EntitlementType)50, Count = 1 },
+            }
+        }.Write)),
+        ["account_tier"] = Hex(Bits(new W.AccountInventory.ServerAccountTier { Tier = (GS.AccountTier)1 }.Write)),
+        ["max_character_level"] = Hex(Bits(new W.Pregame.ServerMaxCharacterLevelAchieved { Level = 50 }.Write)),
+        ["character_list"] = Hex(Bits(list.Write)),
+        ["character_list_empty"] = Hex(Bits(new W.Pregame.ServerCharacterList { ServerTime = 1, RealmId = 1, MaxNumberCharacters = 12 }.Write)),
+        ["realm_list"] = Hex(Bits(realmList.Write)),
     };
 }
 

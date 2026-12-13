@@ -1,5 +1,6 @@
 //! Messages common to the auth and world connections.
 
+use crate::Field;
 use crate::bitstream::{BitReader, BitWriter, ReadError};
 use crate::message::{ServerMessage, ServerMessageRead};
 use crate::opcode::Opcode;
@@ -58,6 +59,16 @@ impl ServerMessageRead for ServerHello {
             unused: r.read_u32()?,
         })
     }
+}
+
+/// A message shown by the client (realm messages, message of the day; NexusForever's `Network.Message.Model.Shared.Message`):
+/// its texts, indexed by the client's language index (0 English, 1 German… as stored in `server_message.language`); the
+/// client picks its own.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Field)]
+pub struct RealmMessage {
+    pub index: u32,
+    #[field(count = 8)]
+    pub messages: Vec<String>,
 }
 
 /// Reads NexusForever's `NetworkGuid` (Data1, Data2, Data3, Data4 in their Windows layout).

@@ -1446,6 +1446,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "starcore-macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "starcore-protocol"
 version = "0.1.0"
 dependencies = [
@@ -1453,6 +1462,7 @@ dependencies = [
  "hex",
  "serde_json",
  "starcore-crypto",
+ "starcore-macros",
  "thiserror",
  "tokio-util",
 ]

@@ -8,6 +8,7 @@ use crate::Guid;
 use crate::bitstream::{BitReader, BitWriter, ReadError};
 use crate::message::{ClientMessage, ClientMessageWrite, ServerMessage, ServerMessageRead};
 use crate::opcode::Opcode;
+use crate::{Field, Message};
 
 /// CPU description sent by the client.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -276,53 +277,18 @@ impl ServerMessageRead for ServerAuthDenied {
     }
 }
 
-/// One realm message: its texts, indexed by the client's language index (0 English, 1 German… as stored in
-/// `server_message.language`); the client picks its own.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct RealmMessage {
-    pub index: u32,
-    pub messages: Vec<String>,
-}
+pub use super::shared::RealmMessage;
 
 /// Messages shown by the client after login (message of the day…), from the `server_message` table.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Message)]
+#[message(server, opcode = ServerRealmMessages)]
 pub struct ServerRealmMessages {
     pub messages: Vec<RealmMessage>,
 }
 
-impl ServerMessage for ServerRealmMessages {
-    const OPCODE: Opcode = Opcode::ServerRealmMessages;
-
-    fn write(&self, w: &mut BitWriter) {
-        w.write_u32(self.messages.len() as u32);
-        for message in &self.messages {
-            w.write_u32(message.index);
-            w.write_bits(message.messages.len() as u64, 8);
-            for text in &message.messages {
-                w.write_wide_string(text);
-            }
-        }
-    }
-}
-
-impl ServerMessageRead for ServerRealmMessages {
-    const OPCODE: Opcode = Opcode::ServerRealmMessages;
-
-    fn read(r: &mut BitReader<'_>) -> Result<Self, ReadError> {
-        let count = r.read_u32()?;
-        let mut messages = Vec::new();
-        for _ in 0..count {
-            let index = r.read_u32()?;
-            let texts = r.read_bits(8)?;
-            let messages_of_index = (0..texts).map(|_| r.read_wide_string()).collect::<Result<_, _>>()?;
-            messages.push(RealmMessage { index, messages: messages_of_index });
-        }
-        Ok(Self { messages })
-    }
-}
-
 /// Realm type (2 bits).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Field)]
+#[field(bits = 2)]
 #[repr(u8)]
 pub enum RealmType {
     #[default]

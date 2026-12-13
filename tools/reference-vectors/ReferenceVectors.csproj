@@ -4,7 +4,7 @@
     Records the exact outputs of NexusForever's compiled assemblies (cryptography, packet encoding, STS replies) as JSON,
     so that StarCore's Rust code can be checked byte for byte. The assemblies are referenced read-only from a published
     NexusForever build; by default the StarHome layout (StarCore sits next to Server/bin). Override with
-    -p:NexusForeverBin=<folder containing AuthServer/ and StsServer/>.
+    -p:NexusForeverBin=<folder containing AuthServer/, StsServer/ and WorldServer/>.
   -->
   <PropertyGroup>
     <OutputType>Exe</OutputType>
@@ -22,6 +22,7 @@
     <Reference Include="NexusForever.Game.Static"><HintPath>$(NexusForeverBin)\AuthServer\NexusForever.Game.Static.dll</HintPath></Reference>
     <Reference Include="NexusForever.Network.Sts"><HintPath>$(NexusForeverBin)\StsServer\NexusForever.Network.Sts.dll</HintPath></Reference>
     <Reference Include="NexusForever.StsServer"><HintPath>$(NexusForeverBin)\StsServer\NexusForever.StsServer.dll</HintPath></Reference>
+    <Reference Include="NexusForever.Network.World"><HintPath>$(NexusForeverBin)\WorldServer\NexusForever.Network.World.dll</HintPath></Reference>
   </ItemGroup>
 
 </Project>

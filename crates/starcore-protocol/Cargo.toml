@@ -12,6 +12,7 @@ authors.workspace = true
 bytes.workspace = true
 hex.workspace = true
 starcore-crypto.workspace = true
+starcore-macros.workspace = true
 thiserror.workspace = true
 tokio-util.workspace = true
 
