@@ -1,13 +1,13 @@
 //! In-memory stores, for tests and for running the servers without a database.
 
 use crate::model::{
-    Account, AccountData, CharacterDetails, CharacterSummary, DeletionBlockers, EquippedItem, NewCharacter, Realm,
-    RealmMessageRow, StartLocation, Suspension,
+    Account, AccountData, BaseProperty, CharacterDetails, CharacterSummary, DeletionBlockers, EquippedItem, LogoutSave,
+    NewCharacter, Realm, RealmMessageRow, StartLocation, Suspension,
 };
 use crate::rbac::{self, RoleDefinition, effective_permissions, permission, role};
 use crate::{AuthStore, CharacterStore, DbError};
 use chrono::NaiveDateTime;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 #[derive(Debug)]
@@ -274,6 +274,11 @@ struct CharacterState {
     /// Deletion blockers by character id.
     blockers: HashMap<u64, DeletionBlockers>,
     max_item_id: u64,
+    base_properties: Vec<BaseProperty>,
+    /// Characters marked online.
+    online: HashSet<u64>,
+    /// The last logout save of each character.
+    saves: HashMap<u64, LogoutSave>,
 }
 
 impl MemoryCharacterStore {
@@ -315,6 +320,20 @@ impl MemoryCharacterStore {
     /// When a character was deleted, if it was.
     pub fn delete_time(&self, id: u64) -> Option<NaiveDateTime> {
         self.state().characters.iter().find(|(c, _)| c.id == id).and_then(|(_, time)| *time)
+    }
+
+    pub fn add_base_property(&self, property: BaseProperty) {
+        self.state().base_properties.push(property);
+    }
+
+    /// Whether a character is marked online.
+    pub fn is_online(&self, id: u64) -> bool {
+        self.state().online.contains(&id)
+    }
+
+    /// The last logout save of a character.
+    pub fn logout_save(&self, id: u64) -> Option<LogoutSave> {
+        self.state().saves.get(&id).copied()
     }
 }
 
@@ -360,7 +379,17 @@ impl CharacterStore for MemoryCharacterStore {
         else {
             return Ok(None);
         };
-        Ok(Some(CharacterDetails { character: character.clone(), active_costume_index: -1, ..Default::default() }))
+        let mut details =
+            CharacterDetails { character: character.clone(), active_costume_index: -1, ..Default::default() };
+        if let Some(save) = state.saves.get(&character_id) {
+            details.character.world_id = save.position.world_id;
+            details.character.location = save.position.location;
+            details.rotation = save.position.rotation;
+            details.world_zone_id = save.position.world_zone_id;
+            details.time_played_total = save.time_played_total;
+            details.time_played_level = save.time_played_level;
+        }
+        Ok(Some(details))
     }
 
     async fn characters(&self, account_id: u32) -> Result<Vec<CharacterSummary>, DbError> {
@@ -427,6 +456,22 @@ impl CharacterStore for MemoryCharacterStore {
             .iter_mut()
             .find(|(c, deleted)| c.id == character_id && c.account_id == account_id && deleted.is_none());
         Ok(found.map(|(_, deleted)| *deleted = Some(delete_time)).is_some())
+    }
+
+    async fn base_properties(&self) -> Result<Vec<BaseProperty>, DbError> {
+        Ok(self.state().base_properties.clone())
+    }
+
+    async fn set_online(&self, character_id: u64) -> Result<(), DbError> {
+        self.state().online.insert(character_id);
+        Ok(())
+    }
+
+    async fn save_logout(&self, character_id: u64, save: &LogoutSave) -> Result<(), DbError> {
+        let mut state = self.state();
+        state.online.remove(&character_id);
+        state.saves.insert(character_id, *save);
+        Ok(())
     }
 }
 

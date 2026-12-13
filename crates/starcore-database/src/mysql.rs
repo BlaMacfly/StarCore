@@ -1,8 +1,9 @@
 //! MariaDB implementations, on NexusForever's `nexus_forever_auth` and `nexus_forever_character` schemas.
 
 use crate::model::{
-    Account, AccountData, AccountSummary, ActionShortcut, CharacterDetails, CharacterSummary, DeletionBlockers,
-    EquippedItem, NewCharacter, NewItem, Realm, RealmMessageRow, StartLocation, Suspension,
+    Account, AccountData, AccountSummary, ActionShortcut, BaseProperty, CharacterDetails, CharacterSummary,
+    DeletionBlockers, EquippedItem, LogoutSave, NewCharacter, NewItem, Realm, RealmMessageRow, StartLocation,
+    Suspension,
 };
 use crate::rbac::{RoleDefinition, effective_permissions};
 use crate::schema::{self, SchemaStatus};
@@ -365,6 +366,7 @@ struct DetailsRow {
     world_zone_id: u16,
     time_played_total: u32,
     time_played_level: u32,
+    path_activated_timestamp: NaiveDateTime,
 }
 
 impl CharacterStore for CharacterDatabase {
@@ -372,7 +374,7 @@ impl CharacterStore for CharacterDatabase {
         let row: Option<DetailsRow> = sqlx::query_as(
             "SELECT name, race, sex, class, factionId, level, activePath, activeSpec, innateIndex, activeCostumeIndex, \
              inputKeySet, flags, title, totalXp, restBonusXp, locationX, locationY, locationZ, rotationX, rotationY, \
-             rotationZ, worldId, worldZoneId, timePlayedTotal, timePlayedLevel \
+             rotationZ, worldId, worldZoneId, timePlayedTotal, timePlayedLevel, pathActivatedTimestamp \
              FROM `character` WHERE id = ? AND accountId = ? AND deleteTime IS NULL",
         )
         .bind(character_id)
@@ -381,8 +383,8 @@ impl CharacterStore for CharacterDatabase {
         .await?;
         let Some(row) = row else { return Ok(None) };
         let id = character_id;
-        let paths: Vec<(u8, u8)> =
-            sqlx::query_as("SELECT path, unlocked FROM character_path WHERE id = ? ORDER BY path")
+        let paths: Vec<(u8, u8, u32)> =
+            sqlx::query_as("SELECT path, unlocked, totalXp FROM character_path WHERE id = ? ORDER BY path")
                 .bind(id)
                 .fetch_all(&self.pool)
                 .await?;
@@ -446,7 +448,7 @@ impl CharacterStore for CharacterDatabase {
                 total_xp: row.total_xp,
                 world_id: row.world_id,
                 location: [row.location_x, row.location_y, row.location_z],
-                paths: paths.into_iter().map(|(path, unlocked)| (path, unlocked != 0)).collect(),
+                paths: paths.iter().map(|&(path, unlocked, _)| (path, unlocked != 0)).collect(),
                 customisations,
                 appearance,
                 bones: bones.into_iter().map(|(b,)| b).collect(),
@@ -489,6 +491,8 @@ impl CharacterStore for CharacterDatabase {
             time_played_total: row.time_played_total,
             time_played_level: row.time_played_level,
             currencies,
+            path_xp: paths.iter().map(|&(path, _, xp)| (path, xp)).collect(),
+            path_activated: Some(row.path_activated_timestamp),
         }))
     }
 
@@ -776,5 +780,46 @@ impl CharacterStore for CharacterDatabase {
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected() == 1)
+    }
+
+    async fn base_properties(&self) -> Result<Vec<BaseProperty>, DbError> {
+        let rows: Vec<(u32, u32, u32, u16, f32)> = sqlx::query_as(
+            "SELECT type, subtype, property, modType, value FROM property_base ORDER BY type, subtype, property",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(kind, subtype, property, mod_type, value)| BaseProperty { kind, subtype, property, mod_type, value })
+            .collect())
+    }
+
+    async fn set_online(&self, character_id: u64) -> Result<(), DbError> {
+        sqlx::query("UPDATE `character` SET isOnline = 1 WHERE id = ?").bind(character_id).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    async fn save_logout(&self, character_id: u64, save: &LogoutSave) -> Result<(), DbError> {
+        let p = &save.position;
+        sqlx::query(
+            "UPDATE `character` SET worldId = ?, worldZoneId = ?, locationX = ?, locationY = ?, locationZ = ?, \
+             rotationX = ?, rotationY = ?, rotationZ = ?, timePlayedTotal = ?, timePlayedLevel = ?, isOnline = 0, \
+             lastOnline = ? WHERE id = ?",
+        )
+        .bind(p.world_id)
+        .bind(p.world_zone_id)
+        .bind(p.location[0])
+        .bind(p.location[1])
+        .bind(p.location[2])
+        .bind(p.rotation[0])
+        .bind(p.rotation[1])
+        .bind(p.rotation[2])
+        .bind(save.time_played_total)
+        .bind(save.time_played_level)
+        .bind(save.last_online)
+        .bind(character_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 }

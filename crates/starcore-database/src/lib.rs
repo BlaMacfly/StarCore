@@ -18,8 +18,9 @@ pub mod schema;
 pub use config::DatabaseConfig;
 pub use memory::{MemoryAuthStore, MemoryCharacterStore};
 pub use model::{
-    Account, AccountData, AccountSummary, ActionShortcut, CharacterDetails, CharacterSummary, DeletionBlockers,
-    EquippedItem, NewCharacter, NewItem, Realm, RealmMessageRow, StartLocation, Suspension,
+    Account, AccountData, AccountSummary, ActionShortcut, BaseProperty, CharacterDetails, CharacterPosition,
+    CharacterSummary, DeletionBlockers, EquippedItem, LogoutSave, NewCharacter, NewItem, Realm, RealmMessageRow,
+    StartLocation, Suspension,
 };
 pub use mysql::{AuthDatabase, CharacterDatabase};
 
@@ -151,4 +152,13 @@ pub trait CharacterStore: Clone + Send + Sync + 'static {
         character_id: u64,
         delete_time: NaiveDateTime,
     ) -> impl Future<Output = Result<bool, DbError>> + Send;
+
+    /// The base values of player properties (`property_base`), read at startup like NexusForever.
+    fn base_properties(&self) -> impl Future<Output = Result<Vec<BaseProperty>, DbError>> + Send;
+
+    /// Marks a character online as it enters the world (`isOnline`, NexusForever's save on login).
+    fn set_online(&self, character_id: u64) -> impl Future<Output = Result<(), DbError>> + Send;
+
+    /// Writes where a character left the game, its play time, and marks it offline.
+    fn save_logout(&self, character_id: u64, save: &LogoutSave) -> impl Future<Output = Result<(), DbError>> + Send;
 }

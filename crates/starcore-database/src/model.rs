@@ -207,6 +207,43 @@ pub struct CharacterDetails {
     pub time_played_level: u32,
     /// `character_currency`: (currency id, amount), by currency id.
     pub currencies: Vec<(u8, u64)>,
+    /// `character_path.totalXp` by path, for the paths that have a row.
+    pub path_xp: Vec<(u8, u32)>,
+    /// `character.pathActivatedTimestamp` (UTC); `None` where the store keeps none (taken as now).
+    pub path_activated: Option<NaiveDateTime>,
+}
+
+/// Where a character is in the world, as NexusForever saves it.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CharacterPosition {
+    pub world_id: u16,
+    /// The `WorldZone` under the character, 0 when unknown.
+    pub world_zone_id: u16,
+    pub location: [f32; 3],
+    pub rotation: [f32; 3],
+}
+
+/// What the world server writes when a character leaves the game (NexusForever's `Player.Save` on logout, for
+/// the parts StarCore changes).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LogoutSave {
+    pub position: CharacterPosition,
+    pub time_played_total: u32,
+    pub time_played_level: u32,
+    /// UTC time of the logout (`lastOnline`).
+    pub last_online: NaiveDateTime,
+}
+
+/// A `property_base` row: a base value of a player property, for every player (`kind` 0) or one class (`kind` 1,
+/// `subtype` the class).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct BaseProperty {
+    pub kind: u32,
+    pub subtype: u32,
+    pub property: u32,
+    /// `ModType`: 0 base amount, 1 percentage, 2 flat value, 3 level scale (value times level).
+    pub mod_type: u16,
+    pub value: f32,
 }
 
 /// What keeps a character from being deleted (NexusForever's `CharacterDeleteHandler`).

@@ -11,8 +11,8 @@ use starcore_crypto::srp6::generate_salt_and_verifier;
 use starcore_database::rbac::{permission, role};
 use starcore_database::schema::SchemaStatus;
 use starcore_database::{
-    ActionShortcut, AuthDatabase, AuthStore, CharacterDatabase, CharacterStore, DatabaseConfig, DbError,
-    DeletionBlockers, EquippedItem, NewCharacter, NewItem, Realm,
+    ActionShortcut, AuthDatabase, AuthStore, BaseProperty, CharacterDatabase, CharacterPosition, CharacterStore,
+    DatabaseConfig, DbError, DeletionBlockers, EquippedItem, LogoutSave, NewCharacter, NewItem, Realm,
 };
 use starcore_protocol::messages::auth::LoginResult;
 use starcore_protocol::messages::world::AccountTier;
@@ -360,8 +360,44 @@ async fn world_database_and_character_list_on_mariadb() {
     assert_eq!(details.character, new);
     assert_eq!(details.currencies, [(1, 250), (3, 7)]);
     assert_eq!((details.active_costume_index, details.rotation, details.world_zone_id), (-1, [0.0; 3], 0));
+    assert_eq!(details.path_xp, [(0, 0), (1, 0), (2, 0), (3, 0)]);
+    assert!(details.path_activated.is_some());
     assert_eq!(characters.character_details(id + 1, 41).await.unwrap(), None, "another account's");
     assert_eq!(characters.character_details(id, 30).await.unwrap(), None, "deleted");
+
+    // Entering and leaving the world.
+    let base = characters.base_properties().await.unwrap();
+    assert_eq!(base.len(), 6);
+    assert_eq!(
+        base[5],
+        BaseProperty { kind: 1, subtype: 1, property: 7, mod_type: 3, value: 20.5 },
+        "ordered by type, subtype, property"
+    );
+    characters.set_online(41).await.unwrap();
+    let save = LogoutSave {
+        position: CharacterPosition {
+            world_id: 870,
+            world_zone_id: 1234,
+            location: [1.5, -2.25, 300.125],
+            rotation: [0.5, 0.0, 0.0],
+        },
+        time_played_total: 3600,
+        time_played_level: 60,
+        last_online: chrono::NaiveDate::from_ymd_opt(2026, 12, 13).unwrap().and_hms_opt(20, 30, 0).unwrap(),
+    };
+    characters.save_logout(41, &save).await.unwrap();
+    let details = characters.character_details(id, 41).await.unwrap().unwrap();
+    assert_eq!(
+        (details.character.world_id, details.character.location, details.rotation, details.world_zone_id),
+        (870, [1.5, -2.25, 300.125], [0.5, 0.0, 0.0], 1234)
+    );
+    assert_eq!((details.time_played_total, details.time_played_level), (3600, 60));
+    let (online, last_online): (i8, Option<chrono::NaiveDateTime>) =
+        sqlx::query_as("SELECT isOnline, lastOnline FROM `character` WHERE id = 41")
+            .fetch_one(characters.pool())
+            .await
+            .unwrap();
+    assert_eq!((online, last_online), (0, Some(save.last_online)));
 
     // Account currencies are spent only when there is enough.
     assert!(auth.spend_currency(id, 11, 3).await.unwrap());

@@ -29,13 +29,15 @@ pub mod permission {
     pub const REALM_SHUTDOWN: u32 = 107;
     pub const REALM_SHUTDOWN_START: u32 = 108;
     pub const REALM_SHUTDOWN_CANCEL: u32 = 109;
+    /// Logging out of the game takes no time (no 30 second countdown).
+    pub const INSTANT_LOGOUT: u32 = 10000;
     /// Signature (subscriber) account tier.
     pub const SIGNATURE: u32 = 10001;
     /// Game master: bypasses the login queue, shows the GM flag.
     pub const GM_FLAG: u32 = 10003;
 
     /// Every permission above except [`NONE`] (NexusForever seeds them all in its `permission` table).
-    pub const ALL: [u32; 10] = [
+    pub const ALL: [u32; 11] = [
         ACCOUNT,
         ACCOUNT_CREATE,
         ACCOUNT_DELETE,
@@ -44,6 +46,7 @@ pub mod permission {
         REALM_SHUTDOWN,
         REALM_SHUTDOWN_START,
         REALM_SHUTDOWN_CANCEL,
+        INSTANT_LOGOUT,
         SIGNATURE,
         GM_FLAG,
     ];

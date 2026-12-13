@@ -234,3 +234,21 @@ INSERT INTO `character_create` (race, faction, creationStart, comment, rx, ry, r
   (12, 166, 4, 'Dominion Mechari - Novice', -2.751458, 0, 0, 3460, 29.1286, -853.8716, -560.188),
   (12, 166, 3, 'Dominion Mechari - Veteran', -0.45682, 0, 0, 1387, -3835.341, -980.2174, -6050.524),
   (12, 166, 5, 'Dominion Mechari - Level 50', -0.7632219, 0, 0, 22, -3343.58, -887.4646, -536.03);
+
+-- From NexusForever's BaseProperties migration (the five player rows), plus one class row for the tests.
+CREATE TABLE `property_base` (
+  `type` int unsigned NOT NULL DEFAULT '0',
+  `subtype` int unsigned NOT NULL DEFAULT '0',
+  `property` int unsigned NOT NULL DEFAULT '0',
+  `modType` smallint unsigned NOT NULL DEFAULT '0',
+  `value` float NOT NULL DEFAULT '0',
+  `note` varchar(100) NOT NULL DEFAULT '',
+  PRIMARY KEY (`type`, `subtype`, `property`)
+);
+INSERT INTO `property_base` (property, subtype, type, modType, value, note) VALUES
+  (0, 0, 0, 0, 0, 'Player - Base Strength'),
+  (1, 0, 0, 0, 0, 'Player - Base Dexterity'),
+  (2, 0, 0, 0, 0, 'Player - Base Technology'),
+  (3, 0, 0, 0, 0, 'Player - Base Magic'),
+  (4, 0, 0, 0, 0, 'Player - Base Wisdom'),
+  (7, 1, 1, 3, 20.5, 'Warrior - Base Health');
