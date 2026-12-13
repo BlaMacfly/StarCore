@@ -1,0 +1,29 @@
+[package]
+name = "starcore-testkit"
+description = "Headless WildStar 16042 client for StarCore's integration tests (STS and Auth logins)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+futures.workspace = true
+starcore-auth.workspace = true
+starcore-crypto.workspace = true
+starcore-protocol.workspace = true
+starcore-sts.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+chrono.workspace = true
+sqlx.workspace = true
+starcore-database.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true

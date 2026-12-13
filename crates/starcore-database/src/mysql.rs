@@ -4,7 +4,8 @@ use crate::model::{Account, AccountSummary, Realm, RealmMessageRow, Suspension};
 use crate::schema::{self, SchemaStatus};
 use crate::{AuthStore, DatabaseConfig, DbError};
 use chrono::NaiveDateTime;
-use sqlx::mysql::{MySqlPool, MySqlPoolOptions};
+use sqlx::Connection;
+use sqlx::mysql::{MySqlConnection, MySqlPool, MySqlPoolOptions};
 use std::time::Duration;
 
 /// `SELECT` of the account columns StarCore uses, with a static `WHERE` clause (sqlx only takes static SQL).
@@ -39,10 +40,14 @@ pub struct AuthDatabase {
 impl AuthDatabase {
     /// Opens a connection pool. Fails if the database cannot be reached.
     pub async fn connect(config: &DatabaseConfig) -> Result<Self, DbError> {
+        let options = config.connect_options();
+        // One plain connection first: when the server is down or refuses the login, the pool would only report a
+        // timeout and hide the reason.
+        MySqlConnection::connect_with(&options).await?.close().await?;
         let pool = MySqlPoolOptions::new()
             .max_connections(config.max_connections)
             .acquire_timeout(Duration::from_secs(10))
-            .connect_with(config.connect_options())
+            .connect_with(options)
             .await?;
         Ok(Self { pool })
     }
