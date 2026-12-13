@@ -58,25 +58,39 @@ impl Movement {
         Self { position, rotation, current: Default::default() }
     }
 
-    /// Each group's `GetDefaultNetworkEntityCommand`: no platform, standing still at the current position and
-    /// rotation, normal scale, no state, walking.
+    /// The command each group starts with (the groups' `Initialise`): no platform, the position and rotation, the
+    /// default velocity and move, normal scale, the default state and mode. NexusForever sends these until the
+    /// client or the server sets another command.
     fn default_command(&self, group: usize) -> EntityCommand {
-        let zero = PackedVector3([0.0; 3]);
         match group {
             PLATFORM => EntityCommand::SetPlatform { unit_id: 0 },
             POSITION => EntityCommand::SetPosition { position: self.position, blend: false },
-            VELOCITY => EntityCommand::SetVelocity { velocity: zero, blend: false },
-            MOVE => EntityCommand::SetMove { movement: zero, blend: false },
+            VELOCITY => EntityCommand::SetVelocityDefaults { blend: false },
+            MOVE => EntityCommand::SetMoveDefaults { blend: false },
             ROTATION => EntityCommand::SetRotation { rotation: self.rotation, blend: false },
             SCALE => EntityCommand::SetScale { scale: PackedF32(1.0), blend: false },
-            STATE => EntityCommand::SetState { state: 0 },
-            _ => EntityCommand::SetMode { mode: 0 },
+            STATE => EntityCommand::SetStateDefault { strafe: false },
+            _ => EntityCommand::SetModeDefault { unused: false },
         }
     }
 
-    /// `MovementManager.GetInitialNetworkEntityCommands`: the defaults, for a client still loading.
+    /// Each group's `GetDefaultNetworkEntityCommand`: standing still at the current position and rotation, no state,
+    /// walking.
+    fn initial_command(&self, group: usize) -> EntityCommand {
+        let zero = PackedVector3([0.0; 3]);
+        match group {
+            VELOCITY => EntityCommand::SetVelocity { velocity: zero, blend: false },
+            MOVE => EntityCommand::SetMove { movement: zero, blend: false },
+            STATE => EntityCommand::SetState { state: 0 },
+            MODE => EntityCommand::SetMode { mode: 0 },
+            _ => self.default_command(group),
+        }
+    }
+
+    /// `MovementManager.GetInitialNetworkEntityCommands`: what a loading client is sent of an entity that needs
+    /// synchronising once loaded (one following a spline; neither players nor the creatures StarCore spawns so far).
     pub fn initial_commands(&self) -> Vec<EntityCommand> {
-        (0..GROUPS).map(|group| self.default_command(group)).collect()
+        (0..GROUPS).map(|group| self.initial_command(group)).collect()
     }
 
     /// `MovementManager.GetNetworkEntityCommands`: the current command of each group.
@@ -133,8 +147,6 @@ struct Present {
     movement: Movement,
     /// The entity's time counts from here (`TimeCommandGroup`, reset when the entity is created).
     entered: Instant,
-    /// Until `ClientEnteredWorld`: entities are created with their default commands (`Player.IsLoading`).
-    loading: bool,
     visible: HashSet<u32>,
     outbox: Outbox,
     /// While the player enters: what it is sent, which [`Players::enter`] returns instead of the outbox, so that the
@@ -147,10 +159,10 @@ impl Present {
         u32::try_from(self.entered.elapsed().as_millis()).unwrap_or(u32::MAX)
     }
 
-    /// `WorldEntity.BuildCreatePacket(isLoading)`, for a viewer loading or not.
-    fn create(&self, guid: u32, viewer_loading: bool) -> ServerEntityCreate {
-        let commands = if viewer_loading { self.movement.initial_commands() } else { self.movement.commands() };
-        ServerEntityCreate { guid, time: self.time(), commands, ..self.entity.clone() }
+    /// `WorldEntity.BuildCreatePacket`: players need no synchronisation, so a loading viewer gets the current
+    /// commands too.
+    fn create(&self, guid: u32) -> ServerEntityCreate {
+        ServerEntityCreate { guid, time: self.time(), commands: self.movement.commands(), ..self.entity.clone() }
     }
 
     fn send(&mut self, packet: &Packet) {
@@ -177,7 +189,7 @@ impl State {
         if viewer_player.visible.contains(&seen) {
             return;
         }
-        let create = shared(packet(&seen_player.create(seen, viewer_player.loading)));
+        let create = shared(packet(&seen_player.create(seen)));
         let path = shared(packet(&ServerSetUnitPathType { unit_id: seen, path: seen_player.path }));
         if let Some(viewer_player) = self.players.get_mut(&viewer) {
             viewer_player.send(&create);
@@ -274,13 +286,12 @@ impl Players {
             entity: arrival.entity,
             movement: arrival.movement,
             entered: Instant::now(),
-            loading: true,
             visible: HashSet::new(),
             outbox: arrival.outbox,
             held: Some(Vec::new()),
         };
         let mut own: Vec<Packet> = vec![
-            shared(packet(&present.create(guid, true))),
+            shared(packet(&present.create(guid))),
             shared(packet(&ServerSetUnitPathType { unit_id: guid, path: present.path })),
             shared(packet(&ServerPlayerChanged { guid, unknown1: 1 })),
         ];
@@ -290,13 +301,6 @@ impl Players {
             own.extend(held);
         }
         (guid, own)
-    }
-
-    /// `ClientEnteredWorld`: the client has loaded; entities it sees from now on come with their current commands.
-    pub fn entered_world(&self, guid: u32) {
-        if let Some(player) = self.state().players.get_mut(&guid) {
-            player.loading = false;
-        }
     }
 
     /// The movement a client sends for its player: applied, then sent to those who see the player as a
@@ -454,7 +458,25 @@ mod tests {
     #[test]
     fn commands_by_group() {
         let mut movement = Movement::new([1.0, 2.0, 3.0], [0.5, 0.0, 0.0]);
-        assert_eq!(movement.commands(), movement.initial_commands());
+        assert_eq!(
+            movement.commands(),
+            [
+                EntityCommand::SetPlatform { unit_id: 0 },
+                EntityCommand::SetPosition { position: [1.0, 2.0, 3.0], blend: false },
+                EntityCommand::SetVelocityDefaults { blend: false },
+                EntityCommand::SetMoveDefaults { blend: false },
+                EntityCommand::SetRotation { rotation: [0.5, 0.0, 0.0], blend: false },
+                EntityCommand::SetScale { scale: PackedF32(1.0), blend: false },
+                EntityCommand::SetStateDefault { strafe: false },
+                EntityCommand::SetModeDefault { unused: false },
+            ],
+            "what each group starts with"
+        );
+        assert_eq!(movement.initial_commands()[STATE], EntityCommand::SetState { state: 0 });
+        assert_eq!(
+            movement.initial_commands()[VELOCITY],
+            EntityCommand::SetVelocity { velocity: PackedVector3([0.0; 3]), blend: false }
+        );
         assert!(movement.apply(&EntityCommand::SetState { state: 0x41 }));
         assert!(movement.apply(&EntityCommand::SetPosition { position: [4.0, 5.0, 6.0], blend: true }));
         assert!(!movement.apply(&EntityCommand::SetScale { scale: PackedF32(2.0), blend: false }));

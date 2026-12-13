@@ -463,7 +463,12 @@ async fn two_players_meet_in_the_world() {
         entry.iter().filter(|p| p.opcode == Create as u16).map(|p| p.decode_server().unwrap()).collect();
     let (first_guid, second_guid) = (seen[1].guid, seen[0].guid);
     assert_ne!(first_guid, second_guid);
-    assert_eq!(seen[1].commands.len(), 8, "a loading client gets the default commands");
+    assert_eq!(seen[1].commands.len(), 8);
+    assert_eq!(
+        seen[1].commands[6],
+        EntityCommand::SetStateDefault { strafe: false },
+        "the commands players start with"
+    );
     let arrived: ServerEntityCreate = second_arrival(&mut first).await;
     assert_eq!(arrived.guid, second_guid);
     second.send(&ClientEnteredWorld { world_zone_id: 0 }).await.unwrap();

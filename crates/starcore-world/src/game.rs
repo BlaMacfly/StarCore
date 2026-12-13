@@ -135,8 +135,8 @@ where
     match packet.known_opcode() {
         Some(Opcode::ClientEnteredWorld) => {
             let (entered, _) = packet.decode::<ClientEnteredWorld>()?;
+            // NexusForever then sends the commands of the entities that need synchronising: none so far.
             tracing::debug!(zone = entered.world_zone_id, "entered the world");
-            world.players.entered_world(guid);
             connection.send(&ServerPlayerEnteredWorld).await?;
         }
         Some(Opcode::ClientEntityCommand) => {
