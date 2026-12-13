@@ -1,10 +1,15 @@
-//! The world server (NexusForever's `WorldServer`), port 24000. So far: the realm handshake and the character screen.
+//! The world server (NexusForever's `WorldServer`), port 24000: the realm handshake, the character screen and the first
+//! steps in the world.
 //!
-//! - [`game_data`]: the game tables the world server reads, with [`customisation`] and [`names`];
-//! - [`account`]: an account once logged in (tier, character slots);
+//! - [`game_data`]: the game tables the world server reads, with [`customisation`] and [`names`]; [`maps`]: the base
+//!   maps;
+//! - [`account`]: an account once logged in (tier, character slots, reward properties);
 //! - [`character_list`]: the packets of the character screen;
 //! - [`character_create`], [`character_delete`]: creating and deleting characters;
 //! - [`realm_list`]: the realm selection screen;
+//! - [`player`]: a character as it enters the world, and the messages that bring it there;
+//! - [`players`]: the characters in the world, who sees whom, movement and local chat between them;
+//! - [`game`]: a character in the world: entry, movement, chat, commands, logout and save;
 //! - [`session`], [`server`]: connections.
 
 pub mod account;
@@ -12,8 +17,12 @@ pub mod character_create;
 pub mod character_delete;
 pub mod character_list;
 pub mod customisation;
+pub mod game;
 pub mod game_data;
+pub mod maps;
 pub mod names;
+pub mod player;
+pub mod players;
 pub mod realm_list;
 pub mod server;
 pub mod session;

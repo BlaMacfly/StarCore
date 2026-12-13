@@ -98,8 +98,15 @@ pub struct WorldSection {
     pub default_role: u32,
     pub realm_check_timeout_ms: u64,
     /// The client data extracted by NexusForever's tools (the folder holding `tbl/`), relative to the configuration
-    /// file. With StarHome: its `Server/Data` folder.
+    /// file. With StarHome: its `Server/Data` folder. Its `map/` folder holds the base maps.
     pub data_directory: PathBuf,
+    /// Shown in the chat when a character enters the game; empty: nothing.
+    pub motd: String,
+    /// Length of an in-game day in seconds; 0: 3.5 hours.
+    pub day_length_secs: u32,
+    /// Language of what commands typed in the game (`!help`) answer.
+    #[serde(deserialize_with = "language")]
+    pub language: Language,
 }
 
 impl Default for WorldSection {
@@ -113,6 +120,9 @@ impl Default for WorldSection {
             default_role: defaults.default_role,
             realm_check_timeout_ms: u64::try_from(defaults.realm_check_timeout.as_millis()).unwrap_or(u64::MAX),
             data_directory: PathBuf::from("data"),
+            motd: defaults.motd,
+            day_length_secs: defaults.day_length,
+            language: defaults.language,
         }
     }
 }
@@ -124,6 +134,10 @@ impl WorldSection {
             idle_timeout: Duration::from_secs(self.idle_timeout_secs),
             default_role: self.default_role,
             realm_check_timeout: Duration::from_millis(self.realm_check_timeout_ms),
+            motd: self.motd.clone(),
+            day_length: self.day_length_secs,
+            language: self.language,
+            map_directory: Some(self.data_directory.join("map")),
         }
     }
 }

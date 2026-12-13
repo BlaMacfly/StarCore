@@ -207,7 +207,8 @@ async fn run(config: Config) -> anyhow::Result<()> {
             config.world.server_config(),
         )
         .await
-        .context("cannot read the character database")?;
+        .context("cannot read the character database")?
+        .with_commands(commands.clone());
         servers.spawn(starcore_world::serve(listener, state, shutdown.clone()));
     }
     if config.soap.enabled {

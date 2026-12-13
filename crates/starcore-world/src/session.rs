@@ -3,33 +3,40 @@
 //! On connect the server sends `ServerHello` (connection type 11), encrypted with the build key like everything the
 //! client and server exchange until `ClientHelloRealm`. That message carries the session key the auth server stored
 //! in `account.sessionKey`; once the account is found, both directions switch to a key derived from it. Then the
-//! client asks for the character list, the realm list, creates and deletes characters, and so on.
-//!
-//! Entering the world (`ClientCharacterSelect`) is refused until StarCore runs the game world (roadmap phase 3).
+//! client asks for the character list, the realm list, creates and deletes characters, and enters the game with one
+//! (see [`crate::game`]). While a character is in the game, what other connections send it arrives through the
+//! connection's outbox (see [`crate::players`]).
 
 use crate::account::WorldAccount;
 use crate::character_create::{self, Ids, StartLocations, start_locations};
 use crate::character_delete;
 use crate::character_list::character_screen;
+use crate::game::{self, InGame};
 use crate::game_data::GameData;
+use crate::maps::Maps;
+use crate::player::DEFAULT_DAY_LENGTH;
+use crate::players::{Packet, Players};
 use crate::realm_list::realm_list;
 use chrono::{Local, Utc};
 use futures::{SinkExt, StreamExt};
+use starcore_command::Commands;
 use starcore_crypto::PacketCrypt;
 use starcore_crypto::packet_crypt::AUTH_MESSAGE;
 use starcore_database::rbac::role;
-use starcore_database::{AuthStore, CharacterStore, DbError};
+use starcore_database::{AuthStore, BaseProperty, CharacterStore, DbError};
+use starcore_locale::Language;
 use starcore_protocol::frame::{Frame, FrameCodec, FrameError};
-use starcore_protocol::message::{encrypted_frame, unwrap_client_frame};
+use starcore_protocol::message::{Packet as ClientPacket, encrypted_frame, unwrap_client_frame, wrap};
 use starcore_protocol::messages::shared::ServerHello;
 use starcore_protocol::messages::world::{
-    CharacterSelectResult, ClientCharacterCreate, ClientCharacterDelete, ClientCharacterSelect, ClientHelloRealm,
-    ServerCharacterSelectFail,
+    ClientCharacterCreate, ClientCharacterDelete, ClientCharacterSelect, ClientHelloRealm,
 };
 use starcore_protocol::{CLIENT_BUILD, Opcode, ReadError, ServerMessage};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::mpsc;
 use tokio_util::codec::Framed;
 use tokio_util::sync::CancellationToken;
 
@@ -43,6 +50,14 @@ pub struct WorldConfig {
     pub default_role: u32,
     /// How long another realm may take to accept the online check of the realm list.
     pub realm_check_timeout: Duration,
+    /// Shown in the chat on entering the game, when not empty (`RealmConfig.MessageOfTheDay`).
+    pub motd: String,
+    /// Length of an in-game day in seconds (`RealmConfig.LengthOfInGameDay`; 0: 3.5 hours).
+    pub day_length: u32,
+    /// Language of what commands typed in the game answer (NexusForever: English).
+    pub language: Language,
+    /// The base maps (`map/*.nfmap`), for the zone a character is saved in. None: the zone is not updated.
+    pub map_directory: Option<PathBuf>,
 }
 
 impl Default for WorldConfig {
@@ -52,6 +67,10 @@ impl Default for WorldConfig {
             idle_timeout: Duration::from_secs(300),
             default_role: role::PLAYER,
             realm_check_timeout: Duration::from_secs(2),
+            motd: String::new(),
+            day_length: DEFAULT_DAY_LENGTH,
+            language: Language::English,
+            map_directory: None,
         }
     }
 }
@@ -67,14 +86,41 @@ pub struct World<A, C> {
     pub ids: Ids,
     /// `character_create`, read at startup like NexusForever.
     pub start_locations: StartLocations,
+    /// `property_base`, read at startup like NexusForever.
+    pub base_properties: Vec<BaseProperty>,
+    /// The characters in the game.
+    pub players: Players,
+    pub maps: Maps,
+    /// The commands players type in the chat after `!` (none: such lines are only acknowledged).
+    pub commands: Option<Commands<A>>,
 }
 
 impl<A: AuthStore, C: CharacterStore> World<A, C> {
-    /// Reads from the character database what the world keeps in memory: the next ids and the start locations.
+    /// Reads from the character database what the world keeps in memory: the next ids, the start locations and the
+    /// base properties.
     pub async fn new(auth: A, characters: C, game: Arc<GameData>, config: WorldConfig) -> Result<Self, DbError> {
         let (max_character, max_item) = characters.max_ids().await?;
         let starts = start_locations(characters.start_locations().await?);
-        Ok(Self { auth, characters, game, config, ids: Ids::after(max_character, max_item), start_locations: starts })
+        let base_properties = characters.base_properties().await?;
+        let maps = Maps::new(config.map_directory.clone());
+        Ok(Self {
+            auth,
+            characters,
+            game,
+            config,
+            ids: Ids::after(max_character, max_item),
+            start_locations: starts,
+            base_properties,
+            players: Players::new(),
+            maps,
+            commands: None,
+        })
+    }
+
+    /// Lets players run commands from the chat.
+    pub fn with_commands(mut self, commands: Commands<A>) -> Self {
+        self.commands = Some(commands);
+        self
     }
 }
 
@@ -105,25 +151,94 @@ pub fn server_hello(realm_id: u16) -> ServerHello {
     }
 }
 
-fn frame<M: ServerMessage>(message: &M, crypt: &PacketCrypt) -> Frame {
-    encrypted_frame(message, crypt, Opcode::ServerRealmEncrypted)
+/// A connection's stream and keys.
+pub struct Connection<S> {
+    framed: Framed<S, FrameCodec>,
+    crypt: PacketCrypt,
 }
 
-/// Runs a connection until the client leaves, stays idle too long or `shutdown` is cancelled.
+impl<S> std::fmt::Debug for Connection<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Connection").finish_non_exhaustive()
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
+    pub async fn send<M: ServerMessage>(&mut self, message: &M) -> Result<(), SessionError> {
+        let frame: Frame = encrypted_frame(message, &self.crypt, Opcode::ServerRealmEncrypted);
+        Ok(self.framed.send(frame).await?)
+    }
+
+    /// Sends an inner packet (opcode then message), encrypted.
+    pub async fn send_packet(&mut self, packet: &[u8]) -> Result<(), SessionError> {
+        Ok(self.framed.send(wrap(Opcode::ServerRealmEncrypted, &self.crypt.encrypt(packet))).await?)
+    }
+
+    pub async fn send_packets<P: AsRef<[u8]>>(&mut self, packets: &[P]) -> Result<(), SessionError> {
+        for packet in packets {
+            self.send_packet(packet.as_ref()).await?;
+        }
+        Ok(())
+    }
+}
+
+/// What a connection knows of its client.
+#[derive(Debug)]
+pub struct Session {
+    pub account: Option<WorldAccount>,
+    /// The character in the game, if any.
+    pub game: Option<InGame>,
+    /// Given to the players' registry, for the other connections to reach this one.
+    pub outbox: mpsc::UnboundedSender<Packet>,
+}
+
+/// Runs a connection until the client leaves, stays idle too long or `shutdown` is cancelled. A character still in
+/// the game is then taken out of it and saved.
 pub async fn run<S, A, C>(stream: S, world: &World<A, C>, shutdown: &CancellationToken) -> Result<(), SessionError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
     A: AuthStore,
     C: CharacterStore,
 {
-    let mut crypt = PacketCrypt::for_build(CLIENT_BUILD, AUTH_MESSAGE);
-    let mut framed = Framed::new(stream, FrameCodec::default());
-    framed.send(frame(&server_hello(world.config.realm_id), &crypt)).await?;
-    let mut account: Option<WorldAccount> = None;
+    let mut connection = Connection {
+        framed: Framed::new(stream, FrameCodec::default()),
+        crypt: PacketCrypt::for_build(CLIENT_BUILD, AUTH_MESSAGE),
+    };
+    let (outbox, mut inbox) = mpsc::unbounded_channel();
+    let mut session = Session { account: None, game: None, outbox };
+    let result = async {
+        connection.send(&server_hello(world.config.realm_id)).await?;
+        serve(&mut connection, &mut session, &mut inbox, world, shutdown).await
+    }
+    .await;
+    if let Some(in_game) = session.game.take()
+        && let Err(error) = game::leave(world, in_game).await
+    {
+        tracing::error!(%error, "character not saved on leaving");
+    }
+    result
+}
+
+async fn serve<S, A, C>(
+    connection: &mut Connection<S>,
+    session: &mut Session,
+    inbox: &mut mpsc::UnboundedReceiver<Packet>,
+    world: &World<A, C>,
+    shutdown: &CancellationToken,
+) -> Result<(), SessionError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    A: AuthStore,
+    C: CharacterStore,
+{
     loop {
         let next = tokio::select! {
             () = shutdown.cancelled() => return Ok(()),
-            next = tokio::time::timeout(world.config.idle_timeout, framed.next()) => next,
+            Some(packet) = inbox.recv() => {
+                connection.send_packet(&packet).await?;
+                continue;
+            }
+            next = tokio::time::timeout(world.config.idle_timeout, connection.framed.next()) => next,
         };
         let Ok(next) = next else {
             tracing::debug!("idle timeout");
@@ -132,63 +247,81 @@ where
         let Some(incoming) = next.transpose()? else {
             return Ok(());
         };
-        let packet = unwrap_client_frame(&incoming, &crypt)?;
-        match (packet.known_opcode(), account.as_mut()) {
-            (Some(Opcode::ClientHelloRealm), None) => {
-                let (hello, _) = packet.decode::<ClientHelloRealm>()?;
-                let session_key = hex::encode_upper(hello.session_key);
-                let Some(found) = world.auth.account_by_session_key(&hello.account, &session_key).await? else {
-                    return Err(SessionError::UnknownSession(hello.account));
-                };
-                let data = world.auth.account_data(found.id, world.config.default_role).await?;
-                tracing::info!(account = found.id, email = %found.email, "realm login");
-                crypt = PacketCrypt::for_session_key(&hello.session_key);
-                account = Some(WorldAccount::new(&found, data));
-            }
-            (Some(Opcode::ClientHelloRealm), Some(_)) => tracing::warn!("second ClientHelloRealm ignored"),
-            (Some(Opcode::ClientCharacterList), Some(account)) => {
-                let characters = world.characters.characters(account.id).await?;
-                let now = Utc::now();
-                let offset = chrono::Duration::seconds(Local::now().offset().local_minus_utc().into());
-                let screen = character_screen(
-                    world.config.realm_id,
-                    account,
-                    &characters,
-                    &world.game,
-                    now,
-                    now.naive_utc() + offset,
-                );
-                tracing::debug!(characters = characters.len(), "character list");
-                for outgoing in screen.frames(&crypt) {
-                    framed.send(outgoing).await?;
-                }
-            }
-            (Some(Opcode::ClientRealmList), Some(_)) => {
-                let list = realm_list(&world.auth, world.config.realm_id, world.config.realm_check_timeout).await?;
-                framed.send(frame(&list, &crypt)).await?;
-            }
-            (Some(Opcode::ClientCharacterCreate), Some(account)) => {
-                let (request, _) = packet.decode::<ClientCharacterCreate>()?;
-                let answer = character_create::create(world, account, &request).await;
-                framed.send(frame(&answer, &crypt)).await?;
-            }
-            (Some(Opcode::ClientCharacterDelete), Some(account)) => {
-                let (request, _) = packet.decode::<ClientCharacterDelete>()?;
-                let answer = character_delete::delete(world, account.id, request.character_id).await;
-                framed.send(frame(&answer, &crypt)).await?;
-            }
-            (Some(Opcode::ClientCharacterSelect), Some(_)) => {
-                let (request, _) = packet.decode::<ClientCharacterSelect>()?;
-                tracing::info!(character = request.character_id, "entering the world is not available yet");
-                let answer = ServerCharacterSelectFail { result: CharacterSelectResult::Failed };
-                framed.send(frame(&answer, &crypt)).await?;
-            }
-            (Some(Opcode::ClientPregameKeepAlive), _) => {}
-            (_, None) => {
-                tracing::debug!(opcode = format_args!("0x{:04X}", packet.opcode), "ignoring packet before login")
-            }
-            // NexusForever logs and ignores packets it has no handler for.
-            _ => tracing::debug!(opcode = format_args!("0x{:04X}", packet.opcode), "ignoring packet"),
+        let packet = unwrap_client_frame(&incoming, &connection.crypt)?;
+        if session.game.is_some() {
+            game::handle(connection, session, world, &packet).await?;
+            continue;
         }
+        handle_pregame(connection, session, world, &packet).await?;
     }
+}
+
+/// The character screen.
+async fn handle_pregame<S, A, C>(
+    connection: &mut Connection<S>,
+    session: &mut Session,
+    world: &World<A, C>,
+    packet: &ClientPacket,
+) -> Result<(), SessionError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    A: AuthStore,
+    C: CharacterStore,
+{
+    match (packet.known_opcode(), session.account.as_mut()) {
+        (Some(Opcode::ClientHelloRealm), None) => {
+            let (hello, _) = packet.decode::<ClientHelloRealm>()?;
+            let session_key = hex::encode_upper(hello.session_key);
+            let Some(found) = world.auth.account_by_session_key(&hello.account, &session_key).await? else {
+                return Err(SessionError::UnknownSession(hello.account));
+            };
+            let data = world.auth.account_data(found.id, world.config.default_role).await?;
+            tracing::info!(account = found.id, email = %found.email, "realm login");
+            connection.crypt = PacketCrypt::for_session_key(&hello.session_key);
+            session.account = Some(WorldAccount::new(&found, data));
+        }
+        (Some(Opcode::ClientHelloRealm), Some(_)) => tracing::warn!("second ClientHelloRealm ignored"),
+        (Some(Opcode::ClientCharacterList), Some(account)) => {
+            let characters = world.characters.characters(account.id).await?;
+            let now = Utc::now();
+            let offset = chrono::Duration::seconds(Local::now().offset().local_minus_utc().into());
+            let screen = character_screen(
+                world.config.realm_id,
+                account,
+                &characters,
+                &world.game,
+                now,
+                now.naive_utc() + offset,
+            );
+            tracing::debug!(characters = characters.len(), "character list");
+            for outgoing in screen.frames(&connection.crypt) {
+                connection.framed.send(outgoing).await?;
+            }
+        }
+        (Some(Opcode::ClientRealmList), Some(_)) => {
+            let list = realm_list(&world.auth, world.config.realm_id, world.config.realm_check_timeout).await?;
+            connection.send(&list).await?;
+        }
+        (Some(Opcode::ClientCharacterCreate), Some(account)) => {
+            let (request, _) = packet.decode::<ClientCharacterCreate>()?;
+            let answer = character_create::create(world, account, &request).await;
+            connection.send(&answer).await?;
+        }
+        (Some(Opcode::ClientCharacterDelete), Some(account)) => {
+            let (request, _) = packet.decode::<ClientCharacterDelete>()?;
+            let answer = character_delete::delete(world, account.id, request.character_id).await;
+            connection.send(&answer).await?;
+        }
+        (Some(Opcode::ClientCharacterSelect), Some(_)) => {
+            let (request, _) = packet.decode::<ClientCharacterSelect>()?;
+            game::enter(connection, session, world, request.character_id).await?;
+        }
+        (Some(Opcode::ClientPregameKeepAlive), _) => {}
+        (_, None) => {
+            tracing::debug!(opcode = format_args!("0x{:04X}", packet.opcode), "ignoring packet before login")
+        }
+        // NexusForever logs and ignores packets it has no handler for.
+        _ => tracing::debug!(opcode = format_args!("0x{:04X}", packet.opcode), "ignoring packet"),
+    }
+    Ok(())
 }

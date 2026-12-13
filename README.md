@@ -14,11 +14,12 @@ server emulator written in C#. It targets the **WildStar 1.7.8.16042** client an
 schema unchanged**, so that an existing installation (accounts, characters) keeps working and both servers can be
 swapped on the same data.
 
-> **Status: early development.** The login servers (STS and Auth) and the world server's character screen (realm
-> login, character list, creation and deletion, realm list) work: they are checked byte for byte against NexusForever
-> and tested end to end with a headless client, on a real MariaDB carrying NexusForever's schema. They have not yet
-> been tried with the real game client. StarCore cannot run the game world itself yet: selecting a character to enter
-> the world is refused.
+> **Status: early development.** The login servers (STS and Auth), the world server's character screen (realm login,
+> character list, creation and deletion, realm list) and the first steps in the world work: a character enters the
+> world, moves, sees the other players, talks to them (say, yell, emote), types commands in the chat, logs out and
+> finds itself back where it left. They are checked byte for byte against NexusForever and tested end to end with a
+> headless client, on a real MariaDB carrying NexusForever's schema; the world itself has not yet been tried with the
+> real game client. The world is still empty: no creatures, no combat, no quests.
 
 ## Goals
 
@@ -40,11 +41,11 @@ The plan, phase by phase, is in [`docs/roadmap.md`](docs/roadmap.md); the study 
 | `crates/starcore-crypto` | SRP6 (server and client side), RC4, PacketCrypt |
 | `crates/starcore-protocol` | bit stream, frames, opcodes, messages |
 | `crates/starcore-macros` | derive macros generating the bit-level encoding of messages |
-| `crates/starcore-data` | readers for the client's game tables (`.tbl`) and text tables (`.bin`) |
+| `crates/starcore-data` | readers for the client's game tables (`.tbl`), text tables (`.bin`) and NexusForever's base maps (`.nfmap`) |
 | `crates/starcore-database` | NexusForever's auth and character databases (sqlx), schema check, in-memory stores |
 | `crates/starcore-sts` | STS server (port 6600): SRP6 login, game tokens |
 | `crates/starcore-auth` | Auth server (port 23115): game token check, realm hand-off |
-| `crates/starcore-world` | World server (port 24000): realm login, character screen, character creation and deletion, realm list |
+| `crates/starcore-world` | World server (port 24000): realm login, character screen, character creation and deletion, realm list; in the world: entry, visibility, movement, local chat, chat commands, logout and save |
 | `crates/starcore-locale` | translations of the server's messages (Fluent): `en-US`, `fr-FR` |
 | `crates/starcore-command` | server commands (NexusForever's): RBAC permissions, parameters, help, shutdown |
 | `crates/starcore-soap` | SOAP remote commands, compatible with TrinityCore's and AzerothCore's `executeCommand` |
@@ -107,8 +108,9 @@ it must be the only server creating characters in that database.
 
 `starcore run` reads commands typed in its window (`help` lists them; NexusForever's `Console` role decides what is
 allowed): `account create someone@example.com Password GameMaster`, `account delete …`,
-`realm shutdown start 00:05:00`, `realm shutdown cancel`. More come with the game world. The language of the answers
-is set in `[console]` (`fr-FR`).
+`realm shutdown start 00:05:00`, `realm shutdown cancel`. The language of the answers is set in `[console]`
+(`fr-FR`). In the game, a chat line starting with `!` runs a command with the permissions of the player's account
+(`!help`), answered in the system channel in the language of `[world]`.
 
 With `[soap] enabled = true`, the same commands are open to other programs the way TrinityCore and AzerothCore open
 theirs: SOAP 1.1 over HTTP on port 7878, one operation `executeCommand(command) → result`, HTTP Basic credentials of
@@ -129,8 +131,9 @@ network: keep SOAP on `127.0.0.1`, or behind a TLS proxy; `allowed_ips` limits t
 ## Game data
 
 StarCore needs data extracted from a WildStar client you own (game tables, maps), produced by NexusForever's
-MapGenerator: the world server reads the game tables in `<data_directory>/tbl`. **This data is never distributed with
-StarCore** and must never be committed to this repository.
+MapGenerator: the world server reads the game tables in `<data_directory>/tbl` and the base maps in
+`<data_directory>/map` (for the zone a character is saved in). **This data is never distributed with StarCore** and
+must never be committed to this repository.
 
 ## Licence and credits
 

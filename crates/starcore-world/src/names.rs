@@ -18,6 +18,9 @@ const NAME_MIN: usize = 5;
 /// `UserText.CharacterNamePart`: at most 29 characters, at least 1, no space.
 const PART_MAX: usize = 29;
 const PART_MIN: usize = 1;
+/// `UserText.Chat`: 1 to 500 characters.
+const CHAT_MAX: usize = 500;
+const CHAT_MIN: usize = 1;
 
 #[derive(Debug, Clone, Default)]
 pub struct NameFilter {
@@ -73,6 +76,18 @@ impl NameFilter {
         }
         name.split(' ').all(|part| (PART_MIN..=PART_MAX).contains(&part.encode_utf16().count()))
     }
+
+    /// Whether NexusForever accepts this text in local chat (`GlobalChatManager.SendLocalChatMessage`): 1 to 500
+    /// UTF-16 units (`UserText.Chat`) and none of the English filter words, anywhere, in any case. Like
+    /// NexusForever, this also refuses a word that merely contains a filter word.
+    pub fn is_chat_valid(&self, text: &str) -> bool {
+        if !self.strict_list {
+            return false;
+        }
+        let lower = text.to_lowercase();
+        (CHAT_MIN..=CHAT_MAX).contains(&text.encode_utf16().count())
+            && !self.words.iter().any(|word| lower.contains(word.as_str()))
+    }
 }
 
 #[cfg(test)]
@@ -101,5 +116,15 @@ mod tests {
     #[test]
     fn no_strict_list_rejects_everything() {
         assert!(!NameFilter::new(&[("heck".into(), 2)]).is_valid("Étoile Filante"));
+    }
+
+    #[test]
+    fn chat_follows_nexusforever() {
+        let filter = filter();
+        assert!(filter.is_chat_valid("Bonjour à tous !"));
+        assert!(!filter.is_chat_valid(""));
+        assert!(!filter.is_chat_valid(&"é".repeat(501)));
+        assert!(filter.is_chat_valid(&"é".repeat(500)));
+        assert!(!filter.is_chat_valid("oh HECK"), "words of every class, any case");
     }
 }

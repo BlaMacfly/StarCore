@@ -241,7 +241,32 @@ Deliberate differences: "account already exists" and "account not found" are err
 messages), so that SOAP clients get a fault as with TrinityCore; an unreadable parameter gets the invalid-parameters
 message (NexusForever prints the .NET exception); the help lists each command once.
 
-Next steps: the world entry (`ClientCharacterSelect` → `ServerPlayerEnteredWorld`), maps, movement, chat.
+Status (2026-12-13), step 2 done — entering the world, moving, local chat, logout:
+
+- `starcore-data`: NexusForever's base map files (`.nfmap`): grid heights and the zone under a position.
+- `starcore-protocol`: the 40-odd messages of the world entry, entity creation and commands, movement and chat,
+  checked against NexusForever (new reference vectors).
+- `starcore-database`: everything a character needs to enter the world (stats, spells, action sets, currencies,
+  paths, items, appearance), `property_base`, and the logout save (position, rotation, world, zone, play time,
+  `isOnline`, `lastOnline`).
+- `starcore-world`: `ClientCharacterSelect` builds the player as NexusForever does (stats, the 150 properties from
+  `UnitProperty2`, `CreatureLevel` and `property_base`, visible gear, the spells of the class and level as ability
+  items, the four action sets and tier points, reward properties) and sends `Player.OnAddToMap`'s sequence, message
+  of the day included, down to `ServerPlayerEnteredWorld`. Players see each other within 128 units (entities created
+  and destroyed as they come and go), receive each other's movement (the client's commands, by group), and hear say,
+  yell and emote within 155 units, filtered like NexusForever. A chat line starting with `!` runs a command with the
+  account's permissions, answered in the system channel. Logout waits 30 seconds (none with the `InstantLogout`
+  permission) and goes back to the character screen; logging out, disconnecting or stopping the server saves where
+  the character is, and the zone from the base map.
+- Tests: a two-player test over TCP (entry, seeing each other, movement, chat, a command, logout and save), and, on
+  the real client's tables, a level 1 character of every class entering the world.
+
+Not yet: creatures and the world database, other channels than say/yell/emote (party, guild, whispers: the chat
+server), periodic saves, the shutdown announcement to players, everything else a character has but sends empty
+(titles, costumes, quests, achievements, mail, reputations, pets, amps, cooldowns). Equipped items do not add their
+stats yet.
+
+Next steps: try the world entry with the real client; then creatures from the world database (spawns, visibility).
 
 ### Phase 4 — Core gameplay
 

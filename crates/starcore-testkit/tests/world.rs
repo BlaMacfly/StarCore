@@ -1,20 +1,33 @@
 //! The whole login down to the character screen, over TCP on ephemeral ports: STS, Auth, then the world server;
-//! then character creation and deletion.
+//! then character creation and deletion, and two players meeting in the game.
 
 use starcore_auth::AuthConfig;
+use starcore_command::{Commands, Shutdown};
 use starcore_crypto::srp6::generate_salt_and_verifier;
 use starcore_database::rbac::{permission, role};
 use starcore_database::{
-    AuthStore, CharacterSummary, DeletionBlockers, MemoryAuthStore, MemoryCharacterStore, Realm, RealmMessageRow,
-    StartLocation,
+    AuthStore, CharacterSummary, DeletionBlockers, LogoutSave, MemoryAuthStore, MemoryCharacterStore, Realm,
+    RealmMessageRow, StartLocation,
 };
+use starcore_protocol::Opcode;
+use starcore_protocol::message::{Packet, ServerMessageRead};
 use starcore_protocol::messages::auth::ServerRealmInfo;
+use starcore_protocol::messages::chat::{Channel, ClientChat, ServerChat, ServerChatAccept, ServerChatResult};
+use starcore_protocol::messages::entity::{
+    ClientCommands, ClientEntityCommand, EntityCommand, EntityModel, PackedVector3, ServerEntityCommand,
+    ServerEntityCreate, ServerEntityDestroy, ServerSetUnitPathType,
+};
+use starcore_protocol::messages::player::{
+    ClientEnteredWorld, ClientLogoutConfirm, ClientLogoutRequest, ServerChangeWorld, ServerLogout, ServerLogoutUpdate,
+    ServerPlayerCreate, ServerPlayerEnteredWorld,
+};
 use starcore_protocol::messages::world::{
     AccountTier, CharacterModifyResult, CharacterSelectResult, ClientCharacterCreate, Customisations, RealmStatus,
 };
 use starcore_sts::StsConfig;
 use starcore_testkit::{AuthClient, AuthOutcome, StsClient, WorldClient};
 use starcore_world::customisation::{Customisation, CustomisationEntry};
+use starcore_world::game::channel;
 use starcore_world::game_data::{CreationEntry, ItemEntry};
 use starcore_world::names::NameFilter;
 use starcore_world::session::World;
@@ -22,16 +35,21 @@ use starcore_world::{GameData, WorldConfig};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
 const EMAIL: &str = "player@example.com";
 const PASSWORD: &str = "correct horse battery staple";
+/// A second account, for a second player.
+const OTHER_EMAIL: &str = "other@example.com";
+const MOTD: &str = "Bienvenue sur StarCore !";
 
 struct Servers {
     store: MemoryAuthStore,
     characters: MemoryCharacterStore,
     account_id: u32,
+    other_account_id: u32,
     sts: SocketAddr,
     auth: SocketAddr,
     world: SocketAddr,
@@ -43,6 +61,8 @@ impl Servers {
         let store = MemoryAuthStore::new();
         let (salt, verifier) = generate_salt_and_verifier(EMAIL, PASSWORD).unwrap();
         let account_id = store.add_account(EMAIL, &salt, &verifier);
+        let (salt, verifier) = generate_salt_and_verifier(OTHER_EMAIL, PASSWORD).unwrap();
+        let other_account_id = store.add_account(OTHER_EMAIL, &salt, &verifier);
         let characters = MemoryCharacterStore::new();
         for creation_start in [4, 5] {
             characters.add_start_location(StartLocation {
@@ -84,26 +104,38 @@ impl Servers {
 
         tokio::spawn(starcore_sts::serve(sts_listener, store.clone(), StsConfig::default(), shutdown.clone()));
         tokio::spawn(starcore_auth::serve(auth_listener, store.clone(), AuthConfig::default(), shutdown.clone()));
-        let config = WorldConfig { realm_check_timeout: std::time::Duration::from_millis(500), ..Default::default() };
-        let world_state = World::new(store.clone(), characters.clone(), Arc::new(game_data()), config).await.unwrap();
+        let config = WorldConfig {
+            realm_check_timeout: std::time::Duration::from_millis(500),
+            motd: MOTD.into(),
+            ..Default::default()
+        };
+        let commands = Commands::new(store.clone(), role::PLAYER, Shutdown::new(shutdown.clone()));
+        let world_state = World::new(store.clone(), characters.clone(), Arc::new(game_data()), config)
+            .await
+            .unwrap()
+            .with_commands(commands);
         tokio::spawn(starcore_world::serve(world_listener, world_state, shutdown.clone()));
-        Self { store, characters, account_id, sts, auth, world, shutdown }
+        Self { store, characters, account_id, other_account_id, sts, auth, world, shutdown }
     }
 
     /// STS then Auth: the realm hand-off.
-    async fn realm_info(&self) -> ServerRealmInfo {
-        let token = StsClient::connect(self.sts).await.unwrap().login(EMAIL, PASSWORD).await.unwrap();
-        match AuthClient::connect(self.auth).await.unwrap().login(EMAIL, &token).await.unwrap() {
+    async fn realm_info(&self, email: &str) -> ServerRealmInfo {
+        let token = StsClient::connect(self.sts).await.unwrap().login(email, PASSWORD).await.unwrap();
+        match AuthClient::connect(self.auth).await.unwrap().login(email, &token).await.unwrap() {
             AuthOutcome::Accepted { realm, .. } => realm,
             AuthOutcome::Denied(denied) => panic!("login denied: {denied:?}"),
         }
     }
 
     async fn world_client(&self) -> WorldClient {
-        let realm = self.realm_info().await;
+        self.world_client_for(EMAIL).await
+    }
+
+    async fn world_client_for(&self, email: &str) -> WorldClient {
+        let realm = self.realm_info(email).await;
         assert_eq!(realm.port, self.world.port());
         let mut world = WorldClient::connect(self.world).await.unwrap();
-        world.hello_realm(realm.account_id, EMAIL, realm.session_key).await.unwrap();
+        world.hello_realm(realm.account_id, email, realm.session_key).await.unwrap();
         world
     }
 }
@@ -161,6 +193,7 @@ fn game_data() -> GameData {
         level_one_spells: HashMap::from([(1, vec![5000, 5001])]),
         customisation: Customisation::new(&[(1, 0), (30, 167)], &[(2, 1, 1)], &[race, look]),
         names: NameFilter::new(&[("darn".into(), 0)]),
+        world_assets: HashMap::from([(3460, "Map\\NewPlayerExperience".into())]),
         ..Default::default()
     }
 }
@@ -199,7 +232,7 @@ async fn from_sts_to_the_character_list() {
     servers.store.set_currency(servers.account_id, 6, 1500);
     servers.store.add_generic_unlock(servers.account_id, 42);
 
-    let realm = servers.realm_info().await;
+    let realm = servers.realm_info(EMAIL).await;
     let mut world = WorldClient::connect(servers.world).await.unwrap();
     let hello = world.server_hello().clone();
     assert_eq!((hello.auth_version, hello.connection_type, hello.realm_id, hello.realm_group_id), (16042, 11, 1, 21));
@@ -240,7 +273,7 @@ async fn signature_accounts_and_extra_slots() {
 #[tokio::test]
 async fn a_wrong_session_key_is_disconnected() {
     let servers = Servers::start().await;
-    let realm = servers.realm_info().await;
+    let realm = servers.realm_info(EMAIL).await;
     let mut wrong_key = realm.session_key;
     wrong_key[0] ^= 1;
     let mut world = WorldClient::connect(servers.world).await.unwrap();
@@ -322,6 +355,199 @@ async fn characters_are_created_listed_and_deleted() {
     let created = world.create_character(&create(1, "Étoile Filante")).await.unwrap();
     assert_eq!((created.result, created.character_id), (CreateOk, 3));
 
-    // Entering the world is not available yet.
-    assert_eq!(world.select_character(3).await.unwrap().result, CharacterSelectResult::Failed);
+    // Not someone else's character, nor a deleted one.
+    assert_eq!(world.select_character(50).await.unwrap().result, CharacterSelectResult::Failed);
+    assert_eq!(world.select_character(1).await.unwrap().result, CharacterSelectResult::Failed);
+}
+
+fn opcodes(packets: &[Packet]) -> Vec<Opcode> {
+    packets.iter().map(|p| Opcode::from_u16(p.opcode).unwrap()).collect()
+}
+
+fn find<M: ServerMessageRead>(packets: &[Packet]) -> M {
+    let packet = packets.iter().find(|p| p.opcode == M::OPCODE as u16).expect("message not sent");
+    packet.decode_server().unwrap()
+}
+
+/// What a client receives on entering the world, around the entities it sees.
+fn entry_opcodes(seen: &[Opcode], ability_items: usize) -> Vec<Opcode> {
+    use Opcode::*;
+    let mut opcodes = vec![
+        ServerChangeWorld,
+        ServerCharacterFlagsUpdated,
+        ServerEntityCreate,
+        ServerSetUnitPathType,
+        ServerPlayerChanged,
+    ];
+    opcodes.extend_from_slice(seen);
+    opcodes.extend([
+        ServerTimeOfDay,
+        ServerPathInitialise,
+        ServerHousingBasics,
+        ServerHousingNeighbours,
+        ServerInstanceSettings,
+        ServerMovementControl,
+        ServerCostumeList,
+        ServerCostumeItemList,
+        ServerPlayerCreate,
+        ServerTitles,
+    ]);
+    opcodes.extend(std::iter::repeat_n(ServerItemAdd, ability_items));
+    opcodes.extend([ServerAbilityBook, ServerAbilityPoints]);
+    opcodes.extend([ServerActionSet; 4]);
+    opcodes.extend([ServerAmpList; 4]);
+    opcodes.extend([
+        ServerCooldownList,
+        ServerPetCustomisationList,
+        ServerDatacubeUpdateList,
+        ServerMailAvailable,
+        ServerQuestInit,
+        ServerAchievementInit,
+        ServerPremiumRewards,
+        ServerResurrectionState,
+        ServerStanceChanged,
+        ServerPhaseVisibilityWorldLocation,
+        ServerChat,
+        ServerGuildInit,
+        ServerMatchingQueueStatus,
+    ]);
+    opcodes
+}
+
+fn say(text: &str, chat_message_id: u16) -> ClientChat {
+    ClientChat {
+        channel: Channel { channel_type: channel::SAY, chat_id: 0 },
+        message: text.into(),
+        chat_message_id,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn two_players_meet_in_the_world() {
+    let servers = Servers::start().await;
+    servers.store.add_account_role(servers.account_id, role::ADMINISTRATOR);
+    let mut first = servers.world_client().await;
+    assert_eq!(first.create_character(&create(1, "Étoile Filante")).await.unwrap().character_id, 1);
+    let mut second = servers.world_client_for(OTHER_EMAIL).await;
+    assert_eq!(second.create_character(&create(1, "Gamma Ray")).await.unwrap().character_id, 2);
+    assert_eq!(servers.characters.created(2).unwrap().account_id, servers.other_account_id);
+
+    // The first player enters alone.
+    let entry = first.enter_world(1).await.unwrap();
+    assert_eq!(opcodes(&entry), entry_opcodes(&[], 2));
+    let world: ServerChangeWorld = find(&entry);
+    // NexusForever stores no rotation when it creates a character: new characters face yaw 0.
+    assert_eq!((world.world_id, world.position, world.yaw), (3460, [29.1, -853.8, -560.1], 0.0));
+    let own: ServerEntityCreate = find(&entry);
+    let EntityModel::Player(model) = &own.model;
+    assert_eq!((model.id, model.name.as_str(), model.realm_id), (1, "Étoile Filante", 1));
+    assert_eq!(own.visible_items.iter().map(|v| (v.slot, v.display_id)).collect::<Vec<_>>(), [(1, 321), (20, 77)]);
+    let create_packet: ServerPlayerCreate = find(&entry);
+    assert_eq!(create_packet.inventory.iter().map(|i| i.item.item2_id).collect::<Vec<_>>(), [100]);
+    let motd: ServerChat =
+        entry.iter().find(|p| p.opcode == Opcode::ServerChat as u16).unwrap().decode_server().unwrap();
+    assert_eq!(
+        (motd.channel.channel_type, motd.from_name.as_str(), motd.text.as_str()),
+        (channel::REALM, "MOTD", MOTD)
+    );
+    assert!(servers.characters.is_online(1));
+    first.send(&ClientEnteredWorld { world_zone_id: 0 }).await.unwrap();
+    first.expect::<ServerPlayerEnteredWorld>().await.unwrap();
+
+    // The second sees the first on entering, and the first sees the second arrive.
+    let entry = second.enter_world(2).await.unwrap();
+    use Opcode::{ServerEntityCreate as Create, ServerSetUnitPathType as Path};
+    assert_eq!(opcodes(&entry), entry_opcodes(&[Create, Path], 2));
+    let seen: Vec<ServerEntityCreate> =
+        entry.iter().filter(|p| p.opcode == Create as u16).map(|p| p.decode_server().unwrap()).collect();
+    let (first_guid, second_guid) = (seen[1].guid, seen[0].guid);
+    assert_ne!(first_guid, second_guid);
+    assert_eq!(seen[1].commands.len(), 8, "a loading client gets the default commands");
+    let arrived: ServerEntityCreate = second_arrival(&mut first).await;
+    assert_eq!(arrived.guid, second_guid);
+    second.send(&ClientEnteredWorld { world_zone_id: 0 }).await.unwrap();
+    second.expect::<ServerPlayerEnteredWorld>().await.unwrap();
+
+    // The second player moves: the first one's client is told.
+    let moved = [29.5, -853.8, -561.0];
+    let movement = ClientEntityCommand {
+        time: 1000,
+        commands: ClientCommands(vec![
+            EntityCommand::SetPosition { position: moved, blend: true },
+            EntityCommand::SetMove { movement: PackedVector3([0.0, 0.0, 1.0]), blend: false },
+        ]),
+    };
+    second.send(&movement).await.unwrap();
+    let command: ServerEntityCommand = first.expect().await.unwrap();
+    assert_eq!(command.guid, second_guid);
+    assert_eq!(command.commands[1], EntityCommand::SetPosition { position: moved, blend: true });
+
+    // Local chat reaches the other player; a filtered word is refused.
+    second.send(&say("Salut !", 7)).await.unwrap();
+    let accepted: ServerChatAccept = second.expect().await.unwrap();
+    assert_eq!(
+        (accepted.sender_name.as_str(), accepted.unit_id, accepted.chat_message_id),
+        ("Gamma Ray", second_guid, 7)
+    );
+    let heard: ServerChat = first.expect().await.unwrap();
+    assert_eq!(
+        (heard.channel.channel_type, heard.from_name.as_str(), heard.text.as_str(), heard.unit_id),
+        (channel::SAY, "Gamma Ray", "Salut !", u64::from(second_guid))
+    );
+    second.send(&say("darn it", 8)).await.unwrap();
+    let refused: ServerChatResult = second.expect().await.unwrap();
+    assert_eq!(refused.chat_result, 17);
+
+    // A command typed in the chat answers in the system channel, to its author only.
+    first.send(&say("!help", 9)).await.unwrap();
+    first.expect::<ServerChatAccept>().await.unwrap();
+    let answer: ServerChat = first.expect().await.unwrap();
+    assert_eq!((answer.channel.channel_type, answer.unit_id), (channel::SYSTEM, u64::from(first_guid)));
+    assert!(!answer.text.is_empty());
+
+    // The same account cannot enter twice.
+    let mut again = servers.world_client().await;
+    assert_eq!(again.select_character(1).await.unwrap().result, CharacterSelectResult::FailedCharacterInWorld);
+    drop(again);
+
+    // A player logs out after 30 seconds; an administrator at once.
+    second.send(&ClientLogoutRequest { initiated: true }).await.unwrap();
+    assert_eq!(second.expect::<ServerLogoutUpdate>().await.unwrap().time_till_logout, 30_000);
+    second.send(&ClientLogoutConfirm).await.unwrap();
+    second.send(&ClientLogoutRequest { initiated: false }).await.unwrap();
+    while first.try_receive(Duration::from_millis(100)).await.unwrap().is_some() {}
+    first.send(&ClientLogoutRequest { initiated: true }).await.unwrap();
+    assert_eq!(first.expect::<ServerLogoutUpdate>().await.unwrap().time_till_logout, 0);
+    first.send(&ClientLogoutConfirm).await.unwrap();
+    assert!(first.expect::<ServerLogout>().await.unwrap().requested);
+    let gone: ServerEntityDestroy = second.expect().await.unwrap();
+    assert_eq!(gone.guid, first_guid);
+    let save = saved(&servers.characters, 1).await;
+    assert_eq!((save.position.world_id, save.position.location), (3460, [29.1, -853.8, -560.1]));
+    assert!(!servers.characters.is_online(1));
+    // Back on the character screen.
+    assert_eq!(first.character_list().await.unwrap().list.characters.len(), 1);
+
+    // A client that disconnects leaves the game too, saved where it was.
+    drop(second);
+    assert_eq!(saved(&servers.characters, 2).await.position.location, moved);
+}
+
+/// What the first player receives when the second one arrives: its entity, then its path.
+async fn second_arrival(client: &mut WorldClient) -> ServerEntityCreate {
+    let create = client.expect().await.unwrap();
+    client.expect::<ServerSetUnitPathType>().await.unwrap();
+    create
+}
+
+/// The character's save, once its connection has made it.
+async fn saved(characters: &MemoryCharacterStore, character_id: u64) -> LogoutSave {
+    for _ in 0..250 {
+        if let Some(save) = characters.logout_save(character_id) {
+            return save;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("character {character_id} not saved");
 }

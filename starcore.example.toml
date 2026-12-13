@@ -35,8 +35,8 @@ idle_timeout_secs = 300
 realm_check_timeout_ms = 2000
 
 [world]
-# World server: realm login (session key) and the character screen. The auth server sends clients to the address of
-# this realm's row in the `server` table.
+# World server: realm login (session key), the character screen and the game world. The auth server sends clients to
+# the address of this realm's row in the `server` table.
 enabled = true
 bind = "127.0.0.1:24000"
 # This realm's id in the `server` table.
@@ -46,8 +46,15 @@ idle_timeout_secs = 300
 default_role = 1
 # Other realms of the realm list are up if they accept a connection within this delay.
 realm_check_timeout_ms = 2000
-# Client data extracted by NexusForever's tools: the folder holding `tbl/` (relative to this file). Never distribute it.
+# Client data extracted by NexusForever's tools: the folder holding `tbl/` and `map/` (relative to this file). Never
+# distribute it.
 data_directory = "data"
+# Shown in the chat when a character enters the game; empty: nothing.
+motd = ""
+# Length of an in-game day in seconds; 0: 3.5 hours (12600).
+day_length_secs = 12600
+# Language of what commands typed in the game's chat answer (`!help`): en-US or fr-FR.
+language = "en-US"
 
 [soap]
 # SOAP remote commands, as TrinityCore and AzerothCore offer them (`executeCommand`, namespace urn:TC or urn:AC):

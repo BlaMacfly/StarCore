@@ -90,10 +90,61 @@ impl WorldClient {
         self.expect().await
     }
 
-    /// Asks to enter the world; StarCore refuses for now.
+    /// Asks to enter the world with a character the server must refuse.
     pub async fn select_character(&mut self, character_id: u64) -> Result<ServerCharacterSelectFail, ClientError> {
         self.send(&ClientCharacterSelect { character_id }).await?;
         self.expect().await
+    }
+
+    /// Enters the world with a character: reads everything the server sends, down to the last packet of the entry
+    /// (`ServerMatchingQueueStatus`). The client then loads the map, and says so with
+    /// [`ClientEnteredWorld`](starcore_protocol::messages::player::ClientEnteredWorld).
+    pub async fn enter_world(&mut self, character_id: u64) -> Result<Vec<Packet>, ClientError> {
+        self.send(&ClientCharacterSelect { character_id }).await?;
+        let first = self.next_packet().await?;
+        if first.opcode == Opcode::ServerCharacterSelectFail as u16 {
+            let refused: ServerCharacterSelectFail = first.decode_server().map_err(ClientError::protocol)?;
+            return Err(ClientError::Protocol(format!("character selection refused: {:?}", refused.result)));
+        }
+        let mut packets = vec![first];
+        packets.extend(self.receive_until(Opcode::ServerMatchingQueueStatus).await?);
+        Ok(packets)
+    }
+
+    /// Sends any client message.
+    pub async fn send<M: ClientMessageWrite>(&mut self, message: &M) -> Result<(), ClientError> {
+        self.framed.send(encrypt_client_message(message, &self.crypt)).await.map_err(ClientError::protocol)
+    }
+
+    /// The next packet, which must be this message.
+    pub async fn expect<M: ServerMessageRead>(&mut self) -> Result<M, ClientError> {
+        let packet = self.next_packet().await?;
+        if packet.opcode != M::OPCODE as u16 {
+            let name = Opcode::from_u16(packet.opcode).map_or_else(|| "unknown".into(), |o| format!("{o:?}"));
+            return Err(ClientError::Protocol(format!("expected {:?}, got {name}", M::OPCODE)));
+        }
+        packet.decode_server().map_err(ClientError::protocol)
+    }
+
+    /// The packets the server sends, down to and including the first with this opcode.
+    pub async fn receive_until(&mut self, opcode: Opcode) -> Result<Vec<Packet>, ClientError> {
+        let mut packets = Vec::new();
+        loop {
+            let packet = self.next_packet().await?;
+            let last = packet.opcode == opcode as u16;
+            packets.push(packet);
+            if last {
+                return Ok(packets);
+            }
+        }
+    }
+
+    /// The next packet, if one comes within `wait`.
+    pub async fn try_receive(&mut self, wait: Duration) -> Result<Option<Packet>, ClientError> {
+        match tokio::time::timeout(wait, self.next_packet()).await {
+            Ok(packet) => packet.map(Some),
+            Err(_) => Ok(None),
+        }
     }
 
     /// Waits for the server to close the connection; fails if it sends something instead.
@@ -106,20 +157,8 @@ impl WorldClient {
         }
     }
 
-    async fn send<M: ClientMessageWrite>(&mut self, message: &M) -> Result<(), ClientError> {
-        self.framed.send(encrypt_client_message(message, &self.crypt)).await.map_err(ClientError::protocol)
-    }
-
-    async fn expect<M: ServerMessageRead>(&mut self) -> Result<M, ClientError> {
-        let packet = self.next_packet().await?;
-        if packet.opcode != M::OPCODE as u16 {
-            let name = Opcode::from_u16(packet.opcode).map_or_else(|| "unknown".into(), |o| format!("{o:?}"));
-            return Err(ClientError::Protocol(format!("expected {:?}, got {name}", M::OPCODE)));
-        }
-        packet.decode_server().map_err(ClientError::protocol)
-    }
-
-    async fn next_packet(&mut self) -> Result<Packet, ClientError> {
+    /// The next packet the server sends.
+    pub async fn next_packet(&mut self) -> Result<Packet, ClientError> {
         let frame = tokio::time::timeout(REPLY_TIMEOUT, self.framed.next())
             .await
             .map_err(|_| ClientError::Timeout)?

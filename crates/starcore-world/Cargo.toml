@@ -1,6 +1,6 @@
 [package]
 name = "starcore-world"
-description = "World server of StarCore: realm handshake and character screen (NexusForever's WorldServer)"
+description = "World server of StarCore: realm handshake, character screen and the game world (NexusForever's WorldServer)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,9 +13,11 @@ chrono.workspace = true
 futures.workspace = true
 hex.workspace = true
 starcore-auth.workspace = true
+starcore-command.workspace = true
 starcore-crypto.workspace = true
 starcore-data.workspace = true
 starcore-database.workspace = true
+starcore-locale.workspace = true
 starcore-protocol.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

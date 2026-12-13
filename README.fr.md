@@ -14,11 +14,13 @@ l'émulateur de serveur WildStar écrit en C#. Il vise le client **WildStar 1.7.
 MariaDB** de NexusForever : une installation existante (comptes, personnages) continue de fonctionner, et les deux
 serveurs peuvent se relayer sur les mêmes données.
 
-> **État : début du développement.** Les serveurs de connexion (STS et Auth) et l'écran des personnages du serveur de
-> monde (connexion au royaume, liste, création et suppression des personnages, liste des royaumes) fonctionnent : ils
-> sont vérifiés octet par octet contre NexusForever et testés de bout en bout avec un client sans interface, sur un vrai
-> MariaDB portant le schéma de NexusForever. Ils n'ont pas encore été essayés avec le vrai client du jeu. StarCore ne
-> fait pas encore tourner le monde du jeu lui-même : choisir un personnage pour entrer dans le monde est refusé.
+> **État : début du développement.** Les serveurs de connexion (STS et Auth), l'écran des personnages du serveur de
+> monde (connexion au royaume, liste, création et suppression des personnages, liste des royaumes) et les premiers pas
+> dans le monde fonctionnent : un personnage entre dans le monde, se déplace, voit les autres joueurs, leur parle (dire,
+> crier, emote), tape des commandes dans la discussion, se déconnecte et se retrouve là où il était. Ils sont vérifiés
+> octet par octet contre NexusForever et testés de bout en bout avec un client sans interface, sur un vrai MariaDB
+> portant le schéma de NexusForever ; le monde lui-même n'a pas encore été essayé avec le vrai client du jeu. Le monde
+> est encore vide : ni créatures, ni combats, ni quêtes.
 
 ## Objectifs
 
@@ -42,11 +44,11 @@ principale du projet).
 | `crates/starcore-crypto` | SRP6 (côtés serveur et client), RC4, PacketCrypt |
 | `crates/starcore-protocol` | flux de bits, trames, opcodes, messages |
 | `crates/starcore-macros` | macros de dérivation qui génèrent l'encodage bit à bit des messages |
-| `crates/starcore-data` | lecture des tables de jeu (`.tbl`) et des tables de textes (`.bin`) du client |
+| `crates/starcore-data` | lecture des tables de jeu (`.tbl`) et des tables de textes (`.bin`) du client, et des cartes de base de NexusForever (`.nfmap`) |
 | `crates/starcore-database` | bases auth et personnages de NexusForever (sqlx), contrôle du schéma, stockages en mémoire |
 | `crates/starcore-sts` | serveur STS (port 6600) : connexion SRP6, jetons de jeu |
 | `crates/starcore-auth` | serveur Auth (port 23115) : contrôle du jeton, envoi vers un royaume |
-| `crates/starcore-world` | serveur de monde (port 24000) : connexion au royaume, écran des personnages, création et suppression de personnages, liste des royaumes |
+| `crates/starcore-world` | serveur de monde (port 24000) : connexion au royaume, écran des personnages, création et suppression de personnages, liste des royaumes ; dans le monde : entrée, visibilité, déplacements, discussion locale, commandes dans la discussion, déconnexion et sauvegarde |
 | `crates/starcore-locale` | traductions des messages du serveur (Fluent) : `en-US`, `fr-FR` |
 | `crates/starcore-command` | commandes du serveur (celles de NexusForever) : permissions RBAC, paramètres, aide, arrêt |
 | `crates/starcore-soap` | commandes à distance par SOAP, compatibles avec l'`executeCommand` de TrinityCore et d'AzerothCore |
@@ -112,8 +114,9 @@ cette base.
 
 `starcore run` lit les commandes tapées dans sa fenêtre (`help` les liste ; le rôle `Console` de NexusForever décide de
 ce qui est permis) : `account create quelqun@exemple.fr MotDePasse GameMaster`, `account delete …`,
-`realm shutdown start 00:05:00`, `realm shutdown cancel`. D'autres viendront avec le monde du jeu. La langue des
-réponses se règle dans `[console]` (`fr-FR`).
+`realm shutdown start 00:05:00`, `realm shutdown cancel`. La langue des réponses se règle dans `[console]`
+(`fr-FR`). En jeu, une ligne de discussion qui commence par `!` lance une commande avec les permissions du compte du
+joueur (`!help`) ; la réponse arrive dans le canal système, dans la langue de `[world]`.
 
 Avec `[soap] enabled = true`, les mêmes commandes s'ouvrent aux autres programmes comme TrinityCore et AzerothCore
 ouvrent les leurs : SOAP 1.1 sur HTTP, port 7878, une seule opération `executeCommand(command) → result`,
@@ -134,8 +137,9 @@ Le HTTP simple laisse voir le mot de passe sur le réseau : gardez SOAP sur `127
 ## Données du jeu
 
 StarCore a besoin de données extraites d'un client WildStar que vous possédez (tables de jeu, cartes), produites par le
-MapGenerator de NexusForever : le serveur de monde lit les tables de jeu de `<data_directory>/tbl`. **Ces données ne
-sont jamais distribuées avec StarCore** et ne doivent jamais être ajoutées à ce dépôt.
+MapGenerator de NexusForever : le serveur de monde lit les tables de jeu de `<data_directory>/tbl` et les cartes de base
+de `<data_directory>/map` (pour la zone où un personnage est sauvegardé). **Ces données ne sont jamais distribuées avec
+StarCore** et ne doivent jamais être ajoutées à ce dépôt.
 
 ## Licence et remerciements
 

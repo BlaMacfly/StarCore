@@ -1,0 +1,322 @@
+//! A character in the game: entering it (`ClientCharacterSelect`), what its client sends while there (movement,
+//! chat, commands, logout), and leaving it, which saves where it is.
+//!
+//! StarCore saves a character when it leaves the game (logout, disconnection, server stop): position, rotation,
+//! world and zone, play time, `isOnline` and `lastOnline`. NexusForever also saves every few minutes.
+
+use crate::game_data::GameData;
+use crate::player::{PlayerState, entry_messages, packet};
+use crate::players::{Arrival, LOCAL_CHAT_RANGE, Movement};
+use crate::session::{Connection, Session, SessionError, World};
+use chrono::Utc;
+use starcore_command::Context as CommandContext;
+use starcore_database::rbac::permission;
+use starcore_database::{AuthStore, CharacterPosition, CharacterStore, DbError, LogoutSave};
+use starcore_protocol::Opcode;
+use starcore_protocol::message::Packet;
+use starcore_protocol::messages::chat::{
+    Channel, ChatFormat, ChatFormatModel, ClientChat, ServerChat, ServerChatAccept, ServerChatResult,
+};
+use starcore_protocol::messages::entity::ClientEntityCommand;
+use starcore_protocol::messages::player::{
+    ClientEnteredWorld, ClientLogoutRequest, ServerLogout, ServerLogoutUpdate, ServerPlayerEnteredWorld,
+};
+use starcore_protocol::messages::world::{CharacterSelectResult, ServerCharacterSelectFail};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncWrite};
+
+/// `ChatChannelType` values.
+pub mod channel {
+    pub const SYSTEM: u16 = 2;
+    pub const DEBUG: u16 = 3;
+    pub const SAY: u16 = 4;
+    pub const YELL: u16 = 5;
+    pub const EMOTE: u16 = 8;
+    pub const REALM: u16 = 25;
+}
+
+/// `ChatResult.InvalidMessageText`.
+const CHAT_RESULT_INVALID_MESSAGE_TEXT: u8 = 17;
+/// The client's logout countdown (`ClientRequestLogoutHandler`), unless the account may log out at once.
+const LOGOUT_DELAY: Duration = Duration::from_secs(30);
+/// The client confirms when its own countdown ends, which starts after the server's: this only absorbs rounding.
+const LOGOUT_GRACE: Duration = Duration::from_millis(250);
+/// What starts a chat line that is a command (`ClientChatHandler.CommandPrefix`).
+const COMMAND_PREFIX: char = '!';
+
+/// A character in the game, as its connection knows it.
+#[derive(Debug)]
+pub struct InGame {
+    pub guid: u32,
+    pub player: PlayerState,
+    since: Instant,
+    /// When the logout countdown started, and how long it lasts.
+    logout: Option<(Instant, Duration)>,
+}
+
+/// A chat line of the system channel (`GlobalChatManager.SendMessage`, the command context's `SendText`).
+pub fn chat_line(channel_type: u16, from_name: &str, text: &str, unit_id: u32) -> ServerChat {
+    ServerChat {
+        channel: Channel { channel_type, chat_id: 0 },
+        from_name: from_name.into(),
+        text: text.into(),
+        unit_id: unit_id.into(),
+        ..Default::default()
+    }
+}
+
+/// `CharacterSelectHandler` and `Player.OnAddToMap`: the character enters the world it was saved in.
+pub async fn enter<S, A, C>(
+    connection: &mut Connection<S>,
+    session: &mut Session,
+    world: &World<A, C>,
+    character_id: u64,
+) -> Result<(), SessionError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    A: AuthStore,
+    C: CharacterStore,
+{
+    let Some(account) = session.account.as_ref() else { return Ok(()) };
+    let refuse = |result| ServerCharacterSelectFail { result };
+    // NexusForever: the account is locked while one of its characters is still in the world.
+    if world.players.account_in_game(account.id) {
+        return connection.send(&refuse(CharacterSelectResult::FailedCharacterInWorld)).await;
+    }
+    let Some(details) = world.characters.character_details(account.id, character_id).await? else {
+        return connection.send(&refuse(CharacterSelectResult::Failed)).await;
+    };
+    let world_id = details.character.world_id;
+    if !world.game.world_assets.contains_key(&world_id.into()) {
+        // NexusForever throws here.
+        tracing::warn!(character = character_id, world = world_id, "character in an unknown world");
+        return connection.send(&refuse(CharacterSelectResult::Failed)).await;
+    }
+    world.characters.set_online(character_id).await?;
+    let player = PlayerState::new(&world.game, &world.base_properties, details, &world.ids);
+    let character = &player.details.character;
+    let (guid, own_entity) = world.players.enter(Arrival {
+        account_id: account.id,
+        character_id,
+        world_id,
+        path: character.active_path,
+        entity: player.entity(0, world.config.realm_id),
+        movement: Movement::new(character.location, player.details.rotation),
+        outbox: session.outbox.clone(),
+    });
+    tracing::info!(character = character_id, name = %character.name, guid, world = world_id, "entering the world");
+    let mut messages = entry_messages(&player, account, &world.game, guid, Utc::now(), world.config.day_length);
+    if !world.config.motd.is_empty() {
+        // `Player.OnLogin`, before the guilds.
+        let motd = packet(&chat_line(channel::REALM, "MOTD", &world.config.motd, 0));
+        let at = messages.after_entities.len().saturating_sub(2);
+        messages.after_entities.insert(at, motd);
+    }
+    session.game = Some(InGame { guid, player, since: Instant::now(), logout: None });
+    connection.send_packets(&messages.before_entities).await?;
+    connection.send_packets(&own_entity).await?;
+    connection.send_packets(&messages.after_entities).await
+}
+
+/// A packet from a client whose character is in the game.
+pub async fn handle<S, A, C>(
+    connection: &mut Connection<S>,
+    session: &mut Session,
+    world: &World<A, C>,
+    packet: &Packet,
+) -> Result<(), SessionError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    A: AuthStore,
+    C: CharacterStore,
+{
+    let (Some(account), Some(in_game)) = (session.account.as_ref(), session.game.as_mut()) else { return Ok(()) };
+    let guid = in_game.guid;
+    match packet.known_opcode() {
+        Some(Opcode::ClientEnteredWorld) => {
+            let (entered, _) = packet.decode::<ClientEnteredWorld>()?;
+            tracing::debug!(zone = entered.world_zone_id, "entered the world");
+            world.players.entered_world(guid);
+            connection.send(&ServerPlayerEnteredWorld).await?;
+        }
+        Some(Opcode::ClientEntityCommand) => {
+            let (command, _) = packet.decode::<ClientEntityCommand>()?;
+            world.players.moved(guid, &command.commands.0);
+        }
+        Some(Opcode::ClientChat) => {
+            let (chat, _) = packet.decode::<ClientChat>()?;
+            let name = in_game.player.name().to_owned();
+            if let Some(line) = chat.message.strip_prefix(COMMAND_PREFIX) {
+                connection
+                    .send(&ServerChatAccept {
+                        sender_name: name,
+                        chat_message_id: chat.chat_message_id,
+                        ..Default::default()
+                    })
+                    .await?;
+                if let Some(commands) = &world.commands {
+                    let context =
+                        CommandContext { permissions: &account.data.permissions, language: world.config.language };
+                    let output = commands.execute(context, line).await;
+                    tracing::info!(account = account.id, command = %output.path, "command typed in the game");
+                    for line in &output.lines {
+                        let from = if line.error { "Error" } else { "" };
+                        for text in line.text.trim().lines() {
+                            connection.send(&chat_line(channel::SYSTEM, from, text, guid)).await?;
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            local_chat(connection, world, account.is_game_master(), in_game, chat).await?;
+        }
+        Some(Opcode::ClientLogoutRequest) => {
+            let (request, _) = packet.decode::<ClientLogoutRequest>()?;
+            if !request.initiated {
+                in_game.logout = None;
+            } else if in_game.logout.is_none() {
+                let delay = if account.data.permissions.contains(&permission::INSTANT_LOGOUT) {
+                    Duration::ZERO
+                } else {
+                    LOGOUT_DELAY
+                };
+                in_game.logout = Some((Instant::now(), delay));
+                connection
+                    .send(&ServerLogoutUpdate {
+                        time_till_logout: u32::try_from(delay.as_millis()).unwrap_or(u32::MAX),
+                        ..Default::default()
+                    })
+                    .await?;
+            }
+        }
+        Some(Opcode::ClientLogoutConfirm) => {
+            let ready = in_game.logout.is_some_and(|(start, delay)| start.elapsed() + LOGOUT_GRACE >= delay);
+            if !ready {
+                // NexusForever throws: the countdown has not ended.
+                tracing::debug!("logout confirmed before the end of the countdown");
+                return Ok(());
+            }
+            connection.send(&ServerLogout { requested: true, reason: 0 }).await?;
+            if let Some(in_game) = session.game.take() {
+                leave(world, in_game).await?;
+            }
+        }
+        _ => tracing::debug!(opcode = format_args!("0x{:04X}", packet.opcode), "ignoring packet in game"),
+    }
+    Ok(())
+}
+
+/// `GlobalChatManager.HandleClientChat`: say, yell and emote reach the players around.
+async fn local_chat<S, A, C>(
+    connection: &mut Connection<S>,
+    world: &World<A, C>,
+    gm: bool,
+    in_game: &InGame,
+    chat: ClientChat,
+) -> Result<(), SessionError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    A: AuthStore,
+    C: CharacterStore,
+{
+    let guid = in_game.guid;
+    if !matches!(chat.channel.channel_type, channel::SAY | channel::YELL | channel::EMOTE) {
+        // NexusForever hands party, guild and the other shared channels to its chat server, which StarCore does not
+        // have yet; to the rest it answers this.
+        tracing::debug!(channel = chat.channel.channel_type, "chat channel not handled");
+        return connection.send(&chat_line(channel::DEBUG, "GlobalChatManager", "Currently not implemented", 0)).await;
+    }
+    if !world.game.names.is_chat_valid(&chat.message) {
+        let result = ServerChatResult {
+            channel: chat.channel,
+            chat_result: CHAT_RESULT_INVALID_MESSAGE_TEXT,
+            ..Default::default()
+        };
+        return connection.send(&result).await;
+    }
+    let name = in_game.player.name().to_owned();
+    let message = ServerChat {
+        channel: chat.channel,
+        gm,
+        from_name: name.clone(),
+        text: chat.message,
+        formats: local_formats(&in_game.player, chat.formats),
+        unit_id: guid.into(),
+        ..Default::default()
+    };
+    world.players.talk(guid, LOCAL_CHAT_RANGE, packet(&message));
+    connection
+        .send(&ServerChatAccept {
+            sender_name: name,
+            unit_id: guid,
+            gm,
+            chat_message_id: chat.chat_message_id,
+            ..Default::default()
+        })
+        .await
+}
+
+/// `ChatFormatManager.ToLocal`: a linked item of the player's becomes its item id; a link to an item it does not
+/// have is dropped (NexusForever fails on it).
+fn local_formats(player: &PlayerState, formats: Vec<ChatFormat>) -> Vec<ChatFormat> {
+    formats
+        .into_iter()
+        .filter_map(|ChatFormat { start_index, stop_index, model }| {
+            let model = match model {
+                ChatFormatModel::ItemGuid { item_guid } => {
+                    let item = player.details.character.items.iter().find(|i| i.id == item_guid)?;
+                    ChatFormatModel::ItemId { item2_id: item.item_id }
+                }
+                model => model,
+            };
+            Some(ChatFormat { start_index, stop_index, model })
+        })
+        .collect()
+}
+
+/// Takes the character out of the game and saves where it is.
+pub async fn leave<A, C>(world: &World<A, C>, in_game: InGame) -> Result<(), DbError>
+where
+    A: AuthStore,
+    C: CharacterStore,
+{
+    let Some((world_id, movement)) = world.players.leave(in_game.guid) else { return Ok(()) };
+    let details = &in_game.player.details;
+    let save = logout_save(&world.game, &world.maps, details, world_id, &movement, in_game.since.elapsed()).await;
+    world.characters.save_logout(details.character.id, &save).await?;
+    tracing::info!(
+        character = details.character.id,
+        world = world_id,
+        zone = save.position.world_zone_id,
+        "left the world"
+    );
+    Ok(())
+}
+
+async fn logout_save(
+    game: &GameData,
+    maps: &crate::maps::Maps,
+    details: &starcore_database::CharacterDetails,
+    world_id: u16,
+    movement: &Movement,
+    played: Duration,
+) -> LogoutSave {
+    // The zone under the character; where the map has none, the zone it had.
+    let zone = maps
+        .zone(game, world_id, movement.position)
+        .await
+        .and_then(|zone| u16::try_from(zone).ok())
+        .unwrap_or(details.world_zone_id);
+    let played = u32::try_from(played.as_secs()).unwrap_or(u32::MAX);
+    LogoutSave {
+        position: CharacterPosition {
+            world_id,
+            world_zone_id: zone,
+            location: movement.position,
+            rotation: movement.rotation,
+        },
+        time_played_total: details.time_played_total.saturating_add(played),
+        time_played_level: details.time_played_level.saturating_add(played),
+        last_online: Utc::now().naive_utc(),
+    }
+}

@@ -90,3 +90,60 @@ fn every_creation_choice_of_the_client_builds() {
     assert!(failures.is_empty(), "creation entries that do not build: {failures:?}");
     assert!(built > 200, "{built} creation entries built");
 }
+
+#[test]
+#[ignore = "needs client data: set STARCORE_TEST_DATA and run with --include-ignored"]
+fn every_class_enters_the_world() {
+    use starcore_database::{CharacterDetails, StartLocation};
+    use starcore_protocol::messages::world::ClientCharacterCreate;
+    use starcore_world::character_create::{Ids, build, start_locations};
+    use starcore_world::maps::Maps;
+    use starcore_world::player::{PlayerState, all_properties, entry_messages};
+
+    let game = GameData::load(&tbl_dir()).unwrap();
+    let rows = game
+        .creation
+        .values()
+        .map(|e| StartLocation {
+            race: e.race_id as u8,
+            faction: e.faction_id as u16,
+            creation_start: e.start as u8,
+            ..Default::default()
+        })
+        .collect();
+    let starts = start_locations(rows);
+    let ids = Ids::default();
+    let account = WorldAccount { id: 1, email: "a@b.c".into(), data: AccountData::default() };
+    let mut classes = std::collections::BTreeSet::new();
+    for (&id, entry) in game.creation.iter().filter(|(_, e)| e.start == 4) {
+        let request = ClientCharacterCreate {
+            character_creation_id: id,
+            name: "Jean Dupont".into(),
+            path: 1,
+            ..Default::default()
+        };
+        let Ok(character) = build(&game, &starts, &ids, 1, &request, entry) else { continue };
+        let details = CharacterDetails { character, active_costume_index: -1, ..Default::default() };
+        let player = PlayerState::new(&game, &[], details, &ids);
+        assert_eq!(player.level, 1);
+        assert_eq!(player.properties.len(), all_properties().count());
+        // Level 1 has health and move speed from CreatureLevel and UnitProperty2.
+        let property = |id: u8| player.properties.iter().find(|p| p.property == id).map_or(0.0, |p| p.value);
+        assert!(property(7) > 0.0 && property(100) > 0.0, "class {}: base health and move speed", entry.class_id);
+        assert!(player.spells.len() > 3, "class {}: {} spells", entry.class_id, player.spells.len());
+        assert!(
+            player.spells.iter().all(|(spell, _)| game.spell_types.contains_key(spell)),
+            "class {}",
+            entry.class_id
+        );
+        let messages = entry_messages(&player, &account, &game, 1, chrono::Utc::now(), 0);
+        assert!(messages.after_entities.len() > 30);
+        classes.insert(entry.class_id);
+    }
+    assert_eq!(classes.len(), game.classes.len(), "a level 1 character of every class");
+
+    // Base maps: NexusForever's file name for each world, most of which the extraction produced.
+    let map_dir = tbl_dir().with_file_name("map");
+    let found = game.world_assets.values().filter(|asset| map_dir.join(Maps::file_name(asset)).is_file()).count();
+    assert!(found >= 100, "{found} worlds have a base map");
+}

@@ -5,7 +5,7 @@
 use crate::customisation::Customisation;
 use crate::names::NameFilter;
 use starcore_data::{DataError, GameTable};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// `SecondaryItemFlags.Bag`, on `Item2Family.flags`.
@@ -64,6 +64,32 @@ pub struct PremiumModifier {
     pub flags: u32,
 }
 
+/// A `Class` row, for what NexusForever's `Player.GetItemProficiencies` and `SpellManager.GrantSpells` read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClassEntry {
+    pub starting_item_proficiencies: u32,
+    /// The `Spell4` ids every character of the class knows: innate active and passive abilities, primary and
+    /// unarmed attacks, in that order (zeros left in, as in the table).
+    pub spells: Vec<u32>,
+}
+
+/// A `SpellLevel` row: a spell a class learns at a level.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpellLevel {
+    pub class_id: u32,
+    pub character_level: u32,
+    pub prerequisite_id: u32,
+    pub spell4_id: u32,
+}
+
+/// A `UnitProperty2` row.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct UnitProperty {
+    pub default_value: f32,
+    /// `UnitPropertyFlags`: 0x01 static (the default value at every level).
+    pub flags: u32,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct GameData {
     /// `Item2` by id.
@@ -89,6 +115,24 @@ pub struct GameData {
     /// The spells a class knows at level 1, as `Spell4Base` ids in `SpellLevel` order (spells missing from
     /// `Spell4` left out, as NexusForever does).
     pub level_one_spells: HashMap<u32, Vec<u32>>,
+    /// `Class` by id.
+    pub classes: HashMap<u32, ClassEntry>,
+    /// `SpellLevel`, in file order.
+    pub spell_levels: Vec<SpellLevel>,
+    /// `Spell4.spell4BaseIdBaseSpell` by `Spell4` id, for the spells of `classes` and `spell_levels`.
+    pub spell_bases: HashMap<u32, u32>,
+    /// `Spell4Base.spell4SpellTypesIdSpellType` by id.
+    pub spell_types: HashMap<u32, u32>,
+    /// `UnitProperty2` by id.
+    pub unit_properties: HashMap<u32, UnitProperty>,
+    /// `CreatureLevel.unitPropertyValue00` to `99` by level (row id).
+    pub creature_levels: HashMap<u32, Vec<f32>>,
+    /// The number of `CreatureLevel` rows.
+    pub creature_level_count: u32,
+    /// `World.assetPath` by id.
+    pub world_assets: HashMap<u32, String>,
+    /// `WorldZone` ids.
+    pub world_zones: HashSet<u32>,
     pub customisation: Customisation,
     pub names: NameFilter,
 }
@@ -212,17 +256,82 @@ impl GameData {
         data.xp_per_level = table.rows().map(|row| (row.id(), row.get(min_xp))).collect();
 
         let table = open("SpellLevel")?;
-        let (class, level, spell) =
-            (table.column::<u32>("classId")?, table.column::<u32>("characterLevel")?, table.column::<u32>("spell4Id")?);
-        let level_one: Vec<(u32, u32)> =
-            table.rows().filter(|row| row.get(level) == 1).map(|row| (row.get(class), row.get(spell))).collect();
-        let table = open("Spell4")?;
-        let base = table.column::<u32>("spell4BaseIdBaseSpell")?;
-        for (class, spell) in level_one {
-            if let Some(row) = table.get(spell) {
-                data.level_one_spells.entry(class).or_default().push(row.get(base));
+        let (class, level) = (table.column("classId")?, table.column("characterLevel")?);
+        let (prerequisite, spell) = (table.column("prerequisiteId")?, table.column("spell4Id")?);
+        data.spell_levels = table
+            .rows()
+            .map(|row| SpellLevel {
+                class_id: row.get(class),
+                character_level: row.get(level),
+                prerequisite_id: row.get(prerequisite),
+                spell4_id: row.get(spell),
+            })
+            .collect();
+
+        let table = open("Class")?;
+        let proficiencies = table.column("startingItemProficiencies")?;
+        let mut spell_columns = Vec::new();
+        for (name, count) in [
+            ("spell4IdInnateAbilityActive", 3),
+            ("spell4IdInnateAbilityPassive", 3),
+            ("spell4IdAttackPrimary", 2),
+            ("spell4IdAttackUnarmed", 2),
+        ] {
+            for i in 0..count {
+                spell_columns.push(table.column::<u32>(&format!("{name}{i:02}"))?);
             }
         }
+        data.classes = table
+            .rows()
+            .map(|row| {
+                let entry = ClassEntry {
+                    starting_item_proficiencies: row.get(proficiencies),
+                    spells: spell_columns.iter().map(|&c| row.get(c)).collect(),
+                };
+                (row.id(), entry)
+            })
+            .collect();
+
+        let table = open("Spell4")?;
+        let base = table.column::<u32>("spell4BaseIdBaseSpell")?;
+        let wanted =
+            data.spell_levels.iter().map(|s| s.spell4_id).chain(data.classes.values().flat_map(|c| c.spells.clone()));
+        for spell in wanted {
+            if let Some(row) = table.get(spell) {
+                data.spell_bases.insert(spell, row.get(base));
+            }
+        }
+        for entry in data.spell_levels.iter().filter(|s| s.character_level == 1) {
+            if let Some(&base) = data.spell_bases.get(&entry.spell4_id) {
+                data.level_one_spells.entry(entry.class_id).or_default().push(base);
+            }
+        }
+
+        let table = open("Spell4Base")?;
+        let spell_type = table.column("spell4SpellTypesIdSpellType")?;
+        data.spell_types = table.rows().map(|row| (row.id(), row.get(spell_type))).collect();
+
+        let table = open("UnitProperty2")?;
+        let (default_value, flags) = (table.column("defaultValue")?, table.column("flags")?);
+        data.unit_properties = table
+            .rows()
+            .map(|row| (row.id(), UnitProperty { default_value: row.get(default_value), flags: row.get(flags) }))
+            .collect();
+
+        let table = open("CreatureLevel")?;
+        let mut value_columns = Vec::new();
+        for i in 0..100 {
+            value_columns.push(table.column::<f32>(&format!("unitPropertyValue{i:02}"))?);
+        }
+        data.creature_levels =
+            table.rows().map(|row| (row.id(), value_columns.iter().map(|&c| row.get(c)).collect())).collect();
+        data.creature_level_count = table.len() as u32;
+
+        let table = open("World")?;
+        let asset = table.column::<String>("assetPath")?;
+        data.world_assets = table.rows().map(|row| (row.id(), row.get(asset))).collect();
+
+        data.world_zones = open("WorldZone")?.rows().map(|row| row.id()).collect();
 
         data.customisation = Customisation::load(tbl_dir)?;
         data.names = NameFilter::load(tbl_dir)?;
