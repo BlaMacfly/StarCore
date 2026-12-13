@@ -710,21 +710,7 @@ impl CharacterStore for CharacterDatabase {
                 .await?;
         }
         for item in &c.items {
-            sqlx::query(
-                "INSERT INTO item (id, ownerId, itemId, location, bagIndex, stackCount, charges, durability, \
-                 expirationTimeLeft) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(item.id)
-            .bind(c.id)
-            .bind(item.item_id)
-            .bind(item.location)
-            .bind(item.bag_index)
-            .bind(item.stack_count)
-            .bind(item.charges)
-            .bind(item.durability)
-            .bind(item.expiration_time_left)
-            .execute(&mut *tx)
-            .await?;
+            insert_item(&mut tx, c.id, item).await?;
         }
         tx.commit().await?;
         Ok(())
@@ -801,6 +787,7 @@ impl CharacterStore for CharacterDatabase {
 
     async fn save_logout(&self, character_id: u64, save: &LogoutSave) -> Result<(), DbError> {
         let p = &save.position;
+        let mut tx = self.pool.begin().await?;
         sqlx::query(
             "UPDATE `character` SET worldId = ?, worldZoneId = ?, locationX = ?, locationY = ?, locationZ = ?, \
              rotationX = ?, rotationY = ?, rotationZ = ?, timePlayedTotal = ?, timePlayedLevel = ?, isOnline = 0, \
@@ -818,10 +805,57 @@ impl CharacterStore for CharacterDatabase {
         .bind(save.time_played_level)
         .bind(save.last_online)
         .bind(character_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        for &id in &save.items.deleted {
+            sqlx::query("DELETE FROM item WHERE id = ? AND ownerId = ?")
+                .bind(id)
+                .bind(character_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        for item in &save.items.changed {
+            sqlx::query(
+                "UPDATE item SET location = ?, bagIndex = ?, stackCount = ?, charges = ?, durability = ?, \
+                 expirationTimeLeft = ? WHERE id = ? AND ownerId = ?",
+            )
+            .bind(item.location)
+            .bind(item.bag_index)
+            .bind(item.stack_count)
+            .bind(item.charges)
+            .bind(item.durability)
+            .bind(item.expiration_time_left)
+            .bind(item.id)
+            .bind(character_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        for item in &save.items.created {
+            insert_item(&mut tx, character_id, item).await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
+}
+
+/// An `item` row of a character.
+async fn insert_item(tx: &mut sqlx::Transaction<'_, sqlx::MySql>, owner: u64, item: &NewItem) -> Result<(), DbError> {
+    sqlx::query(
+        "INSERT INTO item (id, ownerId, itemId, location, bagIndex, stackCount, charges, durability, \
+         expirationTimeLeft) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(item.id)
+    .bind(owner)
+    .bind(item.item_id)
+    .bind(item.location)
+    .bind(item.bag_index)
+    .bind(item.stack_count)
+    .bind(item.charges)
+    .bind(item.durability)
+    .bind(item.expiration_time_left)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 /// NexusForever's world database on MariaDB, read only.

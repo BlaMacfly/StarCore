@@ -333,7 +333,7 @@ impl MemoryCharacterStore {
 
     /// The last logout save of a character.
     pub fn logout_save(&self, id: u64) -> Option<LogoutSave> {
-        self.state().saves.get(&id).copied()
+        self.state().saves.get(&id).cloned()
     }
 }
 
@@ -470,7 +470,19 @@ impl CharacterStore for MemoryCharacterStore {
     async fn save_logout(&self, character_id: u64, save: &LogoutSave) -> Result<(), DbError> {
         let mut state = self.state();
         state.online.remove(&character_id);
-        state.saves.insert(character_id, *save);
+        if let Some(character) = state.created.get_mut(&character_id) {
+            let items = &mut character.items;
+            items.retain(|item| !save.items.deleted.contains(&item.id));
+            for changed in &save.items.changed {
+                if let Some(item) = items.iter_mut().find(|item| item.id == changed.id) {
+                    *item = *changed;
+                }
+            }
+            items.extend(save.items.created.iter().cloned());
+        }
+        let max_item = save.items.created.iter().map(|i| i.id).max().unwrap_or(0);
+        state.max_item_id = state.max_item_id.max(max_item);
+        state.saves.insert(character_id, save.clone());
         Ok(())
     }
 }

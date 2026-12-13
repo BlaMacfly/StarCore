@@ -223,15 +223,33 @@ pub struct CharacterPosition {
     pub rotation: [f32; 3],
 }
 
+/// What happened to a character's items while it played (NexusForever's `Inventory.Save`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ItemChanges {
+    /// New items, inserted.
+    pub created: Vec<NewItem>,
+    /// Items moved or changed: their location, slot, stack, charges, durability and expiration are written.
+    pub changed: Vec<NewItem>,
+    /// Ids of the items destroyed.
+    pub deleted: Vec<u64>,
+}
+
+impl ItemChanges {
+    pub fn is_empty(&self) -> bool {
+        self.created.is_empty() && self.changed.is_empty() && self.deleted.is_empty()
+    }
+}
+
 /// What the world server writes when a character leaves the game (NexusForever's `Player.Save` on logout, for
 /// the parts StarCore changes).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct LogoutSave {
     pub position: CharacterPosition,
     pub time_played_total: u32,
     pub time_played_level: u32,
     /// UTC time of the logout (`lastOnline`).
     pub last_online: NaiveDateTime,
+    pub items: ItemChanges,
 }
 
 /// A `property_base` row: a base value of a player property, for every player (`kind` 0) or one class (`kind` 1,

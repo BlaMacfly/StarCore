@@ -12,8 +12,8 @@ use starcore_database::rbac::{permission, role};
 use starcore_database::schema::SchemaStatus;
 use starcore_database::{
     ActionShortcut, AuthDatabase, AuthStore, BaseProperty, CharacterDatabase, CharacterPosition, CharacterStore,
-    DatabaseConfig, DbError, DeletionBlockers, EquippedItem, LogoutSave, NewCharacter, NewItem, Realm, WorldDatabase,
-    WorldEntity, WorldStore,
+    DatabaseConfig, DbError, DeletionBlockers, EquippedItem, ItemChanges, LogoutSave, NewCharacter, NewItem, Realm,
+    WorldDatabase, WorldEntity, WorldStore,
 };
 use starcore_protocol::messages::auth::LoginResult;
 use starcore_protocol::messages::world::AccountTier;
@@ -375,6 +375,20 @@ async fn world_database_and_character_list_on_mariadb() {
         "ordered by type, subtype, property"
     );
     characters.set_online(41).await.unwrap();
+    // A stack in the inventory, and another character's item.
+    character_sql(
+        "INSERT INTO item (id, ownerId, itemId, location, bagIndex, stackCount, durability) VALUES \
+         (5, 41, 200, 1, 3, 10, 1), (7, 20, 300, 1, 0, 1, 1);",
+    );
+    let item = |id, item_id, location, bag_index, stack_count| NewItem {
+        id,
+        item_id,
+        location,
+        bag_index,
+        stack_count,
+        durability: 1.0,
+        ..Default::default()
+    };
     let save = LogoutSave {
         position: CharacterPosition {
             world_id: 870,
@@ -385,6 +399,12 @@ async fn world_database_and_character_list_on_mariadb() {
         time_played_total: 3600,
         time_played_level: 60,
         last_online: chrono::NaiveDate::from_ymd_opt(2026, 12, 13).unwrap().and_hms_opt(20, 30, 0).unwrap(),
+        // The equipped item taken off, the stack destroyed, a new item; the other character's item is not touched.
+        items: ItemChanges {
+            created: vec![item(6, 200, 1, 1, 3)],
+            changed: vec![item(4, 100, 1, 0, 1), item(7, 300, 1, 5, 1)],
+            deleted: vec![5, 7],
+        },
     };
     characters.save_logout(41, &save).await.unwrap();
     let details = characters.character_details(id, 41).await.unwrap().unwrap();
@@ -393,6 +413,12 @@ async fn world_database_and_character_list_on_mariadb() {
         (870, [1.5, -2.25, 300.125], [0.5, 0.0, 0.0], 1234)
     );
     assert_eq!((details.time_played_total, details.time_played_level), (3600, 60));
+    assert_eq!(details.character.items, [item(4, 100, 1, 0, 1), item(6, 200, 1, 1, 3)]);
+    let (other,): (u32,) = sqlx::query_as("SELECT bagIndex FROM item WHERE id = 7 AND ownerId = 20")
+        .fetch_one(characters.pool())
+        .await
+        .unwrap();
+    assert_eq!(other, 0, "another character's item is neither moved nor deleted");
     let (online, last_online): (i8, Option<chrono::NaiveDateTime>) =
         sqlx::query_as("SELECT isOnline, lastOnline FROM `character` WHERE id = 41")
             .fetch_one(characters.pool())

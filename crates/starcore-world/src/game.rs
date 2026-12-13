@@ -319,5 +319,6 @@ async fn logout_save(
         time_played_total: details.time_played_total.saturating_add(played),
         time_played_level: details.time_played_level.saturating_add(played),
         last_online: Utc::now().naive_utc(),
+        items: Default::default(),
     }
 }
