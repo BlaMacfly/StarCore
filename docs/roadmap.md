@@ -1,0 +1,201 @@
+# StarCore roadmap
+
+StarCore is a Rust rewrite of the core of NexusForever (NF), the WildStar server emulator. This document records the
+design decisions and the order of work. The facts it relies on are in [`architecture-analysis.md`](architecture-analysis.md).
+
+Status: **approved by the project owner on 2026-12-13** (single executable, sqlx, Fluent, first milestone STS + Auth).
+
+## 1. Goals and non-goals
+
+Goals:
+
+- Serve the WildStar **1.7.8.16042** client, the only build NF supports.
+- Stay **compatible with NF's MariaDB schema**: an existing installation (accounts, characters) keeps working, and NF
+  services and StarCore services can be swapped on the same data during the transition.
+- Read the game data NF's tools already extract (`.tbl`, `.bin`, `.nfmap`); never redistribute them.
+- English first (code, docs, logs, commits); server messages translated through an i18n layer: English, then French,
+  then German and Chinese (the languages of NF's `Language` enum).
+- Simple to run for a personal server: one executable, one configuration file, no message broker.
+
+Non-goals (for now):
+
+- Other client builds, retail-scale clustering, the Aspire tooling, the read-only HTTP APIs.
+- Extracting data from the client archives (NF's MapGenerator stays the extraction tool).
+- Owning the database schema: NF's EF Core migrations keep that role (see 3.4).
+
+## 2. Strategy: replace one service at a time
+
+NF's services share state only through the database and the Rebus bus, and the login chain (STS → Auth → World) goes
+through the `account` table alone. StarCore therefore replaces NF from the front, one service at a time, each step being
+checked with the real client against the rest of NF:
+
+1. StarCore STS + Auth, NF WorldServer and social services behind them.
+2. StarCore World for the pregame (character list, creation, selection), NF still available for comparison.
+3. StarCore World in the game world; NF's social services are then folded into StarCore.
+
+At every step the database stays NF's, so going back to NF is always possible.
+
+## 3. Design decisions
+
+### 3.1 Process model — one executable, services as modules
+
+A single `starcore` binary hosts the services as independent modules (STS, Auth, World, later chat/friends/groups), each
+of which can be enabled or disabled in the configuration. In one process:
+
+- the Rebus bus, the outbox tables, the HTTP APIs, the per-service caches and the realm TCP ping disappear: modules
+  call each other directly or through in-process channels;
+- STS, Auth and World can still run in separate processes (or next to NF's), because their handoff goes through the
+  database exactly as in NF.
+
+One realm per process. The multi-realm data model (`Identity = (characterId, realmId)`, `server` table) is kept.
+
+### 3.2 Async runtime and concurrency — Tokio, one owner per state
+
+- **Tokio** (multi-threaded) for sockets, timers and database access.
+- Each connection is a task that decodes frames, decrypts, and forwards typed messages; outgoing messages go back
+  through a per-session channel. No socket is ever written from game code.
+- The game world is owned by a **world loop** (a dedicated task running at a fixed tick), which receives session
+  messages through channels and owns all game state, so game code needs no locks. Maps can later be split across
+  several loops if one is not enough; a personal server is unlikely to need it.
+- Database work never blocks the world loop: it runs on Tokio and posts its result back as a message, which is the
+  Rust equivalent of NF's per-session `EventQueue`.
+
+### 3.3 Workspace layout
+
+```
+StarCore/
+├── crates/
+│   ├── starcore-crypto     SRP6, RC4, PacketCrypt (bit-exact with NF)
+│   ├── starcore-protocol   bit stream, frame codec, opcodes, message traits, auth/world messages
+│   ├── starcore-database   MariaDB access to NF's schema (auth, then character and world), schema check
+│   ├── starcore-i18n       (phase 3) translations of server messages (Fluent), language from the client
+│   ├── starcore-sts        STS server (port 6600)
+│   ├── starcore-auth       Auth server (port 23115)
+│   ├── starcore-server     the `starcore` binary: configuration, logging, services, account commands
+│   ├── starcore-testkit    headless client for integration tests (STS + Auth + World handshakes)
+│   ├── starcore-data       (phase 2) .tbl, .bin, .nfmap readers
+│   ├── starcore-world      (phase 2) world server
+│   └── starcore-macros     (phase 2) derive macro for message definitions
+├── tools/reference-vectors C# program that records NF's exact outputs (crypto, packets, STS replies)
+├── docs/                   analysis, roadmap, protocol notes, testing procedures
+└── assets/                 logo
+```
+
+Crates are added when their phase starts, not before.
+
+### 3.4 Database — sqlx, NF's schema unchanged
+
+- **sqlx** (MySQL driver, pure Rust, works with MariaDB) with runtime-checked queries, so building StarCore never
+  needs a database. Connection settings follow NF's: one connection string per database
+  (`nexus_forever_auth`, `nexus_forever_character`, `nexus_forever_world`…).
+- **The schema stays NF's and is owned by NF's EF migrations.** StarCore never writes to `__EFMigrationsHistory` and,
+  at startup, checks read-only that each database has the expected latest migration; on mismatch it refuses to start
+  with a clear message. If StarCore ever needs its own tables, they go to a separate database.
+- Formats are reproduced exactly: upper-case hex salt, signed-encoding verifier, game token as `hex(Guid.ToByteArray())`,
+  session key as hex.
+- Tests that need a database use a **disposable MariaDB instance** (StarHome's portable binaries, another port, a
+  temporary data directory), never StarHome's own server. Its schema is created from a DDL script captured once from
+  NF's migration tool and committed under `crates/starcore-database/schema/`.
+
+### 3.5 Messages — hand-written first, then a derive macro
+
+Phase 1 needs about ten messages, written by hand on top of a `BitReader`/`BitWriter` pair. From phase 2, NF's 933 world
+messages call for a declarative form:
+
+```rust
+#[derive(Message)]
+#[message(opcode = 0x00AD)] // ServerChangeWorld
+struct ServerChangeWorld {
+    #[bits(15)] world_id: u16,
+    position: Vector3,
+    yaw: f32,
+    pitch: f32,
+}
+```
+
+Every message ported is checked against bytes produced by NF's own message classes (the reference-vector tool can
+serialize NF's models with sample values), so a bit-width mistake shows up in a test, not in the client.
+
+### 3.6 Translations — Fluent
+
+Server messages shown to players (command replies, errors, realm messages, system chat) go through `starcore-i18n`,
+based on **Fluent** (`.ftl` files, variables and plural rules, used by Firefox). The language comes from the client
+(`ClientHelloAuth.Language`: English 1, German 2, French 3, Chinese 5), with English as the fallback. Order: `en-US`,
+`fr-FR`, then `de-DE` and `zh-CN`. Logs stay in English. Game texts (zone and creature names) come from the client's
+own `.bin` tables, with the same French fallback as StarHome's patch 0002.
+
+### 3.7 Other choices
+
+| Topic | Choice |
+|---|---|
+| Edition, toolchain | Rust 2024, stable toolchain |
+| Logging | `tracing` + `tracing-subscriber`, console and rolling file |
+| Configuration | one `starcore.toml`, environment variables override it |
+| Errors | `thiserror` in libraries, `anyhow` in the binary |
+| Command line | `clap`: `starcore run`, `starcore account create|delete|list`, `starcore check` |
+| Binding | 127.0.0.1 by default, like StarHome |
+| Licence | AGPL-3.0-only, the licence of NF (StarCore is a derivative work, see the README) |
+
+## 4. Phases
+
+### Phase 0 — Foundations *(this session)*
+
+Repository, workspace, documentation, licence, reference-vector tool, crypto ported and checked against NF.
+
+### Phase 1 — Login: STS and Auth *(first milestone)*
+
+- `starcore-crypto`: SRP6 (server side), RC4, PacketCrypt.
+- `starcore-protocol`: bit stream, frame codec, the auth messages (`ServerHello`, `ClientHelloAuth`, encrypted
+  wrappers, `ServerAuthAccepted/Denied`, `ServerRealmMessages`, `ServerRealmInfo`).
+- `starcore-database`: auth database (accounts, suspensions, realms, realm messages), schema check.
+- `starcore-sts`, `starcore-auth`: both servers, with NF's behaviour (including its quirks that the client relies on).
+- `starcore account create|delete|list`, writing accounts in NF's format.
+- `starcore-testkit`: a Rust client that logs in over STS, gets a game token and completes the Auth handshake.
+
+Done when: unit tests pass against NF's vectors; integration tests run the full STS → Auth chain on loopback against
+a disposable database; and the **real client logs in through StarCore** and reaches the character list served by NF's
+WorldServer. That last check needs ports 6600 and 23115, so it is done with the StarHome launcher closed, or once
+StarHome can leave NF's STS and Auth stopped (a small launcher option, to be done in StarHome itself).
+
+### Phase 2 — World gateway: up to the character list and selection
+
+World listener (24000), `ClientHelloRealm` and the switch to the session key, `.tbl`/`.bin` readers, message derive
+macro, character database, character list, creation (names, customisation, start locations, starting items), deletion,
+realm list. Done when the real client creates, lists and deletes characters on StarCore.
+
+### Phase 3 — In the world
+
+`.nfmap` reader, maps/grids/cells with lazy activation, entities and `ServerEntityCreate`, player creation sequence up to
+`ServerPlayerEnteredWorld`, movement (relaying entity commands first), visibility, say/yell/emote, creature spawns from
+the world database, persistence on logout, first GM commands (translated). Done when a character can enter the world,
+move, see creatures and other players, chat, log out and find itself back where it left.
+
+### Phase 4 — Core gameplay
+
+Items and inventory, stats, spells and combat basics, creature behaviour, experience and levels, loot, vendors, quests.
+
+### Phase 5 — Social
+
+Chat channels and whispers, friends, groups, guilds, mail. NF's ChatServer, Friendship and GroupServer are folded into
+StarCore as modules, on their existing databases.
+
+### Phase 6 — Content
+
+Housing, paths, achievements, instances, public events, PvP and matching, storefront, and a scripting model for content
+(Rust traits compiled in first; an embedded language only if content authors need one).
+
+### Phase 7 — Operations
+
+Administration console (compatible with what the StarHome launcher uses), StarHome integration, optional schema
+bootstrap without .NET.
+
+## 5. Risks
+
+| Risk | Mitigation |
+|---|---|
+| Bit-level mistakes in hundreds of messages | derive macro + per-message vectors from NF's own classes |
+| Undocumented client expectations (e.g. which packets end the loading screen) | follow NF's sequence first, trim later; real-client tests at each phase |
+| Real-client tests need ports the StarHome stack uses | test with StarHome closed, or add a StarHome option; automated tests use other ports |
+| Two servers writing the same character database (NF allocates ids as `MAX(id)+1` in memory) | never run StarCore World and NF WorldServer on the same character database at the same time |
+| NF quirks (SHA_Interleave, two-space STS status line, 16-bit frame size) | reproduce them, documented and covered by tests |
+| Schema drift when NF adds migrations | startup schema check; vectors and schema script regenerated from a known NF commit |

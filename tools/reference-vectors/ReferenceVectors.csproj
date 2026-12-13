@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Records the exact outputs of NexusForever's compiled assemblies (cryptography, packet encoding, STS replies) as JSON,
+    so that StarCore's Rust code can be checked byte for byte. The assemblies are referenced read-only from a published
+    NexusForever build; by default the StarHome layout (StarCore sits next to Server/bin). Override with
+    -p:NexusForeverBin=<folder containing AuthServer/ and StsServer/>.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <NexusForeverBin Condition="'$(NexusForeverBin)' == ''">$(MSBuildThisFileDirectory)..\..\..\Server\bin</NexusForeverBin>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="NexusForever.Cryptography"><HintPath>$(NexusForeverBin)\AuthServer\NexusForever.Cryptography.dll</HintPath></Reference>
+    <Reference Include="NexusForever.Shared"><HintPath>$(NexusForeverBin)\AuthServer\NexusForever.Shared.dll</HintPath></Reference>
+    <Reference Include="NexusForever.Network"><HintPath>$(NexusForeverBin)\AuthServer\NexusForever.Network.dll</HintPath></Reference>
+    <Reference Include="NexusForever.Network.Auth"><HintPath>$(NexusForeverBin)\AuthServer\NexusForever.Network.Auth.dll</HintPath></Reference>
+    <Reference Include="NexusForever.Game.Static"><HintPath>$(NexusForeverBin)\AuthServer\NexusForever.Game.Static.dll</HintPath></Reference>
+    <Reference Include="NexusForever.Network.Sts"><HintPath>$(NexusForeverBin)\StsServer\NexusForever.Network.Sts.dll</HintPath></Reference>
+    <Reference Include="NexusForever.StsServer"><HintPath>$(NexusForeverBin)\StsServer\NexusForever.StsServer.dll</HintPath></Reference>
+  </ItemGroup>
+
+</Project>

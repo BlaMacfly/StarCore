@@ -1,0 +1,25 @@
+# ---- Build output
+/target/
+/tools/reference-vectors/bin/
+/tools/reference-vectors/obj/
+
+# ---- Never versioned: the WildStar client and everything extracted from it (see README, "Game data")
+*.archive
+*.index
+*.tbl
+*.nfmap
+*.area
+[a-z][a-z]-[A-Z][A-Z].bin
+/data/
+/ClientData*/
+
+# ---- Local configuration, secrets, runtime files
+/starcore.toml
+*.local.toml
+/logs/
+*.log
+.env
+
+# ---- Misc
+Thumbs.db
+desktop.ini

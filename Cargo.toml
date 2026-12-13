@@ -1,0 +1,55 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "AGPL-3.0-only"
+repository = "https://github.com/BlaMacfly/StarCore"
+authors = ["StarCore contributors"]
+
+[workspace.dependencies]
+# internal crates
+starcore-crypto = { path = "crates/starcore-crypto" }
+starcore-protocol = { path = "crates/starcore-protocol" }
+starcore-database = { path = "crates/starcore-database" }
+starcore-sts = { path = "crates/starcore-sts" }
+starcore-auth = { path = "crates/starcore-auth" }
+starcore-testkit = { path = "crates/starcore-testkit" }
+
+# third party
+anyhow = "1.0"
+base64 = "0.23"
+bytes = "1.12"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4.6", features = ["derive", "env"] }
+getrandom = "0.4"
+hex = "0.4"
+num-bigint = "0.5"
+num-traits = "0.2"
+roxmltree = "0.21"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+sqlx = { version = "0.9", default-features = false, features = ["mysql", "runtime-tokio", "chrono", "macros"] }
+thiserror = "2.0"
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal"] }
+tokio-util = { version = "0.7", features = ["codec", "rt"] }
+futures = "0.3"
+toml = "1.2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-appender = "0.2"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 4

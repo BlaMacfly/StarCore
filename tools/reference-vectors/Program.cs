@@ -1,0 +1,374 @@
+// Reference vector generator: drives the compiled NexusForever assemblies and records their exact outputs so that the
+// Rust port (StarCore) can be checked byte for byte.
+using System.Numerics;
+using System.Reflection;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Xml;
+using NexusForever.Cryptography;
+using NexusForever.Network;
+using NexusForever.Network.Auth.Message.Model;
+using NexusForever.Network.Auth.Static;
+using NexusForever.Network.Message;
+using NexusForever.Network.Message.Model;
+using StsWritable = NexusForever.Network.Sts.IWritable;
+using NexusForever.Network.Sts.Model;
+using NexusForever.StsServer.Network.Packet;
+using NetMessage = NexusForever.Network.Message.Model.Shared.Message;
+
+static string Hex(byte[] b) => Convert.ToHexString(b);
+static byte[] Pattern(int length, int mul, int add) => Enumerable.Range(0, length).Select(i => (byte)((i * mul + add) & 0xFF)).ToArray();
+
+var root = new JsonObject();
+
+// ---------------------------------------------------------------- SRP6
+{
+    MethodInfo hashMethod = typeof(Srp6Provider).GetMethod("Hash", BindingFlags.NonPublic | BindingFlags.Static);
+    MethodInfo interleave = typeof(Srp6Provider).GetMethod("ShaInterleave", BindingFlags.NonPublic | BindingFlags.Static);
+    FieldInfo bField = typeof(Srp6Provider).GetField("b", BindingFlags.NonPublic | BindingFlags.Instance);
+    BigInteger Hash(bool reverse, params BigInteger[] v) => (BigInteger)hashMethod.Invoke(null, new object[] { reverse, v });
+    BigInteger N = Srp6Provider.N, g = Srp6Provider.g;
+    BigInteger Mod(BigInteger x) => ((x % N) + N) % N;
+
+    var cases = new JsonArray();
+    var inputs = new (string login, string password)[]
+    {
+        ("joueur@starhome.local", "MotDePasse123"),
+        ("a@b.c", "x"),
+        ("test@test.com", "été!"),
+        ("player@starcore.dev", "correct horse battery staple"),
+    };
+
+    int index = 0;
+    foreach ((string login, string password) in inputs)
+    {
+        for (int round = 0; round < 4; round++, index++)
+        {
+            byte[] s = Pattern(16, 17 + index, 3 + index);
+            byte[] vSigned = Srp6Provider.GenerateVerifier(s, login.ToLower(), password);
+            var server = new Srp6Provider(login, s, vSigned);
+            byte[] B = server.GenerateServerCredentials();
+            var b = (BigInteger)bField.GetValue(server);
+
+            // client side (what WildStar does), reconstructed from the server equations
+            byte[] aBytes = Pattern(32, 29 + index, 11 + round);
+            var a = new BigInteger(aBytes, true);
+            BigInteger A = BigInteger.ModPow(g, a, N);
+            byte[] P = SHA256.HashData(Encoding.UTF8.GetBytes($"{login.ToLower()}:{password}"));
+            BigInteger x = Hash(true, new BigInteger(s, true), new BigInteger(P, true));
+            BigInteger k = Hash(true, N, g);
+            BigInteger Bi = new BigInteger(B, true);
+            BigInteger u = Hash(true, A, Bi);
+            BigInteger Sc = BigInteger.ModPow(Mod(Bi - k * BigInteger.ModPow(g, x, N)), a + u * x, N);
+            var Kc = (BigInteger)interleave.Invoke(null, new object[] { Sc });
+            BigInteger M1 = Hash(false, Hash(false, N) ^ Hash(false, g),
+                new BigInteger(SHA256.HashData(Encoding.UTF8.GetBytes(login)), true), new BigInteger(s, true), A, Bi, Kc);
+
+            server.CalculateSecret(A.ToByteArray(true));
+            byte[] K = server.CalculateSessionKey();
+            bool ok = server.VerifyClientEvidenceMessage(M1.ToByteArray(true));
+            byte[] M2 = ok ? server.CalculateServerEvidenceMessage() : Array.Empty<byte>();
+
+            byte[] sBytes = Sc.ToByteArray(true);
+            cases.Add(new JsonObject
+            {
+                ["login"] = login,
+                ["password"] = password,
+                ["salt"] = Hex(s),
+                ["verifier"] = Hex(vSigned),
+                ["b"] = Hex(b.ToByteArray(true)),
+                ["B"] = Hex(B),
+                ["a"] = Hex(aBytes),
+                ["A"] = Hex(A.ToByteArray(true)),
+                ["u"] = Hex(u.ToByteArray(true)),
+                ["S"] = Hex(sBytes),
+                ["S_has_zero_byte"] = Array.IndexOf<byte>(sBytes, 0) >= 0,
+                ["K"] = Hex(K),
+                ["M1"] = Hex(M1.ToByteArray(true)),
+                ["M1_verified"] = ok,
+                ["M2"] = Hex(M2),
+            });
+        }
+    }
+    root["srp6"] = cases;
+}
+
+// ---------------------------------------------------------------- PacketCrypt
+{
+    var crypt = new JsonObject();
+    ulong authKey = PacketCrypt.GetKeyFromAuthBuildAndMessage();
+    byte[] sessionKey = Pattern(16, 7, 1);
+    ulong ticketKey = PacketCrypt.GetKeyFromTicket(sessionKey);
+    crypt["auth_key"] = authKey.ToString("X16");
+    crypt["session_key"] = Hex(sessionKey);
+    crypt["ticket_key"] = ticketKey.ToString("X16");
+
+    var samples = new JsonArray();
+    foreach ((string name, ulong key) in new[] { ("auth", authKey), ("ticket", ticketKey) })
+    {
+        var pc = new PacketCrypt(key);
+        foreach (int length in new[] { 1, 7, 8, 9, 16, 31, 100, 257 })
+        {
+            byte[] plain = Pattern(length, 31, 7);
+            byte[] enc = pc.Encrypt(plain, plain.Length);
+            byte[] dec = pc.Decrypt(enc, enc.Length);
+            if (!dec.SequenceEqual(plain))
+                throw new Exception("PacketCrypt round trip failed");
+            samples.Add(new JsonObject
+            {
+                ["key"] = name,
+                ["plain"] = Hex(plain),
+                ["encrypted"] = Hex(enc),
+                ["decrypt_of_plain"] = Hex(pc.Decrypt(plain, plain.Length)),
+            });
+        }
+    }
+    crypt["samples"] = samples;
+    root["packet_crypt"] = crypt;
+}
+
+// ---------------------------------------------------------------- RC4 (Arc4Provider)
+{
+    byte[] key = Pattern(64, 13, 5);
+    var rc4 = new Arc4Provider(key);
+    byte[] first = new byte[100];
+    byte[] second = Pattern(200, 3, 1);
+    byte[] secondPlain = (byte[])second.Clone();
+    rc4.Encrypt(first);
+    rc4.Encrypt(second);
+    root["arc4"] = new JsonObject
+    {
+        ["key"] = Hex(key),
+        ["first_plain"] = Hex(new byte[100]),
+        ["first_encrypted"] = Hex(first),
+        ["second_plain"] = Hex(secondPlain),
+        ["second_encrypted"] = Hex(second),
+    };
+}
+
+// ---------------------------------------------------------------- bit stream primitives
+byte[] Bits(Action<GamePacketWriter> write)
+{
+    using var stream = new MemoryStream();
+    using var writer = new GamePacketWriter(stream);
+    write(writer);
+    writer.FlushBits();
+    return stream.ToArray();
+}
+
+{
+    var bits = new JsonObject
+    {
+        ["mixed"] = Hex(Bits(w =>
+        {
+            w.Write(true); w.Write(5u, 3u); w.Write(0x1234u, 13u); w.Write((byte)0xAB); w.Write(false);
+            w.Write(0x0123456789ABCDEFul); w.Write(-2, 32u); w.Write(1.5f); w.Write(-0.25d); w.Write((ushort)0xBEEF, 16u);
+        })),
+        ["string_short"] = Hex(Bits(w => w.WriteString("Hello"))),
+        ["string_long"] = Hex(Bits(w => w.WriteString(new string('x', 200)))),
+        ["wide_short"] = Hex(Bits(w => w.WriteStringWide("Étoile ✦"))),
+        ["wide_long"] = Hex(Bits(w => w.WriteStringWide(new string('é', 130)))),
+        ["wide_unaligned"] = Hex(Bits(w => { w.Write(true); w.WriteStringWide("abc"); w.Write(7u, 3u); })),
+        ["fixed"] = Hex(Bits(w => w.WriteStringFixed("joueur@starhome.local"))),
+    };
+    var packed = new JsonArray();
+    foreach (float f in new[] { 0f, 1f, -1f, 0.5f, 3.14159f, 1000.25f, -65504f, 70000f, 1e-6f, 6.1e-5f, -2.5e-5f })
+    {
+        byte[] data = Bits(w => w.WritePackedFloat(f));
+        using var reader = new GamePacketReader(new MemoryStream(data));
+        packed.Add(new JsonObject
+        {
+            ["value_bits"] = BitConverter.SingleToInt32Bits(f).ToString("X8"),
+            ["packed"] = Hex(data),
+            ["unpacked_bits"] = BitConverter.SingleToInt32Bits(reader.ReadPackedFloat()).ToString("X8"),
+        });
+    }
+    bits["packed_float"] = packed;
+    root["bits"] = bits;
+}
+
+// ---------------------------------------------------------------- game frames (auth server)
+byte[] Frame(GameMessageOpcode opcode, NexusForever.Network.Message.IWritable message)
+{
+    byte[] payload = Bits(message.Write);
+    using var stream = new MemoryStream();
+    using var writer = new GamePacketWriter(stream);
+    writer.Write((uint)(ushort)(6 + payload.Length));
+    writer.Write(opcode, 16u);
+    writer.WriteBytes(payload);
+    return stream.ToArray();
+}
+
+byte[] EncryptedFrame(PacketCrypt crypt, GameMessageOpcode opcode, NexusForever.Network.Message.IWritable message)
+{
+    byte[] inner = Bits(w => { w.Write(opcode, 16u); message.Write(w); });
+    byte[] encrypted = crypt.Encrypt(inner, inner.Length);
+    return Frame(GameMessageOpcode.ServerAuthEncrypted, new ServerAuthEncrypted { Data = encrypted });
+}
+
+{
+    var authCrypt = new PacketCrypt(PacketCrypt.GetKeyFromAuthBuildAndMessage());
+    var frames = new JsonObject
+    {
+        ["server_hello"] = Hex(Frame(GameMessageOpcode.ServerHello, new ServerHello { AuthVersion = 16042, AuthMessage = 0x97998A0, ConnectionType = 3 })),
+        ["auth_denied_plain"] = Hex(Bits(w => { w.Write(GameMessageOpcode.ServerAuthDenied, 16u); new ServerAuthDenied { LoginResult = NpLoginResult.ErrorInvalidToken }.Write(w); })),
+        ["auth_denied"] = Hex(EncryptedFrame(authCrypt, GameMessageOpcode.ServerAuthDenied, new ServerAuthDenied { LoginResult = NpLoginResult.ErrorInvalidToken })),
+        ["auth_suspended"] = Hex(EncryptedFrame(authCrypt, GameMessageOpcode.ServerAuthDenied, new ServerAuthDenied { LoginResult = NpLoginResult.AccountSuspended, SuspendedDays = 2.5f })),
+        ["auth_accepted"] = Hex(EncryptedFrame(authCrypt, GameMessageOpcode.ServerAuthAccepted, new ServerAuthAccepted())),
+        ["realm_messages"] = Hex(EncryptedFrame(authCrypt, GameMessageOpcode.ServerRealmMessages, new ServerRealmMessages
+        {
+            Messages = new List<NetMessage>
+            {
+                new NetMessage { Index = 0, Messages = new List<string> { "Welcome", "Bienvenue" } },
+                new NetMessage { Index = 1, Messages = new List<string> { "Ünïcödé ✦" } },
+            }
+        })),
+        ["realm_messages_empty"] = Hex(EncryptedFrame(authCrypt, GameMessageOpcode.ServerRealmMessages, new ServerRealmMessages())),
+        ["realm_info"] = Hex(EncryptedFrame(authCrypt, GameMessageOpcode.ServerRealmInfo, new ServerRealmInfo
+        {
+            Address = 0x7F000001,
+            Port = 24000,
+            SessionKey = Pattern(16, 7, 1),
+            AccountId = 42,
+            RealmName = "StarCore",
+            Type = NexusForever.Game.Static.Pregame.RealmType.PVE,
+        })),
+    };
+    root["auth_frames"] = frames;
+}
+
+// ---------------------------------------------------------------- ClientHelloAuth as sent by the client
+{
+    var token = new Guid(Pattern(16, 37, 9));
+    byte[] tb = token.ToByteArray();
+    var uuid1 = new Guid(Pattern(16, 5, 200));
+    byte[] ub = uuid1.ToByteArray();
+    void WriteGuid(GamePacketWriter w, byte[] gb)
+    {
+        w.Write(BitConverter.ToUInt32(gb, 0));
+        w.Write(BitConverter.ToUInt16(gb, 4));
+        w.Write(BitConverter.ToUInt16(gb, 6));
+        w.WriteBytes(gb.Skip(8).ToArray());
+    }
+
+    byte[] inner = Bits(w =>
+    {
+        w.Write(GameMessageOpcode.ClientHelloAuth, 16u);
+        w.Write(16042u);
+        w.Write(0x1588ul);
+        w.WriteStringFixed("Joueur@StarHome.local");
+        WriteGuid(w, ub);
+        WriteGuid(w, tb);
+        w.Write(0x0100007Fu);
+        w.Write(3u, 32u);
+        w.Write(0u);
+        w.Write(0u);
+        // hardware
+        w.WriteStringWide("GenuineIntel"); w.WriteStringWide("Intel(R) Core(TM)"); w.WriteStringWide("x64 Family 6");
+        w.Write(6u); w.Write(1u); w.Write(2u); w.Write(3600u); w.Write(8u);
+        w.Write(16384u);
+        w.WriteStringWide("NVIDIA GeForce"); w.Write(0x10DEu); w.Write(0x2484u); w.Write(1u); w.Write(0xA1u); w.Write(8192u);
+        w.Write(0x10009u); w.Write(0x000A0000u); w.Write(0u); w.Write(1u);
+        w.Write(9u);
+    });
+
+    var helloAuth = new ClientHelloAuth();
+    using (var reader = new GamePacketReader(new MemoryStream(inner)))
+    {
+        if (reader.ReadUShort() != (ushort)GameMessageOpcode.ClientHelloAuth)
+            throw new Exception("opcode");
+        helloAuth.Read(reader);
+        if (reader.BytesRemaining != 0)
+            throw new Exception("ClientHelloAuth not fully read");
+    }
+
+    var clientCrypt = new PacketCrypt(PacketCrypt.GetKeyFromAuthBuildAndMessage());
+    byte[] encrypted = clientCrypt.Encrypt(inner, inner.Length);
+    byte[] frame = Bits(w =>
+    {
+        w.Write((uint)(4 + 2 + 4 + encrypted.Length));
+        w.Write(GameMessageOpcode.ClientEncrypted, 16u);
+        w.Write((uint)(encrypted.Length + 4));
+        w.WriteBytes(encrypted);
+    });
+
+    root["client_hello_auth"] = new JsonObject
+    {
+        ["inner"] = Hex(inner),
+        ["frame"] = Hex(frame),
+        ["build"] = helloAuth.Build,
+        ["account"] = helloAuth.AccountString,
+        ["game_token_hex"] = Convert.ToHexString(helloAuth.GameToken.Guid.ToByteArray()),
+        ["game_token_string"] = token.ToString(),
+        ["language"] = (int)helloAuth.Language,
+        ["realm_data_center"] = helloAuth.RealmDataCenterId,
+        ["cpu"] = helloAuth.Hardware.Cpu.Name,
+        ["gpu"] = helloAuth.Hardware.Gpu.Name,
+    };
+}
+
+// ---------------------------------------------------------------- STS replies, as StsSession writes them
+string StsReply(uint statusCode, string status, StsWritable message, uint sequence)
+{
+    var settings = new XmlWriterSettings
+    {
+        OmitXmlDeclaration = true,
+        Indent = true,
+        IndentChars = "",
+        NewLineChars = "\n",
+        Encoding = Encoding.UTF8
+    };
+
+    string body;
+    using (var stringWriter = new StringWriter())
+    using (var writer = XmlWriter.Create(stringWriter, settings))
+    {
+        writer.WriteStartDocument();
+        message.Write(writer);
+        writer.WriteEndDocument();
+        writer.Flush();
+        body = stringWriter.ToString();
+    }
+
+    var packet = new ServerStsPacket(statusCode, status, body, sequence, false);
+    using var stream = new MemoryStream();
+    using (var w = new StreamWriter(stream))
+    {
+        w.Write(packet.Protocol); w.Write(" "); w.Write(packet.StatusCode); w.Write(" "); w.Write(" "); w.Write(packet.Status); w.Write("\r\n");
+        foreach ((string name, string value) in packet.Headers)
+        {
+            w.Write($"{name}:{value}");
+            w.Write("\r\n");
+        }
+        w.Write("\r\n");
+        w.Write(packet.Body);
+    }
+    return Encoding.UTF8.GetString(stream.ToArray());
+}
+
+{
+    var tokenGuid = new Guid(Pattern(16, 37, 9));
+    root["sts"] = new JsonObject
+    {
+        ["login_start"] = StsReply(200, "OK", new ServerLoginStartMessage { KeyData = "AAECAw==" }, 2),
+        ["key_data"] = StsReply(200, "OK", new ServerKeyDataMessage { KeyData = "BAUGBw==" }, 3),
+        ["error"] = StsReply(400, "Bad Request", new ServerErrorMessage(3002), 2),
+        ["login_finish"] = StsReply(200, "OK", new ServerLoginFinishMessage { LocationId = "", UserId = "", UserCenter = 0, UserName = "", AccessMask = 1L }, 4),
+        ["list_my_accounts"] = StsReply(200, "OK", new ListMyAccountsResponse(), 5),
+        ["game_token"] = StsReply(200, "OK", new RequestGameTokenResponse { Token = tokenGuid.ToString() }, 6),
+        ["game_token_db_hex"] = Convert.ToHexString(tokenGuid.ToByteArray()),
+        ["game_token_string"] = tokenGuid.ToString(),
+    };
+}
+
+// ---------------------------------------------------------------- password provider (account creation)
+{
+    byte[] s = Pattern(16, 17, 3);
+    root["verifier_signed_bytes"] = Hex(Srp6Provider.GenerateVerifier(s, "joueur@starhome.local", "MotDePasse123"));
+}
+
+string json = root.ToJsonString(new JsonSerializerOptions { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
+File.WriteAllText(args.Length > 0 ? args[0] : "nexusforever-vectors.json", json + "\n", new UTF8Encoding(false));
+Console.WriteLine("ok");
