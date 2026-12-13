@@ -2,7 +2,7 @@
 //! `STARCORE_TEST_DATA` (e.g. `..\Server\Data`; a relative path starts at the repository root) and run
 //! `cargo test -p starcore-data --test client_data -- --include-ignored`.
 
-use starcore_data::{GameTable, TextTable};
+use starcore_data::{GameTable, MapFile, TextTable};
 use std::path::PathBuf;
 
 fn data_dir() -> PathBuf {
@@ -46,4 +46,36 @@ fn every_table_of_the_client_loads() {
     let creation = GameTable::open(&tbl.join("CharacterCreation.tbl")).unwrap();
     let enabled = creation.column::<bool>("enabled").unwrap();
     assert!(creation.rows().any(|row| row.get(enabled)));
+}
+
+#[test]
+#[ignore = "needs client data: set STARCORE_TEST_DATA and run with --include-ignored"]
+fn every_map_of_the_client_loads() {
+    let zones = GameTable::open(&data_dir().join("tbl/WorldZone.tbl")).unwrap();
+    let (mut maps, mut cells, mut missing) = (0, 0, 0);
+    for entry in std::fs::read_dir(data_dir().join("map")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("nfmap") {
+            continue;
+        }
+        let map = MapFile::load(&path).unwrap_or_else(|e| panic!("{e}"));
+        let stem = path.file_stem().unwrap().to_string_lossy().to_lowercase();
+        assert!(map.asset.to_lowercase().ends_with(&stem), "{}: asset {}", path.display(), map.asset);
+        // Every cell is found again from its centre, with a sensible height.
+        for [x, z] in map.cell_centres() {
+            if let Some(zone) = map.world_zone_id([x, 0.0, z]) {
+                if zone != 0 && zones.get(zone).is_none() {
+                    missing += 1;
+                }
+                cells += 1;
+            }
+            if let Some(height) = map.terrain_height([x, 0.0, z]) {
+                assert!(height.is_finite() && height.abs() < 10_000.0, "{}: height {height}", path.display());
+            }
+        }
+        maps += 1;
+    }
+    assert!(maps > 100 && cells > 10_000, "only {maps} maps and {cells} cells with zones");
+    // Some cells of the client's areas name zones its WorldZone table no longer has (about 4% with client 16042).
+    assert!(missing * 10 < cells, "{missing} of {cells} cells have unknown zones");
 }

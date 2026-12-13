@@ -1,13 +1,16 @@
 //! Readers for the game data StarCore takes from the WildStar client, as extracted by NexusForever's tools (StarHome
-//! keeps them in `Server/Data`): game tables (`tbl/*.tbl`) and text tables (`tbl/<language>.bin`).
+//! keeps them in `Server/Data`): game tables (`tbl/*.tbl`), text tables (`tbl/<language>.bin`) and base maps
+//! (`map/*.nfmap`).
 //!
 //! These files come from the user's own client and are never distributed with StarCore.
 
 mod error;
+pub mod map;
 pub mod table;
 pub mod text;
 
 pub use error::DataError;
+pub use map::MapFile;
 pub use table::{Column, FieldType, GameTable, Row};
 pub use text::TextTable;
 
