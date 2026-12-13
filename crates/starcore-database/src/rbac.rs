@@ -19,10 +19,34 @@ pub mod role {
 
 /// Permissions StarCore checks (NexusForever's `Permission` enum).
 pub mod permission {
+    /// No permission needed.
+    pub const NONE: u32 = 0;
+    pub const ACCOUNT: u32 = 1;
+    pub const ACCOUNT_CREATE: u32 = 2;
+    pub const ACCOUNT_DELETE: u32 = 3;
+    pub const HELP: u32 = 4;
+    pub const REALM: u32 = 82;
+    pub const REALM_SHUTDOWN: u32 = 107;
+    pub const REALM_SHUTDOWN_START: u32 = 108;
+    pub const REALM_SHUTDOWN_CANCEL: u32 = 109;
     /// Signature (subscriber) account tier.
     pub const SIGNATURE: u32 = 10001;
     /// Game master: bypasses the login queue, shows the GM flag.
     pub const GM_FLAG: u32 = 10003;
+
+    /// Every permission above except [`NONE`] (NexusForever seeds them all in its `permission` table).
+    pub const ALL: [u32; 10] = [
+        ACCOUNT,
+        ACCOUNT_CREATE,
+        ACCOUNT_DELETE,
+        HELP,
+        REALM,
+        REALM_SHUTDOWN,
+        REALM_SHUTDOWN_START,
+        REALM_SHUTDOWN_CANCEL,
+        SIGNATURE,
+        GM_FLAG,
+    ];
 }
 
 /// A role and the permissions listed for it in `role_permission`.

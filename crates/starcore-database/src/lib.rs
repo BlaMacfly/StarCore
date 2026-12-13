@@ -24,6 +24,7 @@ pub use model::{
 pub use mysql::{AuthDatabase, CharacterDatabase};
 
 use chrono::NaiveDateTime;
+use std::collections::BTreeSet;
 use std::future::Future;
 
 #[derive(Debug, thiserror::Error)]
@@ -84,6 +85,28 @@ pub trait AuthStore: Clone + Send + Sync + 'static {
         currency: u8,
         amount: u64,
     ) -> impl Future<Output = Result<bool, DbError>> + Send;
+
+    /// Creates an account the way NexusForever's `account create` command does: `account` row with salt and verifier
+    /// (see `starcore_crypto::srp6::generate_salt_and_verifier`) and one `account_role` row. Returns the new id, or
+    /// `None` if an account already has this email.
+    ///
+    /// The email must already be normalised (lower case); its uniqueness is checked here, since the schema has no
+    /// unique index on it.
+    fn create_account(
+        &self,
+        email: &str,
+        salt: &str,
+        verifier: &str,
+        role: u32,
+    ) -> impl Future<Output = Result<Option<u32>, DbError>> + Send;
+
+    /// Deletes the account with this email (its child rows go with it, by foreign key cascade). Returns whether an
+    /// account was deleted.
+    fn delete_account(&self, email: &str) -> impl Future<Output = Result<bool, DbError>> + Send;
+
+    /// The permissions of a role alone, like those of an account holding only that role (NexusForever's console
+    /// command context uses the `Console` role).
+    fn role_permissions(&self, role: u32) -> impl Future<Output = Result<BTreeSet<u32>, DbError>> + Send;
 }
 
 /// What the world server needs from the character database (`nexus_forever_character`).

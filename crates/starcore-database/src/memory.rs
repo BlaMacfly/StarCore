@@ -47,7 +47,7 @@ impl Default for State {
             realms: Vec::new(),
             messages: Vec::new(),
             roles,
-            known_permissions: [permission::SIGNATURE, permission::GM_FLAG].into(),
+            known_permissions: permission::ALL.into(),
             account_roles: Vec::new(),
             account_permissions: Vec::new(),
             currencies: Vec::new(),
@@ -212,6 +212,7 @@ impl AuthStore for MemoryAuthStore {
             entitlements,
             generic_unlocks,
             permissions: effective_permissions(&roles, &own, &state.known_permissions),
+            roles: roles.iter().map(|r| r.id).collect(),
         })
     }
 
@@ -224,6 +225,36 @@ impl AuthStore for MemoryAuthStore {
             }
             _ => Ok(false),
         }
+    }
+
+    async fn create_account(&self, email: &str, salt: &str, verifier: &str, role: u32) -> Result<Option<u32>, DbError> {
+        if self.find(|a| a.email.eq_ignore_ascii_case(email))?.is_some() {
+            return Ok(None);
+        }
+        let id = self.add_account(email, salt, verifier);
+        self.add_account_role(id, role);
+        Ok(Some(id))
+    }
+
+    async fn delete_account(&self, email: &str) -> Result<bool, DbError> {
+        let mut state = self.state();
+        let Some(id) = state.accounts.iter().find(|(a, _)| a.email.eq_ignore_ascii_case(email)).map(|(a, _)| a.id)
+        else {
+            return Ok(false);
+        };
+        state.accounts.retain(|(a, _)| a.id != id);
+        state.account_roles.retain(|&(a, _)| a != id);
+        state.account_permissions.retain(|&(a, _)| a != id);
+        state.currencies.retain(|&(a, ..)| a != id);
+        state.entitlements.retain(|&(a, ..)| a != id);
+        state.generic_unlocks.retain(|&(a, _)| a != id);
+        Ok(true)
+    }
+
+    async fn role_permissions(&self, role: u32) -> Result<BTreeSet<u32>, DbError> {
+        let state = self.state();
+        let roles: Vec<RoleDefinition> = state.roles.iter().filter(|r| r.id == role).cloned().collect();
+        Ok(effective_permissions(&roles, &[], &state.known_permissions))
     }
 }
 

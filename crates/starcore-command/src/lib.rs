@@ -1,0 +1,301 @@
+//! Server commands, ported from NexusForever's command system (`NexusForever.WorldServer/Command`).
+//!
+//! A command line such as `account create someone@example.com secret GameMaster` walks a tree of categories and
+//! commands, each guarded by an RBAC permission (see [`tree`]), reads its parameters like NexusForever's converters
+//! and runs. Everything it writes is translated ([`starcore_locale`]) into the language of whoever typed it.
+//!
+//! The same commands serve every way in: the server console (with the `Console` role's permissions), SOAP
+//! (`starcore-soap`, with the permissions of the authenticated account) and, later, the game's chat.
+//!
+//! Deliberate differences: NexusForever answers "account already exists" and "account not found" as plain messages;
+//! StarCore writes them as errors, so that a SOAP client gets a fault, as TrinityCore's commands do. An empty email or
+//! password is refused as an invalid parameter.
+
+mod output;
+mod params;
+mod shutdown;
+mod tree;
+
+pub use output::{Line, Output};
+pub use shutdown::Shutdown;
+
+use params::{Params, format_duration};
+use starcore_database::AuthStore;
+use starcore_locale::{Language, tr};
+use std::collections::BTreeSet;
+use tree::{CommandId, Invocation, Value, Walk};
+
+/// Who runs a command: what they may do and their language.
+#[derive(Debug, Clone, Copy)]
+pub struct Context<'a> {
+    pub permissions: &'a BTreeSet<u32>,
+    pub language: Language,
+}
+
+/// Runs command lines.
+#[derive(Debug, Clone)]
+pub struct Commands<A> {
+    auth: A,
+    /// Role given by `account create` without a role (NexusForever's `RealmConfig.DefaultRole`).
+    default_role: u32,
+    shutdown: Shutdown,
+}
+
+impl<A: AuthStore> Commands<A> {
+    pub fn new(auth: A, default_role: u32, shutdown: Shutdown) -> Self {
+        Self { auth, default_role, shutdown }
+    }
+
+    pub fn shutdown(&self) -> &Shutdown {
+        &self.shutdown
+    }
+
+    /// Runs one command line and returns what it wrote.
+    pub async fn execute(&self, context: Context<'_>, line: &str) -> Output {
+        let mut output = Output::new(context.language);
+        let mut params = Params::new(line.trim());
+        let walked = Walk { permissions: context.permissions, output: &mut output }.run(&mut params);
+        match walked {
+            Ok(Some(invocation)) => self.run(invocation, &mut output).await,
+            Ok(None) => {}
+            Err(failure) => {
+                if output.path.is_empty() {
+                    output.path = params.trail();
+                }
+                let message = tr!(context.language, failure.message());
+                output.error(message);
+            }
+        }
+        output
+    }
+
+    async fn run(&self, invocation: Invocation, output: &mut Output) {
+        if let Err(error) = self.run_inner(invocation, output).await {
+            tracing::error!(%error, command = %output.path, "command failed");
+            output.error(tr!(output.language, "command-failed"));
+        }
+    }
+
+    async fn run_inner(&self, invocation: Invocation, output: &mut Output) -> Result<(), String> {
+        let language = output.language;
+        let mut values = invocation.values.into_iter();
+        let mut text = || match values.next() {
+            Some(Value::Text(text)) => text,
+            _ => String::new(),
+        };
+        match invocation.command {
+            CommandId::AccountCreate => {
+                let (email, password) = (text(), text());
+                let role = match values.next() {
+                    Some(Value::Role(role)) => role,
+                    _ => self.default_role,
+                };
+                if email.is_empty() || password.is_empty() {
+                    output.error(tr!(language, "command-invalid-parameters"));
+                    return Ok(());
+                }
+                let (salt, verifier) = starcore_crypto::srp6::generate_salt_and_verifier(&email, &password)
+                    .map_err(|error| error.to_string())?;
+                match self.auth.create_account(&email, &salt, &verifier, role).await.map_err(|e| e.to_string())? {
+                    Some(id) => {
+                        tracing::info!(id, %email, role, "account created by command");
+                        output.info(tr!(language, "account-created", email = email));
+                    }
+                    None => output.error(tr!(language, "account-exists")),
+                }
+            }
+            CommandId::AccountDelete => {
+                let email = text();
+                if self.auth.delete_account(&email).await.map_err(|e| e.to_string())? {
+                    tracing::info!(%email, "account deleted by command");
+                    output.info(tr!(language, "account-deleted", email = email));
+                } else {
+                    output.error(tr!(language, "account-not-found", email = email));
+                }
+            }
+            CommandId::RealmShutdownStart => {
+                let Some(Value::Duration(delay)) = values.next() else { return Err("no duration".into()) };
+                if self.shutdown.schedule(delay) {
+                    tracing::info!(delay = %format_duration(delay), "shutdown scheduled by command");
+                    output.info(tr!(language, "realm-shutdown-started", time = format_duration(delay)));
+                } else {
+                    output.error(tr!(language, "realm-shutdown-pending"));
+                }
+            }
+            CommandId::RealmShutdownCancel => {
+                if self.shutdown.cancel() {
+                    tracing::info!("scheduled shutdown cancelled by command");
+                    output.info(tr!(language, "realm-shutdown-cancelled"));
+                } else {
+                    output.error(tr!(language, "realm-shutdown-none"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use starcore_database::MemoryAuthStore;
+    use starcore_database::rbac::permission;
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+
+    fn commands() -> (Commands<MemoryAuthStore>, MemoryAuthStore) {
+        let store = MemoryAuthStore::new();
+        (Commands::new(store.clone(), 1, Shutdown::new(CancellationToken::new())), store)
+    }
+
+    fn all() -> BTreeSet<u32> {
+        permission::ALL.into()
+    }
+
+    async fn lines(commands: &Commands<MemoryAuthStore>, permissions: &BTreeSet<u32>, line: &str) -> Vec<String> {
+        let output = commands.execute(Context { permissions, language: Language::English }, line).await;
+        output.lines.into_iter().map(|line| if line.error { format!("! {}", line.text) } else { line.text }).collect()
+    }
+
+    const UNKNOWN: &str =
+        "! Unable to invoke command, it's either an invalid command or you don't have permission to access it!";
+    const INVALID: &str = "! Invalid parameters supplied to command, see help for more information!";
+
+    #[tokio::test]
+    async fn accounts_are_created_and_deleted() {
+        let (commands, store) = commands();
+        let all = all();
+        assert_eq!(
+            lines(&commands, &all, "account create Someone@Example.com s3cret").await,
+            ["Account someone@example.com created successfully"]
+        );
+        let account = store.account(1).unwrap();
+        assert_eq!(account.email, "someone@example.com", "NexusForever lower-cases the email");
+        let verifier =
+            starcore_crypto::srp6::generate_verifier(&hex_decode(&account.salt), "someone@example.com", "s3cret");
+        assert_eq!(hex_decode(&account.verifier), verifier);
+        assert_eq!(store.account_data(1, 9).await.unwrap().roles, [1], "the default role");
+        assert_eq!(
+            lines(&commands, &all, "acc create SOMEONE@example.com other").await,
+            ["! Account with that username already exists. Please try another."]
+        );
+        lines(&commands, &all, "ACCOUNT CREATE gm@example.com \"two words\" gamemaster").await;
+        assert_eq!(store.account_data(2, 1).await.unwrap().roles, [2]);
+        assert_eq!(lines(&commands, &all, "account create x@example.com pw Root").await, [INVALID]);
+        assert_eq!(lines(&commands, &all, "account create x@example.com").await, [INVALID]);
+        assert_eq!(lines(&commands, &all, "account create  x@example.com pw").await, [INVALID], "empty email");
+        assert_eq!(
+            lines(&commands, &all, "account delete gm@example.com").await,
+            ["Account gm@example.com successfully removed!"]
+        );
+        assert_eq!(
+            lines(&commands, &all, "account delete gm@example.com").await,
+            ["! Cannot find account with Email: gm@example.com"]
+        );
+    }
+
+    fn hex_decode(text: &str) -> Vec<u8> {
+        (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap()).collect()
+    }
+
+    #[tokio::test]
+    async fn permissions_guard_every_level() {
+        let (commands, _) = commands();
+        let none = BTreeSet::new();
+        assert_eq!(lines(&commands, &none, "help").await, [UNKNOWN]);
+        assert_eq!(lines(&commands, &none, "account create a@b.c pw").await, [UNKNOWN]);
+        assert_eq!(lines(&commands, &none, "nonsense").await, [UNKNOWN], "the same answer");
+        let category_only: BTreeSet<u32> = [permission::ACCOUNT].into();
+        assert_eq!(lines(&commands, &category_only, "account create a@b.c pw").await, [UNKNOWN]);
+        assert_eq!(
+            lines(&commands, &category_only, "account").await,
+            ["Showing help for: account", "acc, account - A collection of commands to modify game accounts."]
+        );
+        let create: BTreeSet<u32> = [permission::ACCOUNT, permission::ACCOUNT_CREATE].into();
+        assert_eq!(lines(&commands, &create, "account create a@b.c pw").await, ["Account a@b.c created successfully"]);
+        assert_eq!(lines(&commands, &create, "account delete a@b.c").await, [UNKNOWN]);
+        assert_eq!(lines(&commands, &all(), "").await, [UNKNOWN]);
+    }
+
+    #[tokio::test]
+    async fn help_lists_what_the_context_may_use() {
+        let (commands, _) = commands();
+        let all = all();
+        assert_eq!(
+            lines(&commands, &all, "help").await,
+            [
+                "-----------------------------------------------",
+                "Showing help for: help",
+                "Category: acc, account - A collection of commands to modify game accounts.",
+                "Category: help, h, ? - Display help information for supplied category or command.",
+                "Category: realm - A collection of commands to manage the realm.",
+            ]
+        );
+        assert_eq!(
+            lines(&commands, &all, "? account create").await,
+            [
+                "-----------------------------------------------",
+                "Showing help for: ? account create",
+                "create - Create a new account.",
+                "Parameter: email - Email address for the new account",
+                "Parameter: password - Password for the new account",
+                "Parameter: role - [optional] Role: Player, GameMaster or Administrator",
+            ]
+        );
+        let realm: BTreeSet<u32> = [permission::HELP, permission::REALM, permission::REALM_SHUTDOWN].into();
+        assert_eq!(
+            lines(&commands, &realm, "realm shutdown").await,
+            ["Showing help for: realm shutdown", "shutdown - A collection of commands to manage realm shutdown."],
+            "children without permission are hidden"
+        );
+        assert_eq!(
+            lines(&commands, &realm, "help account").await,
+            [
+                "! No help exists for this command, it's either an invalid command or you don't have permission to access it!"
+            ]
+        );
+        let french =
+            commands.execute(Context { permissions: &all, language: Language::French }, "realm shutdown").await;
+        assert_eq!(french.lines[0].text, "Aide pour : realm shutdown");
+        assert_eq!(french.lines[2].text, "Commande : start - Programme l'arrêt du royaume.");
+        assert_eq!(french.lines[3].text, "Paramètre : span - Délai avant l'arrêt (format : jj:hh:mm:ss)");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_is_scheduled_and_cancelled() {
+        let (commands, _) = commands();
+        let all = all();
+        let stop = commands.shutdown().stop_token().clone();
+        assert_eq!(lines(&commands, &all, "realm shutdown cancel").await, ["! Realm doesn't have a pending shutdown!"]);
+        assert_eq!(lines(&commands, &all, "realm shutdown start 5").await, ["The realm will shut down in 5.00:00:00."]);
+        assert_eq!(
+            lines(&commands, &all, "realm shutdown start 00:01").await,
+            ["! Realm already has a pending shutdown!"]
+        );
+        assert_eq!(lines(&commands, &all, "realm shutdown cancel").await, ["The realm shutdown is cancelled."]);
+        assert_eq!(lines(&commands, &all, "realm shutdown start 1:00:00:00:00").await, [INVALID]);
+        let output = commands
+            .execute(Context { permissions: &all, language: Language::English }, "realm shutdown start 00:00:30")
+            .await;
+        assert_eq!(output.path, "realm shutdown start");
+        tokio::time::sleep(Duration::from_secs(29)).await;
+        assert!(!stop.is_cancelled());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(stop.is_cancelled(), "the server stops when the delay is over");
+    }
+
+    #[tokio::test]
+    async fn output_paths_leave_parameters_out() {
+        let (commands, _) = commands();
+        let all = all();
+        let created = commands
+            .execute(Context { permissions: &all, language: Language::English }, "account create a@b.c secret")
+            .await;
+        assert_eq!((created.path.as_str(), created.failed()), ("account create", false));
+        assert_eq!(created.text("\r\n"), "Account a@b.c created successfully\r\n");
+        let refused = commands
+            .execute(Context { permissions: &all, language: Language::English }, "account create a@b.c secret")
+            .await;
+        assert!(refused.failed());
+    }
+}

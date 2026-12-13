@@ -74,6 +74,8 @@ pub struct AccountData {
     pub generic_unlocks: Vec<u32>,
     /// The permissions the account holds (see [`crate::rbac::effective_permissions`]).
     pub permissions: BTreeSet<u32>,
+    /// The account's roles (`account_role`), or the default role when it has none.
+    pub roles: Vec<u32>,
 }
 
 /// An item in a character's equipment (`item` row with `location` 0, `Equipped`).

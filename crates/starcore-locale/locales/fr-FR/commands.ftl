@@ -1,0 +1,47 @@
+# Commandes du serveur : résultats, aide et messages.
+
+## Résultats des commandes
+
+command-unknown = Impossible d'exécuter la commande : elle n'existe pas ou vous n'avez pas la permission de l'utiliser.
+command-invalid-parameters = Paramètres invalides : consultez l'aide de la commande.
+command-invalid-context = Cette commande ne peut pas être utilisée ici.
+command-invalid-target = Cible invalide pour cette commande.
+command-failed = Une erreur est survenue.
+
+## Aide
+
+help-unknown = Aucune aide pour cette commande : elle n'existe pas ou vous n'avez pas la permission de l'utiliser.
+help-separator = -----------------------------------------------
+help-showing = Aide pour : { $path }
+help-category = Catégorie : { $names } - { $text }
+help-command = Commande : { $names } - { $text }
+help-entry = { $names } - { $text }
+help-parameter = Paramètre : { $name } - { $text }
+help-parameter-optional = Paramètre : { $name } - [facultatif] { $text }
+
+## Descriptions des commandes et des paramètres
+
+cmd-help = Affiche l'aide d'une catégorie ou d'une commande.
+cmd-account = Commandes de gestion des comptes de jeu.
+cmd-account-create = Crée un compte.
+cmd-account-create-email = Adresse e-mail du nouveau compte
+cmd-account-create-password = Mot de passe du nouveau compte
+cmd-account-create-role = Rôle : Player, GameMaster ou Administrator
+cmd-account-delete = Supprime un compte.
+cmd-account-delete-email = Adresse e-mail du compte à supprimer
+cmd-realm = Commandes de gestion du royaume.
+cmd-realm-shutdown = Commandes d'arrêt du royaume.
+cmd-realm-shutdown-start = Programme l'arrêt du royaume.
+cmd-realm-shutdown-start-time = Délai avant l'arrêt (format : jj:hh:mm:ss)
+cmd-realm-shutdown-cancel = Annule l'arrêt programmé du royaume.
+
+## Messages des commandes
+
+account-exists = Un compte avec cette adresse existe déjà.
+account-created = Compte { $email } créé.
+account-deleted = Compte { $email } supprimé.
+account-not-found = Aucun compte avec l'adresse { $email }.
+realm-shutdown-pending = Un arrêt du royaume est déjà programmé.
+realm-shutdown-none = Aucun arrêt du royaume n'est programmé.
+realm-shutdown-started = Le royaume s'arrêtera dans { $time }.
+realm-shutdown-cancelled = L'arrêt du royaume est annulé.

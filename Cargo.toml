@@ -21,6 +21,9 @@ starcore-testkit = { path = "crates/starcore-testkit" }
 starcore-macros = { path = "crates/starcore-macros" }
 starcore-data = { path = "crates/starcore-data" }
 starcore-world = { path = "crates/starcore-world" }
+starcore-locale = { path = "crates/starcore-locale" }
+starcore-command = { path = "crates/starcore-command" }
+starcore-soap = { path = "crates/starcore-soap" }
 
 # third party
 anyhow = "1.0"
@@ -44,6 +47,9 @@ thiserror = "2.0"
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal"] }
 tokio-util = { version = "0.7", features = ["codec", "rt"] }
 futures = "0.3"
+fluent-bundle = "0.16"
+fluent-syntax = "0.12"
+unic-langid = "0.9"
 toml = "1.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

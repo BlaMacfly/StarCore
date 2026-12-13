@@ -70,44 +70,6 @@ impl AuthDatabase {
         Ok(schema::check(&self.pool, schema::AUTH_MIGRATION).await?)
     }
 
-    /// Creates an account the way NexusForever's `account create` command does: `account` row with salt and verifier
-    /// (see `starcore_crypto::srp6::generate_salt_and_verifier`) and one `account_role` row. Returns the new id.
-    ///
-    /// The email must already be normalised (lower case); its uniqueness is checked here, since the schema has no
-    /// unique index on it.
-    pub async fn create_account(&self, email: &str, salt: &str, verifier: &str, role: u32) -> Result<u32, DbError> {
-        let mut tx = self.pool.begin().await?;
-        let existing: Option<(u32,)> = sqlx::query_as("SELECT id FROM account WHERE email = ? LIMIT 1")
-            .bind(email)
-            .fetch_optional(&mut *tx)
-            .await?;
-        if existing.is_some() {
-            return Err(DbError::Integrity(format!("an account with the email {email} already exists")));
-        }
-        let result = sqlx::query("INSERT INTO account (email, s, v) VALUES (?, ?, ?)")
-            .bind(email)
-            .bind(salt)
-            .bind(verifier)
-            .execute(&mut *tx)
-            .await?;
-        let id =
-            u32::try_from(result.last_insert_id()).map_err(|_| DbError::Integrity("account id out of range".into()))?;
-        sqlx::query("INSERT INTO account_role (id, roleId) VALUES (?, ?)")
-            .bind(id)
-            .bind(role)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        Ok(id)
-    }
-
-    /// Deletes the account with this email (its child rows go with it, by foreign key cascade). Returns whether an
-    /// account was deleted.
-    pub async fn delete_account(&self, email: &str) -> Result<bool, DbError> {
-        let result = sqlx::query("DELETE FROM account WHERE email = ?").bind(email).execute(&self.pool).await?;
-        Ok(result.rows_affected() > 0)
-    }
-
     /// All accounts with their roles, by id.
     pub async fn list_accounts(&self) -> Result<Vec<AccountSummary>, DbError> {
         let accounts: Vec<(u32, String, Option<NaiveDateTime>)> =
@@ -123,6 +85,31 @@ impl AuthDatabase {
                 roles: roles.iter().filter(|(account, _)| *account == id).map(|(_, role)| *role).collect(),
             })
             .collect())
+    }
+}
+
+impl AuthDatabase {
+    /// The roles with these (id, flags), with their `role_permission` lists.
+    async fn role_definitions(&self, roles: Vec<(u32, u32)>) -> Result<Vec<RoleDefinition>, DbError> {
+        let mut definitions = Vec::with_capacity(roles.len());
+        for (id, flags) in roles {
+            let permissions: Vec<(u32,)> = sqlx::query_as("SELECT permissionId FROM role_permission WHERE id = ?")
+                .bind(id)
+                .fetch_all(&self.pool)
+                .await?;
+            definitions.push(RoleDefinition {
+                id,
+                flags,
+                permissions: permissions.into_iter().map(|(p,)| p).collect(),
+            });
+        }
+        Ok(definitions)
+    }
+
+    /// The `permission` table.
+    async fn known_permissions(&self) -> Result<BTreeSet<u32>, DbError> {
+        let known: Vec<(u32,)> = sqlx::query_as("SELECT id FROM permission").fetch_all(&self.pool).await?;
+        Ok(known.into_iter().map(|(p,)| p).collect())
     }
 }
 
@@ -234,27 +221,20 @@ impl AuthStore for AuthDatabase {
                 .fetch_all(&self.pool)
                 .await?;
         }
-        let mut roles = Vec::with_capacity(role_ids.len());
-        for (id, flags) in role_ids {
-            let permissions: Vec<(u32,)> = sqlx::query_as("SELECT permissionId FROM role_permission WHERE id = ?")
-                .bind(id)
-                .fetch_all(&self.pool)
-                .await?;
-            roles.push(RoleDefinition { id, flags, permissions: permissions.into_iter().map(|(p,)| p).collect() });
-        }
+        let roles = self.role_definitions(role_ids).await?;
         let own: Vec<(u32,)> = sqlx::query_as("SELECT permissionId FROM account_permission WHERE id = ?")
             .bind(account_id)
             .fetch_all(&self.pool)
             .await?;
-        let known: Vec<(u32,)> = sqlx::query_as("SELECT id FROM permission").fetch_all(&self.pool).await?;
-        let known: BTreeSet<u32> = known.into_iter().map(|(p,)| p).collect();
         let own: Vec<u32> = own.into_iter().map(|(p,)| p).collect();
+        let known = self.known_permissions().await?;
 
         Ok(AccountData {
             currencies,
             entitlements,
             generic_unlocks: generic_unlocks.into_iter().map(|(e,)| e).collect(),
             permissions: effective_permissions(&roles, &own, &known),
+            roles: roles.iter().map(|r| r.id).collect(),
         })
     }
 
@@ -269,6 +249,44 @@ impl AuthStore for AuthDatabase {
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected() == 1)
+    }
+
+    async fn create_account(&self, email: &str, salt: &str, verifier: &str, role: u32) -> Result<Option<u32>, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let existing: Option<(u32,)> = sqlx::query_as("SELECT id FROM account WHERE email = ? LIMIT 1")
+            .bind(email)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if existing.is_some() {
+            return Ok(None);
+        }
+        let result = sqlx::query("INSERT INTO account (email, s, v) VALUES (?, ?, ?)")
+            .bind(email)
+            .bind(salt)
+            .bind(verifier)
+            .execute(&mut *tx)
+            .await?;
+        let id =
+            u32::try_from(result.last_insert_id()).map_err(|_| DbError::Integrity("account id out of range".into()))?;
+        sqlx::query("INSERT INTO account_role (id, roleId) VALUES (?, ?)")
+            .bind(id)
+            .bind(role)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(Some(id))
+    }
+
+    async fn delete_account(&self, email: &str) -> Result<bool, DbError> {
+        let result = sqlx::query("DELETE FROM account WHERE email = ?").bind(email).execute(&self.pool).await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn role_permissions(&self, role: u32) -> Result<BTreeSet<u32>, DbError> {
+        let row: Vec<(u32, u32)> =
+            sqlx::query_as("SELECT id, flags FROM role WHERE id = ?").bind(role).fetch_all(&self.pool).await?;
+        let roles = self.role_definitions(row).await?;
+        Ok(effective_permissions(&roles, &[], &self.known_permissions().await?))
     }
 }
 

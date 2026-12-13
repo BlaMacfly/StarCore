@@ -1,0 +1,23 @@
+[package]
+name = "starcore-command"
+description = "Server commands (NexusForever's command system): RBAC permissions, parameters, help, translated output"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+starcore-crypto.workspace = true
+starcore-database.workspace = true
+starcore-locale.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true
