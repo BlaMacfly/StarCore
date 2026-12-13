@@ -69,6 +69,18 @@ impl Field for f64 {
     }
 }
 
+/// The elements alone, each with the requested width (the derive macros expand arrays the same way; this impl serves
+/// hand-written and generic code).
+impl<T: Field, const N: usize> Field for [T; N] {
+    fn write_field(&self, w: &mut BitWriter, bits: Option<u32>) {
+        self.iter().for_each(|value| value.write_field(w, bits));
+    }
+    fn read_field(r: &mut BitReader<'_>, bits: Option<u32>) -> Result<Self, ReadError> {
+        let values = (0..N).map(|_| T::read_field(r, bits)).collect::<Result<Vec<T>, _>>()?;
+        values.try_into().map_err(|_| ReadError::InvalidValue("array length"))
+    }
+}
+
 /// A GUID: its 16 bytes.
 impl Field for crate::Guid {
     fn write_field(&self, w: &mut BitWriter, _bits: Option<u32>) {

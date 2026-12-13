@@ -15,6 +15,11 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- NexusForever's world server runs on ASP.NET Core's shared framework (dependency injection for chat formats). -->
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Reference Include="NexusForever.Cryptography"><HintPath>$(NexusForeverBin)\AuthServer\NexusForever.Cryptography.dll</HintPath></Reference>
     <Reference Include="NexusForever.Shared"><HintPath>$(NexusForeverBin)\AuthServer\NexusForever.Shared.dll</HintPath></Reference>
     <Reference Include="NexusForever.Network"><HintPath>$(NexusForeverBin)\AuthServer\NexusForever.Network.dll</HintPath></Reference>

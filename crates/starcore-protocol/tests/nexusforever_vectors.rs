@@ -380,3 +380,547 @@ fn world_character_messages() {
     assert_eq!(payload(&select_fail), bytes(&world["character_select_fail"]));
     assert_eq!(read_back::<ServerCharacterSelectFail>(&payload(&select_fail)), select_fail);
 }
+
+/// Checks a server message's bytes, then reads them back with the test client's reader.
+fn check<M>(vectors: &Value, key: &str, message: M)
+where
+    M: ServerMessage + message::ServerMessageRead + PartialEq + std::fmt::Debug,
+{
+    check_written(vectors, key, &message);
+    assert_eq!(read_back::<M>(&payload(&message)), message, "{key}: read back");
+}
+
+/// Checks a server message's bytes only (for messages NexusForever reads differently from how it writes them).
+fn check_written<M: ServerMessage>(vectors: &Value, key: &str, message: &M) {
+    assert_eq!(payload(message), bytes(&vectors[key]), "{key}");
+}
+
+#[test]
+fn world_entry_messages() {
+    use starcore_protocol::messages::entity::*;
+    use starcore_protocol::messages::player::*;
+    use starcore_protocol::messages::world::{AccountCurrency, Identity};
+    let v = vectors();
+    let e = &v["world_entry"];
+
+    check(
+        e,
+        "change_world",
+        ServerChangeWorld { world_id: 870, position: [1.5, -2.25, 300.125], yaw: 0.5, pitch: -0.25 },
+    );
+    check(e, "character_flags", ServerCharacterFlagsUpdated { flags: 0x0001_0002 });
+    check(e, "time_of_day", ServerTimeOfDay { time_of_day: 3600, season: 2, length_of_day: 12600 });
+    check(
+        e,
+        "path_initialise",
+        ServerPathInitialise {
+            active_path: 2,
+            path_progress: [1, 2, 3, 4],
+            unlocked_mask: 5,
+            time_since_last_activate_in_days: -1.5,
+        },
+    );
+    check(
+        e,
+        "housing_basics",
+        ServerHousingBasics { residence_id: 0x0102_0304_0506_0708, neighbourhood_id: 9, privacy_level: 2 },
+    );
+    check(e, "housing_neighbours", ServerHousingNeighbours::default());
+    check(
+        e,
+        "instance_settings",
+        ServerInstanceSettings { difficulty: 1, prime_level: 3, flags: 5, client_entity_send_update_interval: 125 },
+    );
+    check(e, "movement_control", ServerMovementControl { ticket: 1, immediate: true, unit_id: 0x1234 });
+    check(e, "costume_list", ServerCostumeList::default());
+    check(e, "costume_item_list", ServerCostumeItemList { item2_ids: vec![5, 0x20000] });
+
+    let item = InventoryItem {
+        item: Item {
+            guid: 0x0807_0605_0403_0201,
+            maker_character_id: 17,
+            item2_id: 23456,
+            location: ItemLocation { location: 1, bag_index: 3 },
+            stack_count: 2,
+            charges: 1,
+            glyph_data: 1 | 2 << 3,
+            threshold_data: 3 | 4 << 4,
+            durability: 0.75,
+            dye_data: 0x11,
+            flags: 3,
+            return_time_remaining: 4,
+            expire_time_remaining: 5,
+            update_time_offset: 6,
+            sell_price_primary: PriceInfo { cost_type: 1, amount: 50, value: 2 },
+            microchips: vec![7],
+            glyphs: vec![8, 9],
+            trading_partners: vec![Identity { realm_id: 1, id: 2 }],
+            world_requirements: 10 | 3 << 16,
+            ..Default::default()
+        },
+        reason: 0x31,
+    };
+    let mut money = [0; 16];
+    (money[0], money[15]) = (100, 7);
+    let mut materials = vec![0; 512];
+    (materials[0], materials[511]) = (3, 4);
+    check(
+        e,
+        "player_create",
+        ServerPlayerCreate {
+            inventory: vec![item.clone()],
+            money,
+            xp: 1234,
+            rest_bonus_xp: 55,
+            item_proficiencies: 0x401,
+            spec_index: 1,
+            bonus_power: 2,
+            unknown_a0: 3,
+            faction: PlayerFaction {
+                faction_id: 166,
+                reputations: vec![FactionReputation { faction_id: 167, value: 1.5 }],
+            },
+            pets: vec![Pet { guid: 4, summoning_spell: 5, valid_stances: 6, stance: 7 }],
+            input_key_set: 1,
+            unknown_bc: 8,
+            active_costume_index: -1,
+            unknown_c4: 9,
+            unknown_c8: 10,
+            known_dyes: vec![11, 12],
+            tradeskill_materials: Fixed(materials),
+            gear_score: 1.25,
+            is_pvp_server: true,
+            matching_eligibility_flag_mask: 13,
+            character_entitlements: vec![CharacterEntitlement { entitlement: 14, count: 15 }],
+            ..Default::default()
+        },
+    );
+    check(
+        e,
+        "titles",
+        ServerTitles { titles: vec![Title { title_id: 77, revoked: false, in_schedule: true, time_remaining: 99 }] },
+    );
+    check(e, "item_add", ServerItemAdd { item });
+    check(
+        e,
+        "abilities",
+        ServerAbilityBook {
+            spells: vec![
+                AbilitySpell { spell4_base_id: 23148, tier_index_achieved: 1, spec_index: 0 },
+                AbilitySpell { spell4_base_id: 1234, tier_index_achieved: 2, spec_index: 3 },
+            ],
+        },
+    );
+    check(e, "ability_points", ServerAbilityPoints { ability_points: 42, total_ability_points: 42 });
+    check(
+        e,
+        "action_set",
+        ServerActionSet {
+            spec_index: 0,
+            unlocked: 1,
+            result: 1,
+            actions: vec![
+                ActionSetAction {
+                    shortcut_type: 4,
+                    location: ItemLocation { location: 300, bag_index: 0 },
+                    object_id: 23148,
+                },
+                ActionSetAction {
+                    shortcut_type: 0,
+                    location: ItemLocation { location: 300, bag_index: 1 },
+                    object_id: 0,
+                },
+            ],
+        },
+    );
+    check(e, "amp_list", ServerAmpList { spec_index: 2, amps: vec![3, 4] });
+    check(e, "cooldown_list", ServerCooldownList::default());
+    let mut flair = vec![0; 64];
+    (flair[0], flair[1]) = (0x80, 0x40);
+    check(
+        e,
+        "pet_customisation_list",
+        ServerPetCustomisationList { unlocked_flair: Fixed(flair), ..Default::default() },
+    );
+    check(e, "datacube_update_list", ServerDatacubeUpdateList::default());
+    check(e, "mail_available", ServerMailAvailable { new_mail: true, ..Default::default() });
+    // One byte more than announced (NexusForever's sizing).
+    check_written(
+        e,
+        "zone_map",
+        &ServerZoneMap { zone_map_id: 5, bits: ZoneMapBits { size: 18, bytes: vec![2, 0, 0] } },
+    );
+    check(
+        e,
+        "account_currency_grant",
+        ServerAccountCurrencyGrant {
+            currency: AccountCurrency { currency_type: 6, amount: 7 },
+            new_amount: 8,
+            signature_bonus_amount: 9,
+            essence_bonus_amount: 10,
+        },
+    );
+    check(e, "quest_init", ServerQuestInit { daily_random_seed: 0x1122_3344_5566_7788, ..Default::default() });
+    check(e, "achievement_init", ServerAchievementInit::default());
+    check(
+        e,
+        "premium_rewards",
+        ServerPremiumRewards {
+            properties: vec![
+                RewardProperty {
+                    id: 3,
+                    data: 4,
+                    modifier: RewardModifier::Discrete(5),
+                    owner_multipliers: vec![RewardOwnerMultiplier {
+                        owner_type: 1,
+                        owner_id: 2,
+                        modifier: RewardModifier::MultiplicativeScalar(1.5),
+                    }],
+                },
+                RewardProperty {
+                    id: 6,
+                    data: 0,
+                    modifier: RewardModifier::AdditiveScalar(0.25),
+                    owner_multipliers: vec![],
+                },
+            ],
+        },
+    );
+    check(e, "resurrection_state", ServerResurrectionState { forbidden: true, rez_type: 1 });
+    check(e, "stance_changed", ServerStanceChanged { innate_index: 2 });
+    check(
+        e,
+        "phase_visibility",
+        ServerPhaseVisibilityWorldLocation { phases_that_perceive_me: 1, phases_i_perceive: 1 },
+    );
+    check(e, "guild_init", ServerGuildInit { show_nameplate_index: 3, ..Default::default() });
+    check(
+        e,
+        "matching_queue_status",
+        ServerMatchingQueueStatus { status: 1, joined_match_type: 3, ready_match_type: 4, queues_joined: [4, 0] },
+    );
+    check(e, "player_entered_world", ServerPlayerEnteredWorld);
+    let entered: ClientEnteredWorld = client_payload(&bytes(&e["client_entered_world"]));
+    assert_eq!(entered, ClientEnteredWorld { world_zone_id: 1234 });
+    let mut currencies = [0; 15];
+    currencies[0] = 3;
+    let mut account_currencies = [0; 19];
+    account_currencies[18] = 4;
+    check(
+        e,
+        "logout_update",
+        ServerLogoutUpdate {
+            time_till_logout: 30000,
+            cancel_camp: false,
+            signature_bonus_xp: 1,
+            signature_bonus_elder_points: 2,
+            signature_bonus_currencies: currencies,
+            signature_bonus_account_currencies: account_currencies,
+        },
+    );
+    check(e, "logout", ServerLogout { requested: true, reason: 19 });
+    let logout: ClientLogoutRequest = client_payload(&bytes(&e["client_logout_request"]));
+    assert!(logout.initiated);
+    check(e, "entity_destroy", ServerEntityDestroy { guid: 77, unknown0: true });
+    check(e, "player_changed", ServerPlayerChanged { guid: 77, unknown1: 1 });
+    check(e, "set_unit_path_type", ServerSetUnitPathType { unit_id: 77, path: 3 });
+}
+
+#[test]
+fn entity_messages() {
+    use EntityCommand::*;
+    use starcore_protocol::messages::entity::*;
+    use starcore_protocol::messages::world::ItemVisual;
+    let v = vectors();
+    let e = &v["world_entry"];
+
+    check(
+        e,
+        "entity_create",
+        ServerEntityCreate {
+            guid: 77,
+            model: EntityModel::Player(PlayerEntityModel {
+                id: 0x0102_0304_0506_0708,
+                realm_id: 1,
+                name: "Étoile".into(),
+                race: 1,
+                class: 2,
+                sex: 1,
+                bones: vec![0.5, -1.0],
+                title: 5,
+                ..Default::default()
+            }),
+            create_flags: 0,
+            stats: vec![
+                StatValue { stat: 0, value: StatData::Integer(800) },
+                StatValue { stat: 12, value: StatData::Data(5, 6) },
+                StatValue { stat: 20, value: StatData::Float(1.5) },
+            ],
+            time: 0x1000,
+            commands: vec![
+                SetPlatform { unit_id: 0 },
+                SetPosition { position: [1.0, 2.0, 3.0], blend: false },
+                SetVelocityDefaults { blend: false },
+                SetMoveDefaults { blend: false },
+                SetRotation { rotation: [0.5, 0.0, 0.0], blend: false },
+                SetScale { scale: PackedF32(1.0), blend: false },
+                SetStateDefault { strafe: false },
+                SetModeDefault { unused: false },
+            ],
+            properties: vec![PropertyValue { property: 0, base_value: 1.5, value: 2.5 }],
+            visible_items: vec![ItemVisual { slot: 1, display_id: 2, colour_set_id: 3, dye_data: 4 }],
+            faction1: 166,
+            faction2: 167,
+            unit_tag_owner: 5,
+            group_tag_owner: 6,
+            unknown_a8: Tagged::Value(UnknownA8 { value: 0x1FFFF }),
+            world_placement: Tagged::Flag(true),
+            unknown_c8: Tagged::Empty(3),
+            mini_map_marker: 7,
+            display_info: 8,
+            outfit_info: 9,
+            ..Default::default()
+        },
+    );
+
+    // What a client sends, read as NexusForever reads it…
+    let data = bytes(&e["client_entity_command"]);
+    let mut r = BitReader::new(&data);
+    let client = <ClientEntityCommand as message::ClientMessage>::read(&mut r).unwrap();
+    assert!(r.bytes_remaining() <= 1, "payload not fully read");
+    let expected = vec![
+        SetTime { time: 1234 },
+        SetPosition { position: [10.5, 20.25, -30.0], blend: true },
+        SetVelocity { velocity: PackedVector3([1.0, 0.5, -2.0]), blend: false },
+        SetMove { movement: PackedVector3([0.0, 0.0, 1.0]), blend: false },
+        SetRotation { rotation: [0.5, 0.0, 0.0], blend: true },
+        SetState { state: 0x41 },
+        SetMode { mode: 2 },
+        SetPlatform { unit_id: 0 },
+        SetPositionMultiSpline(PositionMultiSpline {
+            spline_ids: vec![77],
+            speed: 2.0,
+            position: 7.0,
+            takeoff_height: 8.0,
+            landing_height: 9.0,
+            formation: PackedVector3([1.0; 3]),
+            spline_mode: 3,
+            offset: 10,
+            flags: 11,
+            blend: true,
+            is_continuing: false,
+        }),
+        SetPositionProjectile(PositionProjectile {
+            position: [1.0, 2.0, 3.0],
+            rotation: [4.0, 5.0, 6.0],
+            flight_time: 12,
+            gravity: 13.0,
+            offset: 14,
+            blend: true,
+        }),
+        SetRotationSpline(RotationSpline {
+            spline_id: 15,
+            speed: 16,
+            position: 17.0,
+            spline_mode: 5,
+            offset: 18,
+            blend: false,
+            adjust_speed_to_length: true,
+        }),
+        SetRotationMultiSpline(RotationMultiSpline {
+            spline_ids: vec![19, 20],
+            speed: 0.5,
+            position: 21.0,
+            takeoff_height: 22.0,
+            landing_height: 23.0,
+            spline_mode: 6,
+            offset: 24,
+            flags: 25,
+            blend: true,
+        }),
+        SetPositionKeys(PositionKeys {
+            keys: Keys { times: vec![26], values: vec![[7.0, 8.0, 9.0]] },
+            spline_type: 1,
+            offset: 27,
+            blend: false,
+        }),
+        SetScaleKeys(ScaleKeys {
+            keys: Keys { times: vec![28, 29], values: vec![PackedF32(1.0), PackedF32(2.0)] },
+            spline_type: 2,
+            offset: 30,
+            blend: true,
+        }),
+        SetModeKeys(FlagKeys { keys: Keys { times: vec![31], values: vec![1] }, offset: 32 }),
+    ];
+    assert_eq!(client, ClientEntityCommand { time: 99, commands: ClientCommands(expected) });
+    // …and relayed as NexusForever writes it.
+    let relayed = ServerEntityCommand {
+        guid: 77,
+        time: 99,
+        time_reset: true,
+        server_controlled: false,
+        commands: client.commands.0,
+    };
+    check_written(e, "entity_command_relayed", &relayed);
+
+    check(
+        e,
+        "entity_command_server",
+        ServerEntityCommand {
+            guid: 78,
+            time: 100,
+            time_reset: false,
+            server_controlled: true,
+            commands: vec![
+                SetPositionPath(PositionPath {
+                    positions: vec![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]],
+                    speed: 2.0,
+                    spline_type: 1,
+                    spline_mode: 2,
+                    offset: 3,
+                    blend: true,
+                }),
+                SetPositionSpline(PositionSpline {
+                    spline_id: 4,
+                    speed: 5.5,
+                    position: 6.25,
+                    formation: PackedVector3([1.0, 0.0, -1.0]),
+                    spline_mode: 3,
+                    offset: 7,
+                    blend: true,
+                    is_continuing: false,
+                    adjust_speed_to_length: true,
+                }),
+                SetVelocityKeys(VectorKeys {
+                    keys: Keys { times: vec![1, 2], values: vec![PackedVector3([1.0; 3]), PackedVector3([2.0; 3])] },
+                    spline_type: 1,
+                    offset: 8,
+                    blend: false,
+                }),
+                SetVelocityDefaults { blend: true },
+                SetMoveKeys(VectorKeys {
+                    keys: Keys { times: vec![3], values: vec![PackedVector3([0.0, 0.0, 1.0])] },
+                    spline_type: 2,
+                    offset: 9,
+                    blend: true,
+                }),
+                SetMoveDefaults { blend: false },
+                SetRotationKeys(PositionKeys {
+                    keys: Keys { times: vec![4], values: vec![[0.5, 0.0, 0.0]] },
+                    spline_type: 3,
+                    offset: 10,
+                    blend: false,
+                }),
+                SetRotationFaceUnit { unit_id: 11, blend: true },
+                SetRotationFacePosition { position: [12.0, 13.0, 14.0], blend: false },
+                SetRotationSpin(RotationSpin {
+                    rotation: [0.0, 1.0, 0.0],
+                    flight_time: 15,
+                    spin: 0.5,
+                    offset: 16,
+                    blend: true,
+                }),
+                SetRotationDefaults { blend: true },
+                SetScale { scale: PackedF32(1.5), blend: false },
+                SetStateKeys(FlagKeys { keys: Keys { times: vec![17, 18], values: vec![1, 0x40] }, offset: 19 }),
+                SetStateDefault { strafe: true },
+                SetModeDefault { unused: false },
+            ],
+        },
+    );
+}
+
+#[test]
+fn chat_messages() {
+    use ChatFormatModel::*;
+    use starcore_protocol::messages::chat::*;
+    let v = vectors();
+    let e = &v["world_entry"];
+    let say = Channel { channel_type: 4, chat_id: 0 };
+
+    // Read as NexusForever reads it (the seeds are 14 bits there, 32 when written).
+    let data = bytes(&e["client_chat"]);
+    let mut r = BitReader::new(&data);
+    let chat = <ClientChat as message::ClientMessage>::read(&mut r).unwrap();
+    assert!(r.bytes_remaining() <= 1, "payload not fully read");
+    let format = |start_index, stop_index, model| ChatFormat { start_index, stop_index, model };
+    assert_eq!(
+        chat,
+        ClientChat {
+            channel: say,
+            message: "Bonjour à tous".into(),
+            formats: vec![
+                format(0, 3, Alien { random_text_seed: 0x1234 }),
+                format(4, 7, NavPoint { map_zone_id: 7, x: 1.5, y: -2.0 }),
+                format(
+                    8,
+                    9,
+                    ItemFull(starcore_protocol::messages::chat::ItemFull {
+                        item_guid: 9,
+                        item2_id: 100,
+                        maker_character_id: 10,
+                        circuit_data: 11,
+                        rune_data: 12,
+                        threshold_data: 13,
+                        unknown1: 14,
+                        world_requirements: 15,
+                        unknown2: 16,
+                        world_requirement_item2_id: 17,
+                        charge_amounts: vec![0.5],
+                        rune_slot_item2_ids: vec![18, 19],
+                    }),
+                ),
+            ],
+            chat_message_id: 12,
+        }
+    );
+
+    let item = |item_guid, item2_id, charge_amounts, rune_slot_item2_ids| starcore_protocol::messages::chat::ItemFull {
+        item_guid,
+        item2_id,
+        charge_amounts,
+        rune_slot_item2_ids,
+        ..Default::default()
+    };
+    check_written(
+        e,
+        "chat",
+        &ServerChat {
+            channel: say,
+            gm: true,
+            from_name: "Étoile".into(),
+            text: "Salut".into(),
+            formats: vec![
+                format(0, 1, Format0 { unknown: true }),
+                format(1, 2, Alien { random_text_seed: 0x12345 }),
+                format(2, 3, Roleplay { unknown: false }),
+                format(3, 4, Format3 { unknown: true }),
+                format(4, 5, ItemId { item2_id: 12345 }),
+                format(5, 6, QuestId { quest2_id: 6789 }),
+                format(6, 7, ArchiveArticle { archive_article_id: 321 }),
+                format(7, 8, Profanity { random_text_seed: 0xABCDE }),
+                format(8, 9, ItemFull(item(1, 2, vec![0.5], vec![3, 4]))),
+                format(9, 10, ItemGuid { item_guid: 0x1122_3344_5566_7788 }),
+                format(10, 11, NavPoint { map_zone_id: 7, x: 1.5, y: -2.0 }),
+                format(11, 12, Loot { loot_unit_id: 99 }),
+            ],
+            unit_id: 77,
+            premium_tier: 1,
+            ..Default::default()
+        },
+    );
+    check(
+        e,
+        "chat_accept",
+        ServerChatAccept {
+            chat_message_id: 12,
+            gm: false,
+            formats: vec![item(5, 6, vec![], vec![])],
+            sender_name: "Étoile".into(),
+            realm_name: "StarCore".into(),
+            unit_id: 77,
+            premium_tier: 1,
+        },
+    );
+    check(e, "chat_result", ServerChatResult { channel: say, chat_result: 17, chat_message_id: 12 });
+}

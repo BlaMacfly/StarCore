@@ -20,6 +20,12 @@ using NetMessage = NexusForever.Network.Message.Model.Shared.Message;
 using W = NexusForever.Network.World.Message.Model;
 using WStatic = NexusForever.Network.World.Message.Static;
 using GS = NexusForever.Game.Static;
+using Microsoft.Extensions.DependencyInjection;
+using NexusForever.Network.World.Chat;
+using WE = NexusForever.Network.World.Entity;
+using WEC = NexusForever.Network.World.Entity.Command;
+using WChat = NexusForever.Network.World.Chat.Model;
+using EC = NexusForever.Game.Static.Entity.Movement.Command.EntityCommand;
 
 static string Hex(byte[] b) => Convert.ToHexString(b);
 static byte[] Pattern(int length, int mul, int add) => Enumerable.Range(0, length).Select(i => (byte)((i * mul + add) & 0xFF)).ToArray();
@@ -559,6 +565,371 @@ string StsReply(uint statusCode, string status, StsWritable message, uint sequen
         }.Write)),
         ["character_select_fail"] = Hex(Bits(new W.Pregame.ServerCharacterSelectFail { Result = WStatic.CharacterSelectResult.Failed }.Write)),
     };
+}
+
+// ---------------------------------------------------------------- world server: entering the world, movement, chat
+{
+    T ReadClient<T>(byte[] data) where T : IReadable, new()
+    {
+        var message = new T();
+        using var reader = new GamePacketReader(new MemoryStream(data));
+        message.Read(reader);
+        return message;
+    }
+    WE.NetworkEntityCommand Command(EC id, WE.IEntityCommandModel model) => new() { Command = id, Model = model };
+    var v = (float x, float y, float z) => new Vector3(x, y, z);
+
+    // ---- items
+    var item = new W.Item.Item
+    {
+        ItemGuid = 0x0807060504030201ul,
+        MakerCharacterId = 17,
+        Item2Id = 23456,
+        LocationData = new W.Item.ItemLocation { Location = (GS.Entity.InventoryLocation)1, BagIndex = 3 },
+        StackCount = 2,
+        Charges = 1,
+        GlyphData = new W.Item.RuneSlots { Unknown1 = 1, Unknown2 = 2 },
+        ThresholdData = new W.Item.ItemThresholds { Unknown1 = 3, Unknown2 = 4 },
+        Durability = 0.75f,
+        DyeData = 0x11,
+        Flags = (GS.Item.ItemFlags)3,
+        ReturnTimeRemaining = 4,
+        ExpireTimeRemaining = 5,
+        UpdateTimeOffset = 6,
+        SellPricePrimary = new W.Item.Item.PriceInfo { CostType = 1, Amount = 50, Value = 2 },
+        WorldRequirements = new W.Item.WorldRequirements { ItemLevel = 10, Unknown = 3 },
+    };
+    item.Microchips.Add(7);
+    item.Glyphs.Add(8);
+    item.Glyphs.Add(9);
+    item.TimeLimitedTradingPartnerIdentities.Add(new W.Shared.Identity { RealmId = 1, Id = 2 });
+    var inventoryItem = new W.Item.InventoryItem { Item = item, Reason = (WStatic.ItemUpdateReason)0x31 };
+
+    var playerCreate = new W.ServerPlayerCreate
+    {
+        Xp = 1234,
+        RestBonusXp = 55,
+        ItemProficiencies = (GS.Entity.ItemProficiency)0x401,
+        SpecIndex = 1,
+        BonusPower = 2,
+        UnknownA0 = 3,
+        FactionData = new W.ServerPlayerCreate.Faction
+        {
+            FactionId = (GS.Reputation.Faction)166,
+            FactionReputations = { new() { FactionId = (GS.Reputation.Faction)167, Value = 1.5f } },
+        },
+        InputKeySet = 1,
+        UnknownBC = 8,
+        ActiveCostumeIndex = -1,
+        UnknownC4 = 9,
+        UnknownC8 = 10,
+        GearScore = 1.25f,
+        IsPvpServer = true,
+        MatchingEligibilityFlagMask = 13,
+        CharacterEntitlements = { new() { Entitlement = (GS.Entity.EntitlementType)14, Count = 15 } },
+    };
+    playerCreate.Inventory.Add(inventoryItem);
+    playerCreate.Money[0] = 100;
+    playerCreate.Money[15] = 7;
+    playerCreate.Pets.Add(new W.ServerPlayerCreate.Pet { Guid = 4, SummoningSpell = 5, ValidStances = 6, Stance = 7 });
+    playerCreate.KnownDyes.Add(11);
+    playerCreate.KnownDyes.Add(12);
+    playerCreate.TradeskillMaterials[0] = 3;
+    playerCreate.TradeskillMaterials[511] = 4;
+
+    // ---- entity creation
+    var playerModel = new WE.Model.PlayerEntityModel
+    {
+        Id = 0x0102030405060708ul,
+        RealmId = 1,
+        Name = "Étoile",
+        Race = (GS.Entity.Race)1,
+        Class = (GS.Entity.Class)2,
+        Sex = (GS.Entity.Sex)1,
+        Bones = new List<float> { 0.5f, -1f },
+        Title = 5,
+    };
+    var entityCreate = new W.ServerEntityCreate
+    {
+        Guid = 77,
+        Type = GS.Entity.EntityType.Player,
+        EntityModel = playerModel,
+        Stats =
+        {
+            new W.Shared.StatValueInitial { Stat = (GS.Entity.Stat)0, Type = GS.Entity.StatType.Integer, Value = 800 },
+            new W.Shared.StatValueInitial { Stat = (GS.Entity.Stat)12, Type = GS.Entity.StatType.Data, Value = 5, Data = 6 },
+            new W.Shared.StatValueInitial { Stat = (GS.Entity.Stat)20, Type = GS.Entity.StatType.Float, Value = 1.5f },
+        },
+        Time = 0x1000,
+        Commands =
+        {
+            Command(EC.SetPlatform, new WEC.SetPlatformCommand { UnitId = 0 }),
+            Command(EC.SetPosition, new WEC.SetPositionCommand { Position = v(1, 2, 3) }),
+            Command(EC.SetVelocityDefaults, new WEC.SetVelocityDefaultsCommand()),
+            Command(EC.SetMoveDefaults, new WEC.SetMoveDefaultsCommand()),
+            Command(EC.SetRotation, new WEC.SetRotationCommand { Rotation = v(0.5f, 0, 0) }),
+            Command(EC.SetScale, new WEC.SetScaleCommand { Scale = 1f }),
+            Command(EC.SetStateDefault, new WEC.SetStateDefaultCommand()),
+            Command(EC.SetModeDefault, new WEC.SetModeDefaultCommand()),
+        },
+        Properties = { new W.Shared.PropertyValue { Property = (GS.Entity.Property)0, BaseValue = 1.5f, Value = 2.5f } },
+        VisibleItems = { new W.Shared.ItemVisual { Slot = (GS.Entity.ItemSlot)1, DisplayId = 2, ColourSetId = 3, DyeData = 4 } },
+        Faction1 = (GS.Reputation.Faction)166,
+        Faction2 = (GS.Reputation.Faction)167,
+        UnitTagOwner = 5,
+        GroupTagOwner = 6,
+        UnknownA8 = new W.ServerEntityCreate.UnknownStructureA8 { Type = 1, Unknown1 = 0x1FFFF },
+        WorldPlacementData = new W.ServerEntityCreate.WorldPlacement { Type = 0, Unknown0 = true },
+        UnknownC8 = new W.ServerEntityCreate.UnknownStructureC8 { Type = 3 },
+        MiniMapMarker = 7,
+        DisplayInfo = 8,
+        OutfitInfo = 9,
+    };
+
+    // ---- movement: the commands a client sends, in NexusForever's read order, then relayed as NexusForever does
+    // NexusForever's singletons resolve through its legacy service provider.
+    var legacyServices = new ServiceCollection();
+    legacyServices.AddSingleton<WE.EntityCommandManager>();
+    NexusForever.Shared.LegacyServiceProvider.Provider = legacyServices.BuildServiceProvider();
+    WE.EntityCommandManager.Instance.Initialise();
+    byte[] clientCommands = Bits(w =>
+    {
+        w.Write(99u);
+        w.Write(15u);
+        w.Write(0u, 5u); w.Write(1234u);
+        w.Write(2u, 5u); w.WriteVector3(v(10.5f, 20.25f, -30f)); w.Write(true);
+        w.Write(8u, 5u); w.WritePackedVector3(v(1f, 0.5f, -2f)); w.Write(false);
+        w.Write(11u, 5u); w.WritePackedVector3(v(0f, 0f, 1f)); w.Write(false);
+        w.Write(14u, 5u); w.WriteVector3(v(0.5f, 0f, 0f)); w.Write(true);
+        w.Write(24u, 5u); w.Write(0x41u);
+        w.Write(27u, 5u); w.Write(2u);
+        w.Write(1u, 5u); w.Write(0u);
+        w.Write(6u, 5u); w.Write(1u, 10u); w.Write(77u); w.WritePackedFloat(2f); w.Write(7u); w.Write(8u); w.Write(9u);
+        w.WritePackedVector3(v(1f, 1f, 1f)); w.Write(3u, 4u); w.Write(10u); w.Write(11u); w.Write(true); w.Write(false);
+        w.Write(7u, 5u); w.WriteVector3(v(1, 2, 3)); w.WriteVector3(v(4, 5, 6)); w.Write(12u); w.Write(13u); w.Write(14u); w.Write(true);
+        w.Write(16u, 5u); w.Write(15u); w.Write((ushort)16); w.Write(17u); w.Write(5u, 4u); w.Write(18u); w.Write(false); w.Write(true);
+        w.Write(17u, 5u); w.Write(2u, 10u); w.Write(19u); w.Write(20u); w.WritePackedFloat(0.5f); w.Write(21u); w.Write(22u); w.Write(23u);
+        w.Write(6u, 4u); w.Write(24u); w.Write(25u); w.Write(true);
+        w.Write(3u, 5u); w.Write(1u, 10u); w.Write(26u); w.WriteVector3(v(7, 8, 9)); w.Write(1u, 2u); w.Write(27u); w.Write(false);
+        w.Write(23u, 5u); w.Write(2u, 8u); w.Write(28u); w.Write(29u); w.WritePackedFloat(1f); w.WritePackedFloat(2f); w.Write(2u, 2u); w.Write(30u); w.Write(true);
+        w.Write(28u, 5u); w.Write(1u, 8u); w.Write(31u); w.Write(1u); w.Write(32u);
+    });
+    var clientCommandsRead = ReadClient<W.ClientEntityCommand>(clientCommands);
+    if (clientCommandsRead.Time != 99u || clientCommandsRead.Commands.Count != 15)
+        throw new Exception("ClientEntityCommand");
+    var relayed = new W.ServerEntityCommand { Guid = 77, Time = 99, TimeReset = true, Commands = clientCommandsRead.Commands.ToList() };
+    var serverOnly = new W.ServerEntityCommand
+    {
+        Guid = 78,
+        Time = 100,
+        ServerControlled = true,
+        Commands =
+        {
+            Command(EC.SetPositionPath, new WEC.SetPositionPathCommand { Positions = { v(1, 2, 3), v(4, 5, 6) }, Speed = 2f, Type = (GS.Entity.Movement.Spline.SplineType)1, Mode = (GS.Entity.Movement.Spline.SplineMode)2, Offset = 3, Blend = true }),
+            Command(EC.SetPositionSpline, new WEC.SetPositionSplineCommand { SplineId = 4, Speed = 5.5f, Position = 6.25f, FormationData = v(1, 0, -1), Mode = (GS.Entity.Movement.Spline.SplineMode)3, Offset = 7, Blend = true, IsContinuing = false, AdjustSpeedToLength = true }),
+            Command(EC.SetVelocityKeys, new WEC.SetVelocityKeysCommand { Times = { 1, 2 }, Velocities = { v(1, 1, 1), v(2, 2, 2) }, Type = 1, Offset = 8, Blend = false }),
+            Command(EC.SetVelocityDefaults, new WEC.SetVelocityDefaultsCommand { Blend = true }),
+            Command(EC.SetMoveKeys, new WEC.SetMoveKeysCommand { Times = { 3 }, Moves = { v(0, 0, 1) }, Type = 2, Offset = 9, Blend = true }),
+            Command(EC.SetMoveDefaults, new WEC.SetMoveDefaultsCommand { Blend = false }),
+            Command(EC.SetRotationKeys, new WEC.SetRotationKeysCommand { Times = { 4 }, Rotations = { v(0.5f, 0, 0) }, Type = 3, Offset = 10, Blend = false }),
+            Command(EC.SetRotationFaceUnit, new WEC.SetRotationFaceUnitCommand { UnitId = 11, Blend = true }),
+            Command(EC.SetRotationFacePosition, new WEC.SetRotationFacePositionCommand { Position = v(12, 13, 14), Blend = false }),
+            Command(EC.SetRotationSpin, new WEC.SetRotationSpinCommand { Rotation = v(0, 1, 0), FlightTime = 15, Spin = 0.5f, Offset = 16, Blend = true }),
+            Command(EC.SetRotationDefaults, new WEC.SetRotationDefaultsCommand { Blend = true }),
+            Command(EC.SetScale, new WEC.SetScaleCommand { Scale = 1.5f, Blend = false }),
+            Command(EC.SetStateKeys, new WEC.SetStateKeysCommand { Times = { 17, 18 }, States = { (GS.Entity.Movement.Command.State.StateFlags)1, (GS.Entity.Movement.Command.State.StateFlags)0x40 }, Offset = 19 }),
+            Command(EC.SetStateDefault, new WEC.SetStateDefaultCommand { Strafe = true }),
+            Command(EC.SetModeDefault, new WEC.SetModeDefaultCommand { Unused = false }),
+        },
+    };
+
+    // ---- chat
+    var chatServices = new ServiceCollection();
+    chatServices.AddNetworkWorldChat();
+    var chatProvider = chatServices.BuildServiceProvider();
+    byte[] clientChat = Bits(w =>
+    {
+        w.Write(4u, 14u); w.Write(0ul);
+        w.WriteStringWide("Bonjour à tous");
+        w.Write(3u, 5u);
+        w.Write(1u, 4u); w.Write((ushort)0); w.Write((ushort)3); w.Write(0x1234u, 14u);
+        w.Write(10u, 4u); w.Write((ushort)4); w.Write((ushort)7); w.Write(7u, 14u); w.Write(1.5f); w.Write(-2f);
+        w.Write(8u, 4u); w.Write((ushort)8); w.Write((ushort)9);
+        w.Write(9ul); w.Write(100u, 18u); w.Write(10ul); w.Write(11ul); w.Write(12u); w.Write(13ul); w.Write(14u); w.Write(15u);
+        w.Write((byte)16); w.Write(17u, 18u); w.Write(1u, 3u); w.Write(0.5f); w.Write(2u, 4u); w.Write(18u); w.Write(19u);
+        w.Write((ushort)12);
+    });
+    var clientChatRead = new W.Chat.ClientChat(chatProvider);
+    using (var reader = new GamePacketReader(new MemoryStream(clientChat)))
+        clientChatRead.Read(reader);
+    if (clientChatRead.Message != "Bonjour à tous" || clientChatRead.Formats.Count != 3 || clientChatRead.ChatMessageId != 12
+        || ((WChat.ChatFormatAlien)clientChatRead.Formats[0].Model).RandomTextSeed != 0x1234u
+        || ((WChat.ChatFormatItemFull)clientChatRead.Formats[2].Model).RuneSlotItem2Ids[1] != 19u)
+        throw new Exception("ClientChat");
+    W.Chat.ChatFormat Format(GS.Chat.ChatFormatType type, ushort start, ushort stop, IChatFormatModel model)
+        => new() { Type = type, StartIndex = start, StopIndex = stop, Model = model };
+    var serverChat = new W.Chat.ServerChat
+    {
+        Channel = new W.Chat.Channel { ChatChannelId = (GS.Chat.ChatChannelType)4 },
+        GM = true,
+        From = new W.Shared.Identity(),
+        FromName = "Étoile",
+        Text = "Salut",
+        Formats =
+        {
+            Format(GS.Chat.ChatFormatType.Format0, 0, 1, new WChat.ChatFormat0 { Unknown = true }),
+            Format(GS.Chat.ChatFormatType.Alien, 1, 2, new WChat.ChatFormatAlien { RandomTextSeed = 0x12345 }),
+            Format(GS.Chat.ChatFormatType.Roleplay, 2, 3, new WChat.ChatFormatRoleplay { Unknown = false }),
+            Format(GS.Chat.ChatFormatType.Format3, 3, 4, new WChat.ChatFormat3 { Unknown = true }),
+            Format(GS.Chat.ChatFormatType.ItemId, 4, 5, new WChat.ChatFormatItemId { Item2Id = 12345 }),
+            Format(GS.Chat.ChatFormatType.QuestId, 5, 6, new WChat.ChatFormatQuestId { Quest2Id = 6789 }),
+            Format(GS.Chat.ChatFormatType.ArchiveArticle, 6, 7, new WChat.ChatFormatArchiveArticle { ArchiveArticleId = 321 }),
+            Format(GS.Chat.ChatFormatType.Profanity, 7, 8, new WChat.ChatFormatProfanity { RandomTextSeed = 0xABCDE }),
+            Format(GS.Chat.ChatFormatType.ItemFull, 8, 9, new WChat.ChatFormatItemFull { ItemGuid = 1, Item2Id = 2, ChargeAmounts = { 0.5f }, RuneSlotItem2Ids = { 3, 4 } }),
+            Format(GS.Chat.ChatFormatType.ItemGuid, 9, 10, new WChat.ChatFormatItemGuid { ItemGuid = 0x1122334455667788ul }),
+            Format(GS.Chat.ChatFormatType.NavPoint, 10, 11, new WChat.ChatFormatNavPoint { MapZoneId = 7, X = 1.5f, Y = -2f }),
+            Format(GS.Chat.ChatFormatType.Loot, 11, 12, new WChat.ChatFormatLoot { LootUnitId = 99 }),
+        },
+        UnitId = 77,
+        PremiumTier = 1,
+    };
+    var chatAccept = new W.Chat.ServerChatAccept { ChatMessageId = 12, SenderName = "Étoile", RealmName = "StarCore", UnitId = 77 };
+    chatAccept.Formats.Add(new WChat.ChatFormatItemFull { ItemGuid = 5, Item2Id = 6 });
+
+    // ---- bit arrays
+    var flair = new NetworkBitArray(512, NetworkBitArray.BitOrder.MostSignificantBit);
+    flair.SetBit(0, true);
+    flair.SetBit(9, true);
+    var zoneBits = new NetworkBitArray(18, NetworkBitArray.BitOrder.LeastSignificantBit);
+    zoneBits.SetBit(1, true);
+    var queues = new NetworkBitArray(16, NetworkBitArray.BitOrder.LeastSignificantBit);
+    queues.SetBit(2, true);
+    var currencies = new ulong[15];
+    currencies[0] = 3;
+    var accountCurrencies = new ulong[19];
+    accountCurrencies[18] = 4;
+
+    root["world_entry"] = new JsonObject
+    {
+        ["change_world"] = Hex(Bits(new W.ServerChangeWorld { WorldId = 870, Position = new WE.Position(v(1.5f, -2.25f, 300.125f)), Yaw = 0.5f, Pitch = -0.25f }.Write)),
+        ["character_flags"] = Hex(Bits(new W.ServerCharacterFlagsUpdated { Flags = (GS.Entity.CharacterFlag)0x00010002 }.Write)),
+        ["time_of_day"] = Hex(Bits(new W.Info.ServerTimeOfDay { TimeOfDay = 3600, Season = 2, LengthOfDay = 12600 }.Write)),
+        ["path_initialise"] = Hex(Bits(new W.PlayerPath.ServerPathInitialise
+        {
+            ActivePath = (GS.PlayerPath.Path)2,
+            PathProgress = new uint[] { 1, 2, 3, 4 },
+            PathUnlockedMask = (GS.PlayerPath.PathUnlockedMask)5,
+            TimeSinceLastActivateInDays = -1.5f,
+        }.Write)),
+        ["housing_basics"] = Hex(Bits(new W.Housing.ServerHousingBasics
+        {
+            ResidenceId = 0x0102030405060708ul,
+            NeighbourhoodId = 9,
+            PrivacyLevel = (W.Housing.ServerHousingBasics.ResidencePrivacyLevelFlags)2,
+        }.Write)),
+        ["housing_neighbours"] = Hex(Bits(new W.Housing.ServerHousingNeighbours().Write)),
+        ["instance_settings"] = Hex(Bits(new W.ServerInstanceSettings
+        {
+            Difficulty = (GS.Setting.WorldDifficulty)1,
+            PrimeLevel = 3,
+            Flags = (W.ServerInstanceSettings.WorldSetting)5,
+            ClientEntitySendUpdateInterval = 125,
+        }.Write)),
+        ["movement_control"] = Hex(Bits(new W.ServerMovementControl { Ticket = 1, Immediate = true, UnitId = 0x1234 }.Write)),
+        ["costume_list"] = Hex(Bits(new W.Costume.ServerCostumeList().Write)),
+        ["costume_item_list"] = Hex(Bits(new W.Costume.ServerCostumeItemList { Item2Ids = { 5, 0x20000 } }.Write)),
+        ["player_create"] = Hex(Bits(playerCreate.Write)),
+        ["titles"] = Hex(Bits(new W.ServerTitles { Titles = { new() { TitleId = 77, InSchedule = true, TimeRemaining = 99 } } }.Write)),
+        ["item_add"] = Hex(Bits(new W.Item.ServerItemAdd { InventoryItem = inventoryItem }.Write)),
+        ["abilities"] = Hex(Bits(new W.Abilities.ServerAbilities
+        {
+            Spells = { new() { Spell4BaseId = 23148, TierIndexAchieved = 1 }, new() { Spell4BaseId = 1234, TierIndexAchieved = 2, SpecIndex = 3 } },
+        }.Write)),
+        ["ability_points"] = Hex(Bits(new W.Abilities.ServerAbilityPoints { AbilityPoints = 42, TotalAbilityPoints = 42 }.Write)),
+        ["action_set"] = Hex(Bits(new W.Abilities.ServerActionSet
+        {
+            Unlocked = 1,
+            Result = WStatic.LimitedActionSetResult.Ok,
+            Actions =
+            {
+                new() { ShortcutType = (GS.Spell.ShortcutType)4, Location = new W.Item.ItemLocation { Location = (GS.Entity.InventoryLocation)300 }, ObjectId = 23148 },
+                new() { ShortcutType = (GS.Spell.ShortcutType)0, Location = new W.Item.ItemLocation { Location = (GS.Entity.InventoryLocation)300, BagIndex = 1 } },
+            },
+        }.Write)),
+        ["amp_list"] = Hex(Bits(new W.Abilities.ServerAmpList { SpecIndex = 2, Amps = { 3, 4 } }.Write)),
+        ["cooldown_list"] = Hex(Bits(new W.Spell.ServerCooldownList().Write)),
+        ["pet_customisation_list"] = Hex(Bits(new W.Pet.ServerPetCustomisationList { UnlockedFlair = flair }.Write)),
+        ["datacube_update_list"] = Hex(Bits(new W.ServerDatacubeUpdateList().Write)),
+        ["mail_available"] = Hex(Bits(new W.Mail.ServerMailAvailable().Write)),
+        ["zone_map"] = Hex(Bits(new W.Map.ServerZoneMap { ZoneMapId = 5, Count = 18, ZoneMapBits = zoneBits }.Write)),
+        ["account_currency_grant"] = Hex(Bits(new W.AccountInventory.ServerAccountCurrencyGrant
+        {
+            AccountCurrency = new W.AccountInventory.AccountCurrency { Type = (GS.AccountInventory.AccountCurrencyType)6, Amount = 7 },
+            NewAmount = 8,
+            SignatureBonusAmount = 9,
+            EssenceBonusAmount = 10,
+        }.Write)),
+        ["quest_init"] = Hex(Bits(new W.ServerQuestInit { DailyRandomSeed = 0x1122334455667788ul }.Write)),
+        ["achievement_init"] = Hex(Bits(new W.Achievement.ServerAchievementInit().Write)),
+        ["premium_rewards"] = Hex(Bits(new W.Reward.ServerPremiumRewards
+        {
+            Properties =
+            {
+                new()
+                {
+                    RewardPropertyId = (GS.Reward.RewardPropertyType)3,
+                    Data = 4,
+                    ModifierType = GS.Reward.RewardModifierValueType.Discrete,
+                    Value = 5,
+                    OwnerMultipliers =
+                    {
+                        new() { OwnerType = (GS.Reward.RewardModifierOwner)1, OwnerId = 2, ModifierType = GS.Reward.RewardModifierValueType.MultiplicativeScalar, Value = 1.5f },
+                    },
+                },
+                new() { RewardPropertyId = (GS.Reward.RewardPropertyType)6, ModifierType = GS.Reward.RewardModifierValueType.AdditiveScalar, Value = 0.25f },
+            },
+        }.Write)),
+        ["resurrection_state"] = Hex(Bits(new W.ServerResurrectionState { Forbidden = true, RezType = (GS.Entity.ResurrectionType)1 }.Write)),
+        ["stance_changed"] = Hex(Bits(new W.Abilities.ServerStanceChanged { InnateIndex = 2 }.Write)),
+        ["phase_visibility"] = Hex(Bits(new W.ServerPhaseVisibilityWorldLocation { PhasesThatPerceiveMe = 1, PhasesIPerceive = 1 }.Write)),
+        ["guild_init"] = Hex(Bits(new W.Guild.ServerGuildInit { ShowNameplateIndex = 3 }.Write)),
+        ["matching_queue_status"] = Hex(Bits(new W.ServerMatchingQueueStatus
+        {
+            Status = (GS.Matching.MatchingQueueStatus)1,
+            JoinedMatchType = (GS.Matching.MatchType)3,
+            ReadyMatchType = (GS.Matching.MatchType)4,
+            QueuesJoined = queues,
+        }.Write)),
+        ["player_entered_world"] = Hex(Bits(new W.ServerPlayerEnteredWorld().Write)),
+        ["client_entered_world"] = Hex(Bits(w => w.Write(1234u, 15u))),
+        ["logout_update"] = Hex(Bits(new W.ServerLogoutUpdate
+        {
+            TimeTillLogout = 30000,
+            SignatureBonusData = new W.ServerLogoutUpdate.SignatureBonuses { Xp = 1, ElderPoints = 2, Currencies = currencies, AccountCurrencies = accountCurrencies },
+        }.Write)),
+        ["logout"] = Hex(Bits(new W.ServerLogout { Requested = true, Reason = (W.LogoutReason)19 }.Write)),
+        ["client_logout_request"] = Hex(Bits(w => w.Write(true))),
+        ["entity_destroy"] = Hex(Bits(new W.ServerEntityDestroy { Guid = 77, Unknown0 = true }.Write)),
+        ["player_changed"] = Hex(Bits(new W.ServerPlayerChanged { Guid = 77, Unknown1 = 1 }.Write)),
+        ["set_unit_path_type"] = Hex(Bits(new W.ServerSetUnitPathType { UnitId = 77, Path = (GS.PlayerPath.Path)3 }.Write)),
+        ["entity_create"] = Hex(Bits(entityCreate.Write)),
+        ["client_entity_command"] = Hex(clientCommands),
+        ["entity_command_relayed"] = Hex(Bits(relayed.Write)),
+        ["entity_command_server"] = Hex(Bits(serverOnly.Write)),
+        ["client_chat"] = Hex(clientChat),
+        ["chat"] = Hex(Bits(serverChat.Write)),
+        ["chat_accept"] = Hex(Bits(chatAccept.Write)),
+        ["chat_result"] = Hex(Bits(new W.Chat.ServerChatResult
+        {
+            Channel = new W.Chat.Channel { ChatChannelId = (GS.Chat.ChatChannelType)4 },
+            ChatResult = (GS.Chat.ChatResult)17,
+            ChatMessageId = 12,
+        }.Write)),
+    };
+    if (ReadClient<W.ClientEnteredWorld>(Bits(w => w.Write(1234u, 15u))).WorldZoneId != 1234)
+        throw new Exception("ClientEnteredWorld");
+    if (!ReadClient<W.ClientLogoutRequest>(Bits(w => w.Write(true))).Initiated)
+        throw new Exception("ClientLogoutRequest");
 }
 
 // ---------------------------------------------------------------- password provider (account creation)

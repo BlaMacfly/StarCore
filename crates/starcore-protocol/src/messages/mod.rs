@@ -2,6 +2,9 @@
 //! and the world server's.
 
 pub mod auth;
+pub mod chat;
+pub mod entity;
+pub mod player;
 pub mod shared;
 pub mod world;
 
