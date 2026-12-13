@@ -14,10 +14,11 @@ l'émulateur de serveur WildStar écrit en C#. Il vise le client **WildStar 1.7.
 MariaDB** de NexusForever : une installation existante (comptes, personnages) continue de fonctionner, et les deux
 serveurs peuvent se relayer sur les mêmes données.
 
-> **État : début du développement.** Les serveurs de connexion (STS et Auth) fonctionnent : ils sont vérifiés octet par
+> **État : début du développement.** Les serveurs de connexion (STS et Auth) et l'écran des personnages du serveur de
+> monde (connexion au royaume, liste des personnages, liste des royaumes) fonctionnent : ils sont vérifiés octet par
 > octet contre NexusForever et testés de bout en bout avec un client sans interface, sur un vrai MariaDB portant le
-> schéma de NexusForever. Ils n'ont pas encore été essayés avec le vrai client du jeu. StarCore ne fait pas encore
-> tourner le monde du jeu : utilisez pour cela le WorldServer de NexusForever.
+> schéma de NexusForever. Ils n'ont pas encore été essayés avec le vrai client du jeu. La création et la suppression de
+> personnages viennent ensuite ; StarCore ne fait pas encore tourner le monde du jeu lui-même.
 
 ## Objectifs
 
@@ -40,9 +41,12 @@ principale du projet).
 |---|---|
 | `crates/starcore-crypto` | SRP6 (côtés serveur et client), RC4, PacketCrypt |
 | `crates/starcore-protocol` | flux de bits, trames, opcodes, messages |
-| `crates/starcore-database` | base auth de NexusForever (sqlx), contrôle du schéma, stockage en mémoire pour les tests |
+| `crates/starcore-macros` | macros de dérivation qui génèrent l'encodage bit à bit des messages |
+| `crates/starcore-data` | lecture des tables de jeu (`.tbl`) et des tables de textes (`.bin`) du client |
+| `crates/starcore-database` | bases auth et personnages de NexusForever (sqlx), contrôle du schéma, stockages en mémoire |
 | `crates/starcore-sts` | serveur STS (port 6600) : connexion SRP6, jetons de jeu |
 | `crates/starcore-auth` | serveur Auth (port 23115) : contrôle du jeton, envoi vers un royaume |
+| `crates/starcore-world` | serveur de monde (port 24000) : connexion au royaume, écran des personnages, liste des royaumes |
 | `crates/starcore-server` | l'exécutable `starcore` : configuration, journaux, serveurs, commandes de comptes |
 | `crates/starcore-testkit` | client sans interface et MariaDB jetable pour les tests d'intégration |
 | `starcore.example.toml` | modèle de configuration |
@@ -68,28 +72,38 @@ $env:STARCORE_TEST_MARIADB_BIN = "C:\chemin\vers\mariadb\bin"
 cargo test -p starcore-testkit --test mariadb -- --include-ignored
 ```
 
+Les tests qui lisent les tables de jeu d'un vrai client ont besoin des données extraites (le dossier qui contient
+`tbl/`) :
+
+```powershell
+$env:STARCORE_TEST_DATA = "C:\chemin\vers\Data"
+cargo test -p starcore-data -p starcore-world --test client_data -- --include-ignored
+```
+
 ## Utilisation
 
-Copiez `starcore.example.toml` en `starcore.toml` et renseignez la connexion à la base auth de NexusForever (créée et
-migrée par NexusForever ; StarCore vérifie sa version de migration mais ne modifie jamais son schéma). Puis :
+Copiez `starcore.example.toml` en `starcore.toml`, renseignez les connexions aux bases auth et personnages de
+NexusForever (créées et migrées par NexusForever ; StarCore vérifie leur version de migration mais ne modifie jamais
+leur schéma) et `data_directory`, le dossier des données de jeu extraites. Puis :
 
 ```powershell
 starcore account create joueur@exemple.fr MonMotDePasse  # --role game-master|administrator
 starcore account list
-starcore check                                          # connexion à la base et version du schéma
-starcore run                                            # STS (6600) et Auth (23115) ; Ctrl+C arrête
+starcore check                                          # bases, versions du schéma, tables de jeu
+starcore run                                            # STS (6600), Auth (23115), Monde (24000) ; Ctrl+C arrête
 ```
 
 Le client se dirige vers StarCore comme vers NexusForever (`/auth=` et `/sts=` sur sa ligne de commande). Le royaume où
-il est envoyé est la première ligne de la table `server` dont le serveur de monde répond : pour l'instant le
-WorldServer de NexusForever. StarCore et les serveurs STS et Auth de NexusForever ne peuvent pas écouter sur les mêmes
-ports en même temps : arrêtez ces derniers, ou désactivez l'un des serveurs de StarCore (`enabled = false`).
+il est envoyé est la première ligne de la table `server` dont le serveur de monde répond : celui de StarCore, à
+l'adresse et au port de la ligne (`realm_id` dans `[world]`). StarCore et les serveurs de NexusForever ne peuvent pas
+écouter sur les mêmes ports en même temps : arrêtez ces derniers, ou désactivez les serveurs de StarCore dont vous ne
+voulez pas (`enabled = false`).
 
 ## Données du jeu
 
 StarCore a besoin de données extraites d'un client WildStar que vous possédez (tables de jeu, cartes), produites par le
-MapGenerator de NexusForever. **Ces données ne sont jamais distribuées avec StarCore** et ne doivent jamais être
-ajoutées à ce dépôt.
+MapGenerator de NexusForever : le serveur de monde lit les tables de jeu de `<data_directory>/tbl`. **Ces données ne
+sont jamais distribuées avec StarCore** et ne doivent jamais être ajoutées à ce dépôt.
 
 ## Licence et remerciements
 

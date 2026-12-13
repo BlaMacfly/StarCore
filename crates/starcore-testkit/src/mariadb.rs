@@ -118,6 +118,12 @@ impl DisposableMariaDb {
         self.sql(None, &format!("CREATE DATABASE `{name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;"))?;
         self.sql(Some(name), include_str!("../fixtures/nexus_forever_auth.sql"))
     }
+
+    /// Creates a database with NexusForever's character schema (the tables StarCore uses, from the fixture).
+    pub fn create_character_database(&self, name: &str) -> std::io::Result<()> {
+        self.sql(None, &format!("CREATE DATABASE `{name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;"))?;
+        self.sql(Some(name), include_str!("../fixtures/nexus_forever_character.sql"))
+    }
 }
 
 impl Drop for DisposableMariaDb {

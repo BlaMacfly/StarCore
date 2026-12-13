@@ -12,6 +12,7 @@ pub struct Config {
     pub database: Databases,
     pub sts: StsSection,
     pub auth: AuthSection,
+    pub world: WorldSection,
     pub log: LogSection,
 }
 
@@ -20,7 +21,13 @@ pub struct Config {
 pub struct Databases {
     /// NexusForever's auth database (`nexus_forever_auth`).
     pub auth: DatabaseConfig,
+    /// NexusForever's character database (`nexus_forever_character`), used by the world server.
+    pub character: DatabaseConfig,
 }
+
+/// Database names used when the configuration leaves them empty (NexusForever's).
+pub const AUTH_DATABASE: &str = "nexus_forever_auth";
+pub const CHARACTER_DATABASE: &str = "nexus_forever_character";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -78,6 +85,48 @@ impl AuthSection {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+pub struct WorldSection {
+    pub enabled: bool,
+    pub bind: SocketAddr,
+    /// This realm's id in the auth database's `server` table.
+    pub realm_id: u16,
+    pub idle_timeout_secs: u64,
+    /// Role of accounts that have none (1 Player, 2 GameMaster, 3 Administrator).
+    pub default_role: u32,
+    pub realm_check_timeout_ms: u64,
+    /// The client data extracted by NexusForever's tools (the folder holding `tbl/`), relative to the configuration
+    /// file. With StarHome: its `Server/Data` folder.
+    pub data_directory: PathBuf,
+}
+
+impl Default for WorldSection {
+    fn default() -> Self {
+        let defaults = starcore_world::WorldConfig::default();
+        Self {
+            enabled: true,
+            bind: SocketAddr::from(([127, 0, 0, 1], starcore_world::DEFAULT_PORT)),
+            realm_id: defaults.realm_id,
+            idle_timeout_secs: defaults.idle_timeout.as_secs(),
+            default_role: defaults.default_role,
+            realm_check_timeout_ms: u64::try_from(defaults.realm_check_timeout.as_millis()).unwrap_or(u64::MAX),
+            data_directory: PathBuf::from("data"),
+        }
+    }
+}
+
+impl WorldSection {
+    pub fn server_config(&self) -> starcore_world::WorldConfig {
+        starcore_world::WorldConfig {
+            realm_id: self.realm_id,
+            idle_timeout: Duration::from_secs(self.idle_timeout_secs),
+            default_role: self.default_role,
+            realm_check_timeout: Duration::from_millis(self.realm_check_timeout_ms),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct LogSection {
     /// A `tracing` filter (`info`, `debug`, `starcore_sts=trace,info`…). The `RUST_LOG` variable overrides it.
     pub level: String,
@@ -93,7 +142,15 @@ impl Default for LogSection {
 
 impl Config {
     pub fn parse(text: &str) -> Result<Self, toml::de::Error> {
-        toml::from_str(text)
+        let mut config: Self = toml::from_str(text)?;
+        for (database, name) in
+            [(&mut config.database.auth, AUTH_DATABASE), (&mut config.database.character, CHARACTER_DATABASE)]
+        {
+            if database.name.is_empty() {
+                database.name = name.into();
+            }
+        }
+        Ok(config)
     }
 
     /// Reads the configuration file. A missing file gives the defaults; relative paths in it are resolved against
@@ -101,13 +158,18 @@ impl Config {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let mut config = match std::fs::read_to_string(path) {
             Ok(text) => Self::parse(&text).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::parse("")?,
             Err(error) => return Err(anyhow::anyhow!("{}: {error}", path.display())),
         };
-        if let (Some(directory), Some(base)) = (&config.log.directory, path.parent())
-            && directory.is_relative()
-        {
-            config.log.directory = Some(base.join(directory));
+        if let Some(base) = path.parent() {
+            if let Some(directory) = &config.log.directory
+                && directory.is_relative()
+            {
+                config.log.directory = Some(base.join(directory));
+            }
+            if config.world.data_directory.is_relative() {
+                config.world.data_directory = base.join(&config.world.data_directory);
+            }
         }
         Ok(config)
     }
@@ -124,12 +186,25 @@ mod tests {
         assert_eq!(config.sts.bind.port(), 6600);
         assert_eq!(config.auth.bind.port(), 23115);
         assert_eq!(config.database.auth.name, "nexus_forever_auth");
+        assert_eq!(config.database.character.name, "nexus_forever_character");
+        assert_eq!(config.world.bind.port(), 24000);
+        assert_eq!(config.world.server_config().realm_id, 1);
+    }
+
+    #[test]
+    fn database_names_default_per_database() {
+        let config = Config::parse("[database.character]\nport = 3400\n").unwrap();
+        assert_eq!(
+            (config.database.character.name.as_str(), config.database.character.port),
+            (CHARACTER_DATABASE, 3400)
+        );
+        assert_eq!(config.database.auth.name, AUTH_DATABASE);
     }
 
     #[test]
     fn empty_file_gives_defaults_and_unknown_keys_are_refused() {
         let config = Config::parse("").unwrap();
-        assert!(config.sts.enabled && config.auth.enabled);
+        assert!(config.sts.enabled && config.auth.enabled && config.world.enabled);
         assert!(config.sts.bind.ip().is_loopback());
         assert_eq!(config.auth.server_config().realm_check_timeout, Duration::from_secs(2));
         assert!(Config::parse("[sts]\nport = 1\n").is_err());

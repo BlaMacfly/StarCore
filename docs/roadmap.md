@@ -166,11 +166,32 @@ a disposable database; and the **real client logs in through StarCore** and reac
 WorldServer. That last check needs ports 6600 and 23115, so it is done with the StarHome launcher closed, or once
 StarHome can leave NF's STS and Auth stopped (a small launcher option, to be done in StarHome itself).
 
-### Phase 2 — World gateway: up to the character list and selection
+### Phase 2 — World gateway: up to the character list and selection *(in progress)*
 
 World listener (24000), `ClientHelloRealm` and the switch to the session key, `.tbl`/`.bin` readers, message derive
 macro, character database, character list, creation (names, customisation, start locations, starting items), deletion,
 realm list. Done when the real client creates, lists and deletes characters on StarCore.
+
+Status (2026-12-13), step 1 of 3 done — access to the character screen:
+
+- `starcore-data` reads every `.tbl` of the 16042 client (the record layout is computed from the field types; NF's
+  heuristic misreads the last field of 13 tables) and the `.bin` text tables.
+- `starcore-macros`: `#[derive(Field, Message)]` generates the bit-level encoding of messages. The character screen's
+  messages (`ServerCharacterList`, `ServerRealmList`, account currencies, unlocks, entitlements, tier, max level) encode
+  byte for byte like NF (new world vectors from `NexusForever.Network.World`).
+- `starcore-database`: account data (currencies, entitlements, unlocks, RBAC permissions computed like NF's
+  `AccountRBACManager`), characters of an account with appearance, bones, level stat and equipped items.
+- `starcore-world`: the world listener, encrypted `ServerHello`, `ClientHelloRealm` (account by email and session key,
+  then the session-key cipher), the six character-screen packets (character slots from the reward property tables,
+  2 + the `BaseCharacterSlots` entitlement on the 16042 data), the realm list.
+- Tests: the full STS → Auth → World chain with the test client, on memory stores and on a disposable MariaDB.
+
+Not yet: the login queue (every session is admitted; NF queues beyond `MaxPlayers`), costumes on the character screen
+(the equipped gear is shown with every slot visible), one session per account. Deliberate difference: an equipped item
+whose look cannot be resolved is left out of the character's gear; NF drops the whole character from the list.
+
+Next steps: character creation (names, customisation, start locations, starting items), deletion, then the real
+client.
 
 ### Phase 3 — In the world
 

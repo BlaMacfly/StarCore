@@ -3,14 +3,17 @@
 //!
 //! - [`StsClient`]: SRP6 login on the STS server, then a game token.
 //! - [`AuthClient`]: the game token exchanged on the auth server for a realm address and a world session key.
+//! - [`WorldClient`]: the session key presented to the world server, then the character screen.
 //! - [`mariadb::DisposableMariaDb`]: a throwaway MariaDB with NexusForever's auth schema, for database tests.
 
 mod auth;
 pub mod mariadb;
 mod sts;
+mod world;
 
 pub use auth::{AuthClient, AuthOutcome};
 pub use sts::StsClient;
+pub use world::WorldClient;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {

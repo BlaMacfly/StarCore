@@ -15,6 +15,7 @@ starcore-auth.workspace = true
 starcore-crypto.workspace = true
 starcore-protocol.workspace = true
 starcore-sts.workspace = true
+starcore-world.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

@@ -31,16 +31,26 @@ pub async fn resolve(host: &str) -> Option<Ipv4Addr> {
     })
 }
 
+/// The realm's address if its world server accepts a connection within `timeout`.
+pub async fn check_online(realm: &Realm, timeout: Duration) -> Option<Ipv4Addr> {
+    let Some(address) = resolve(&realm.host).await else {
+        tracing::warn!(realm = realm.id, host = %realm.host, "realm host has no IPv4 address");
+        return None;
+    };
+    match tokio::time::timeout(timeout, TcpStream::connect((address, realm.port))).await {
+        Ok(Ok(_)) => Some(address),
+        _ => {
+            tracing::debug!(realm = realm.id, %address, port = realm.port, "realm offline");
+            None
+        }
+    }
+}
+
 /// The first realm, in id order, whose world server accepts a connection within `timeout`.
 pub async fn first_online(realms: Vec<Realm>, timeout: Duration) -> Option<OnlineRealm> {
     for realm in realms {
-        let Some(address) = resolve(&realm.host).await else {
-            tracing::warn!(realm = realm.id, host = %realm.host, "realm host has no IPv4 address");
-            continue;
-        };
-        match tokio::time::timeout(timeout, TcpStream::connect((address, realm.port))).await {
-            Ok(Ok(_)) => return Some(OnlineRealm { realm, address }),
-            _ => tracing::debug!(realm = realm.id, %address, port = realm.port, "realm offline"),
+        if let Some(address) = check_online(&realm, timeout).await {
+            return Some(OnlineRealm { realm, address });
         }
     }
     None

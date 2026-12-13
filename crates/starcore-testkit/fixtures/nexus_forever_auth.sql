@@ -75,3 +75,55 @@ CREATE TABLE `server_message` (
 INSERT INTO `server_message` VALUES
   (0, 0, 'Welcome to this NexusForever server!\nVisit: https://github.com/NexusForever/NexusForever'),
   (0, 1, 'Willkommen auf diesem NexusForever server!\nBesuch: https://github.com/NexusForever/NexusForever');
+
+CREATE TABLE `permission` (
+  `id` int(10) unsigned NOT NULL DEFAULT 0,
+  `name` varchar(64) NOT NULL DEFAULT '',
+  PRIMARY KEY (`id`)
+);
+-- A few of NexusForever's seeded permissions (the full list has about two hundred).
+INSERT INTO `permission` VALUES (1, 'Category: Account'), (2, 'Command: AccountCreate'), (10001, 'Other: Signature'),
+  (10003, 'Other: GMFlag');
+
+CREATE TABLE `role_permission` (
+  `id` int(10) unsigned NOT NULL DEFAULT 0,
+  `permissionId` int(10) unsigned NOT NULL DEFAULT 0,
+  PRIMARY KEY (`id`, `permissionId`),
+  KEY `IX_role_permission_permissionId` (`permissionId`),
+  CONSTRAINT `FK__role_permission_id__role_id` FOREIGN KEY (`id`) REFERENCES `role` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `FK__role_permission_permission_id__permission_id` FOREIGN KEY (`permissionId`)
+    REFERENCES `permission` (`id`) ON DELETE CASCADE
+);
+
+CREATE TABLE `account_permission` (
+  `id` int(10) unsigned NOT NULL DEFAULT 0,
+  `permissionId` int(10) unsigned NOT NULL DEFAULT 0,
+  PRIMARY KEY (`id`, `permissionId`),
+  CONSTRAINT `FK__account_permission_id__account_id` FOREIGN KEY (`id`) REFERENCES `account` (`id`) ON DELETE CASCADE
+);
+
+CREATE TABLE `account_currency` (
+  `id` int(10) unsigned NOT NULL DEFAULT 0,
+  `currencyId` tinyint(4) unsigned NOT NULL DEFAULT 0,
+  `amount` bigint(20) unsigned NOT NULL DEFAULT 0,
+  PRIMARY KEY (`id`, `currencyId`),
+  CONSTRAINT `FK__account_currency_id__account_id` FOREIGN KEY (`id`) REFERENCES `account` (`id`) ON DELETE CASCADE
+);
+
+CREATE TABLE `account_entitlement` (
+  `id` int(10) unsigned NOT NULL DEFAULT 0,
+  `entitlementId` tinyint(3) unsigned NOT NULL DEFAULT 0,
+  `amount` int(10) unsigned NOT NULL DEFAULT 0,
+  PRIMARY KEY (`id`, `entitlementId`),
+  CONSTRAINT `FK__account_entitlement_id__account_id` FOREIGN KEY (`id`) REFERENCES `account` (`id`)
+    ON DELETE CASCADE
+);
+
+CREATE TABLE `account_generic_unlock` (
+  `id` int(10) unsigned NOT NULL DEFAULT 0,
+  `entry` int(10) unsigned NOT NULL DEFAULT 0,
+  `timestamp` datetime NOT NULL DEFAULT current_timestamp(),
+  PRIMARY KEY (`id`, `entry`),
+  CONSTRAINT `FK__account_generic_unlock_id__account_id` FOREIGN KEY (`id`) REFERENCES `account` (`id`)
+    ON DELETE CASCADE
+);

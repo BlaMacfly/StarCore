@@ -11,6 +11,15 @@ password = ""
 name = "nexus_forever_auth"
 max_connections = 8
 
+[database.character]
+# NexusForever's character database, used by the world server. Same keys as above.
+host = "127.0.0.1"
+port = 3306
+user = "nexusforever"
+password = ""
+name = "nexus_forever_character"
+max_connections = 8
+
 [sts]
 # STS server: password check (SRP6) and game tokens. The client connects to port 6600.
 enabled = true
@@ -24,6 +33,21 @@ bind = "127.0.0.1:23115"
 idle_timeout_secs = 300
 # A realm (row of the `server` table) is online if its world server accepts a connection within this delay.
 realm_check_timeout_ms = 2000
+
+[world]
+# World server: realm login (session key) and the character screen. The auth server sends clients to the address of
+# this realm's row in the `server` table.
+enabled = true
+bind = "127.0.0.1:24000"
+# This realm's id in the `server` table.
+realm_id = 1
+idle_timeout_secs = 300
+# Role of accounts without any: 1 Player, 2 GameMaster, 3 Administrator.
+default_role = 1
+# Other realms of the realm list are up if they accept a connection within this delay.
+realm_check_timeout_ms = 2000
+# Client data extracted by NexusForever's tools: the folder holding `tbl/` (relative to this file). Never distribute it.
+data_directory = "data"
 
 [log]
 # tracing filter; the RUST_LOG environment variable overrides it.

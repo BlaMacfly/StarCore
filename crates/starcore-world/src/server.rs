@@ -1,0 +1,54 @@
+//! The world listener.
+
+use crate::session::{self, World};
+use starcore_database::{AuthStore, CharacterStore};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+use tracing::Instrument;
+
+/// The port the auth server sends clients to by default (`server` table).
+pub const DEFAULT_PORT: u16 = 24000;
+
+/// Accepts world connections until `shutdown` is cancelled, then waits for the open connections to close.
+pub async fn serve<A: AuthStore, C: CharacterStore>(
+    listener: TcpListener,
+    world: World<A, C>,
+    shutdown: CancellationToken,
+) {
+    let world = Arc::new(world);
+    let tracker = TaskTracker::new();
+    if let Ok(address) = listener.local_addr() {
+        tracing::info!(%address, realm = world.config.realm_id, "world server listening");
+    }
+    loop {
+        tokio::select! {
+            () = shutdown.cancelled() => break,
+            accepted = listener.accept() => match accepted {
+                Ok((stream, peer)) => {
+                    let (world, shutdown) = (world.clone(), shutdown.clone());
+                    let connection = async move {
+                        tracing::debug!("connection opened");
+                        if let Err(error) = stream.set_nodelay(true) {
+                            tracing::debug!(%error, "TCP_NODELAY not set");
+                        }
+                        match session::run(stream, &world, &shutdown).await {
+                            Ok(()) => tracing::debug!("connection closed"),
+                            Err(error) => tracing::warn!(%error, "connection closed"),
+                        }
+                    };
+                    tracker.spawn(connection.instrument(tracing::info_span!("world", %peer)));
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "world accept failed");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+    }
+    tracker.close();
+    tracker.wait().await;
+    tracing::info!("world server stopped");
+}

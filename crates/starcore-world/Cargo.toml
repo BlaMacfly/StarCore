@@ -1,0 +1,29 @@
+[package]
+name = "starcore-world"
+description = "World server of StarCore: realm handshake and character screen (NexusForever's WorldServer)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+chrono.workspace = true
+futures.workspace = true
+hex.workspace = true
+starcore-auth.workspace = true
+starcore-crypto.workspace = true
+starcore-data.workspace = true
+starcore-database.workspace = true
+starcore-protocol.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true

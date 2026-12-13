@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! starcore [--config starcore.toml] run                      start the enabled servers (default)
-//! starcore check                                             check the database connection and schema
+//! starcore check                                             check the databases and the game data
 //! starcore account create <email> <password> [--role R]      create an account
 //! starcore account delete <email>                            delete an account
 //! starcore account list                                      list the accounts
@@ -13,9 +13,11 @@ mod config;
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use config::Config;
-use starcore_database::AuthDatabase;
-use starcore_database::schema::SchemaStatus;
+use starcore_database::schema::{self, SchemaStatus};
+use starcore_database::{AuthDatabase, CharacterDatabase};
+use starcore_world::GameData;
 use std::path::PathBuf;
+use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
@@ -116,28 +118,64 @@ async fn connect(config: &Config) -> anyhow::Result<AuthDatabase> {
         .with_context(|| format!("cannot connect to the auth database {} on {}:{}", db.name, db.host, db.port))
 }
 
-/// Connects and verifies the schema; a schema older than expected is an error.
-async fn connect_checked(config: &Config) -> anyhow::Result<AuthDatabase> {
-    let database = connect(config).await?;
-    match database.check_schema().await.context("cannot read the auth database migrations")? {
-        SchemaStatus::Expected => {}
+async fn connect_character(config: &Config) -> anyhow::Result<CharacterDatabase> {
+    let db = &config.database.character;
+    CharacterDatabase::connect(db)
+        .await
+        .with_context(|| format!("cannot connect to the character database {} on {}:{}", db.name, db.host, db.port))
+}
+
+/// A schema older than expected is an error; a newer one only a warning.
+fn require_schema(what: &str, expected: &str, status: SchemaStatus) -> anyhow::Result<()> {
+    match status {
+        SchemaStatus::Expected => Ok(()),
         SchemaStatus::Newer { latest } => {
-            tracing::warn!(%latest, "the auth database has NexusForever migrations newer than StarCore knows")
+            tracing::warn!(%latest, "the {what} database has NexusForever migrations newer than StarCore knows");
+            Ok(())
         }
         SchemaStatus::Missing { latest } => bail!(
-            "the auth database is not at NexusForever migration {} (latest applied: {}); run NexusForever's migrations",
-            starcore_database::schema::AUTH_MIGRATION,
+            "the {what} database is not at NexusForever migration {expected} (latest applied: {}); run NexusForever's \
+             migrations",
             latest.as_deref().unwrap_or("none")
         ),
     }
+}
+
+/// Connects and verifies the schema.
+async fn connect_checked(config: &Config) -> anyhow::Result<AuthDatabase> {
+    let database = connect(config).await?;
+    let status = database.check_schema().await.context("cannot read the auth database migrations")?;
+    require_schema("auth", schema::AUTH_MIGRATION, status)?;
     Ok(database)
 }
 
+async fn connect_character_checked(config: &Config) -> anyhow::Result<CharacterDatabase> {
+    let database = connect_character(config).await?;
+    let status = database.check_schema().await.context("cannot read the character database migrations")?;
+    require_schema("character", schema::CHARACTER_MIGRATION, status)?;
+    Ok(database)
+}
+
+fn load_game_data(config: &Config) -> anyhow::Result<GameData> {
+    let tbl = config.world.data_directory.join("tbl");
+    let started = std::time::Instant::now();
+    let game = GameData::load(&tbl).with_context(|| {
+        format!("cannot load the game tables from {} (see `data_directory` in the configuration)", tbl.display())
+    })?;
+    tracing::info!(items = game.items.len(), elapsed_ms = started.elapsed().as_millis(), "game tables loaded");
+    Ok(game)
+}
+
 async fn run(config: Config) -> anyhow::Result<()> {
-    if !config.sts.enabled && !config.auth.enabled {
+    if !config.sts.enabled && !config.auth.enabled && !config.world.enabled {
         bail!("no server is enabled in the configuration");
     }
     let database = connect_checked(&config).await?;
+    let world = if config.world.enabled {
+        Some((connect_character_checked(&config).await?, load_game_data(&config)?))
+    } else {
+        None
+    };
     let shutdown = CancellationToken::new();
     let mut servers = tokio::task::JoinSet::new();
     if config.sts.enabled {
@@ -152,12 +190,38 @@ async fn run(config: Config) -> anyhow::Result<()> {
             .with_context(|| format!("cannot listen on {}", config.auth.bind))?;
         servers.spawn(starcore_auth::serve(listener, database.clone(), config.auth.server_config(), shutdown.clone()));
     }
+    if let Some((characters, game)) = &world {
+        let listener = TcpListener::bind(config.world.bind)
+            .await
+            .with_context(|| format!("cannot listen on {}", config.world.bind))?;
+        let state = starcore_world::session::World {
+            auth: database.clone(),
+            characters: characters.clone(),
+            game: Arc::new(game.clone()),
+            config: config.world.server_config(),
+        };
+        servers.spawn(starcore_world::serve(listener, state, shutdown.clone()));
+    }
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "StarCore started; Ctrl+C stops it");
     tokio::signal::ctrl_c().await.context("cannot wait for Ctrl+C")?;
     tracing::info!("stopping");
     shutdown.cancel();
     while servers.join_next().await.is_some() {}
     database.pool().close().await;
+    if let Some((characters, _)) = world {
+        characters.pool().close().await;
+    }
+    Ok(())
+}
+
+fn print_schema(expected: &str, status: SchemaStatus) -> anyhow::Result<()> {
+    match status {
+        SchemaStatus::Expected => println!("  schema: at migration {expected} (expected)"),
+        SchemaStatus::Newer { latest } => println!("  schema: newer than expected (latest migration {latest})"),
+        SchemaStatus::Missing { latest } => {
+            bail!("schema: migration {expected} missing (latest applied: {})", latest.as_deref().unwrap_or("none"))
+        }
+    }
     Ok(())
 }
 
@@ -165,16 +229,14 @@ async fn check(config: &Config) -> anyhow::Result<()> {
     let database = connect(config).await?;
     let db = &config.database.auth;
     println!("Auth database {} on {}:{}: connected.", db.name, db.host, db.port);
-    match database.check_schema().await? {
-        SchemaStatus::Expected => {
-            println!("Schema: at migration {} (expected).", starcore_database::schema::AUTH_MIGRATION)
-        }
-        SchemaStatus::Newer { latest } => println!("Schema: newer than expected (latest migration {latest})."),
-        SchemaStatus::Missing { latest } => bail!(
-            "schema: migration {} missing (latest applied: {})",
-            starcore_database::schema::AUTH_MIGRATION,
-            latest.as_deref().unwrap_or("none")
-        ),
+    print_schema(schema::AUTH_MIGRATION, database.check_schema().await?)?;
+    if config.world.enabled {
+        let characters = connect_character(config).await?;
+        let db = &config.database.character;
+        println!("Character database {} on {}:{}: connected.", db.name, db.host, db.port);
+        print_schema(schema::CHARACTER_MIGRATION, characters.check_schema().await?)?;
+        let game = load_game_data(config)?;
+        println!("Game tables in {}: loaded ({} items).", config.world.data_directory.display(), game.items.len());
     }
     Ok(())
 }

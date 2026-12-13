@@ -1478,6 +1478,7 @@ dependencies = [
  "starcore-crypto",
  "starcore-database",
  "starcore-sts",
+ "starcore-world",
  "tokio",
  "tokio-util",
  "toml",
@@ -1515,9 +1516,28 @@ dependencies = [
  "starcore-database",
  "starcore-protocol",
  "starcore-sts",
+ "starcore-world",
  "thiserror",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "starcore-world"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "futures",
+ "hex",
+ "starcore-auth",
+ "starcore-crypto",
+ "starcore-data",
+ "starcore-database",
+ "starcore-protocol",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]

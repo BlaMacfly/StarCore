@@ -20,6 +20,7 @@ starcore-auth = { path = "crates/starcore-auth" }
 starcore-testkit = { path = "crates/starcore-testkit" }
 starcore-macros = { path = "crates/starcore-macros" }
 starcore-data = { path = "crates/starcore-data" }
+starcore-world = { path = "crates/starcore-world" }
 
 # third party
 anyhow = "1.0"
