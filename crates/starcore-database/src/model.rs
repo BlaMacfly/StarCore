@@ -115,3 +115,80 @@ pub struct CharacterSummary {
     /// Equipped items, by slot.
     pub equipped: Vec<EquippedItem>,
 }
+
+/// A `character_create` row: where new characters of a race and faction appear, per `CharacterCreationStart`
+/// (3 Nexus, 4 pre-tutorial, 5 level 50).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct StartLocation {
+    pub race: u8,
+    pub faction: u16,
+    pub creation_start: u8,
+    pub world_id: u32,
+    pub position: [f32; 3],
+    pub rotation: [f32; 3],
+}
+
+/// A `character_action_set_shortcut` row: an entry of a limited action set (the action bar).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ActionShortcut {
+    pub spec_index: u8,
+    pub location: u16,
+    pub shortcut_type: u8,
+    pub object_id: u32,
+    pub tier: u8,
+}
+
+/// An `item` row of a new character.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct NewItem {
+    pub id: u64,
+    /// `Item2` id.
+    pub item_id: u32,
+    /// `InventoryLocation`: 0 equipped, 1 inventory.
+    pub location: u16,
+    pub bag_index: u32,
+    pub stack_count: u32,
+    pub charges: u32,
+    pub durability: f32,
+    pub expiration_time_left: u32,
+}
+
+/// A new character and the rows that come with it, written in one transaction. Columns not listed keep their
+/// database defaults, as with NexusForever's EF Core inserts.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NewCharacter {
+    pub id: u64,
+    pub account_id: u32,
+    pub name: String,
+    pub race: u8,
+    pub sex: u8,
+    pub class: u8,
+    pub faction_id: u16,
+    pub active_path: u8,
+    pub total_xp: u32,
+    pub world_id: u16,
+    pub location: [f32; 3],
+    /// `character_path`: (path, unlocked).
+    pub paths: Vec<(u8, bool)>,
+    /// `character_customisation`: (label, value).
+    pub customisations: Vec<(u32, u32)>,
+    /// `character_appearance`: (item slot, display id).
+    pub appearance: Vec<(u8, u16)>,
+    /// `character_bone`, by bone index.
+    pub bones: Vec<f32>,
+    /// `character_spell`: (`Spell4Base` id, tier).
+    pub spells: Vec<(u32, u8)>,
+    pub shortcuts: Vec<ActionShortcut>,
+    /// `character_stats`: (stat, value).
+    pub stats: Vec<(u8, f32)>,
+    pub items: Vec<NewItem>,
+}
+
+/// What keeps a character from being deleted (NexusForever's `CharacterDeleteHandler`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeletionBlockers {
+    /// Mail addressed to the character still has attachments.
+    pub mail_with_attachments: bool,
+    /// Guilds the character leads.
+    pub guilds_led: u32,
+}

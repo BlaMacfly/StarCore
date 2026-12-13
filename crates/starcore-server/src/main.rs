@@ -14,7 +14,7 @@ use anyhow::{Context, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use config::Config;
 use starcore_database::schema::{self, SchemaStatus};
-use starcore_database::{AuthDatabase, CharacterDatabase};
+use starcore_database::{AuthDatabase, CharacterDatabase, CharacterStore};
 use starcore_world::GameData;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -172,7 +172,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
     }
     let database = connect_checked(&config).await?;
     let world = if config.world.enabled {
-        Some((connect_character_checked(&config).await?, load_game_data(&config)?))
+        Some((connect_character_checked(&config).await?, Arc::new(load_game_data(&config)?)))
     } else {
         None
     };
@@ -194,12 +194,14 @@ async fn run(config: Config) -> anyhow::Result<()> {
         let listener = TcpListener::bind(config.world.bind)
             .await
             .with_context(|| format!("cannot listen on {}", config.world.bind))?;
-        let state = starcore_world::session::World {
-            auth: database.clone(),
-            characters: characters.clone(),
-            game: Arc::new(game.clone()),
-            config: config.world.server_config(),
-        };
+        let state = starcore_world::session::World::new(
+            database.clone(),
+            characters.clone(),
+            Arc::clone(game),
+            config.world.server_config(),
+        )
+        .await
+        .context("cannot read the character database")?;
         servers.spawn(starcore_world::serve(listener, state, shutdown.clone()));
     }
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "StarCore started; Ctrl+C stops it");
@@ -235,6 +237,11 @@ async fn check(config: &Config) -> anyhow::Result<()> {
         let db = &config.database.character;
         println!("Character database {} on {}:{}: connected.", db.name, db.host, db.port);
         print_schema(schema::CHARACTER_MIGRATION, characters.check_schema().await?)?;
+        let starts = characters.start_locations().await?.len();
+        println!("  start locations (character_create): {starts}");
+        if starts == 0 {
+            println!("  warning: without start locations, no character can be created");
+        }
         let game = load_game_data(config)?;
         println!("Game tables in {}: loaded ({} items).", config.world.data_directory.display(), game.items.len());
     }

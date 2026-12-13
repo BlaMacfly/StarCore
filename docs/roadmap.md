@@ -166,32 +166,52 @@ a disposable database; and the **real client logs in through StarCore** and reac
 WorldServer. That last check needs ports 6600 and 23115, so it is done with the StarHome launcher closed, or once
 StarHome can leave NF's STS and Auth stopped (a small launcher option, to be done in StarHome itself).
 
-### Phase 2 — World gateway: up to the character list and selection *(in progress)*
+### Phase 2 — World gateway: up to the character list and selection *(in progress: real-client test)*
 
 World listener (24000), `ClientHelloRealm` and the switch to the session key, `.tbl`/`.bin` readers, message derive
 macro, character database, character list, creation (names, customisation, start locations, starting items), deletion,
 realm list. Done when the real client creates, lists and deletes characters on StarCore.
 
-Status (2026-12-13), step 1 of 3 done — access to the character screen:
+Status (2026-12-13): written and tested; what remains is the real-client test.
 
 - `starcore-data` reads every `.tbl` of the 16042 client (the record layout is computed from the field types; NF's
   heuristic misreads the last field of 13 tables) and the `.bin` text tables.
-- `starcore-macros`: `#[derive(Field, Message)]` generates the bit-level encoding of messages. The character screen's
-  messages (`ServerCharacterList`, `ServerRealmList`, account currencies, unlocks, entitlements, tier, max level) encode
-  byte for byte like NF (new world vectors from `NexusForever.Network.World`).
+- `starcore-macros`: `#[derive(Field, Message)]` generates the bit-level encoding of messages. Every character-screen
+  message encodes byte for byte like NF (world vectors from `NexusForever.Network.World`), client messages included
+  (written in NF's read order and read back by NF's own classes).
 - `starcore-database`: account data (currencies, entitlements, unlocks, RBAC permissions computed like NF's
-  `AccountRBACManager`), characters of an account with appearance, bones, level stat and equipped items.
+  `AccountRBACManager`); characters of an account with appearance, bones, level stat and equipped items; start
+  locations (`character_create`); new characters written in one transaction (character, paths, customisation,
+  appearance, bones, spells, action bar, stats, items); NF's soft delete (`deleteTime`, name moved to `originalName`).
 - `starcore-world`: the world listener, encrypted `ServerHello`, `ClientHelloRealm` (account by email and session key,
   then the session-key cipher), the six character-screen packets (character slots from the reward property tables,
-  2 + the `BaseCharacterSlots` entitlement on the 16042 data), the realm list.
-- Tests: the full STS → Auth → World chain with the test client, on memory stores and on a disposable MariaDB.
+  2 + the `BaseCharacterSlots` entitlement on the 16042 data), the realm list; character creation like NF's
+  `ClientCharacterCreateHandler` (word filter and "First Last" names, unique names, `CharacterCreation` entries,
+  promotion token for level 50, customisation validated and turned into looks like NF's `CustomisationManager`,
+  start location, level from `XpPerLevel`, level 1 spells on the action bar, base stats, starting items placed like
+  NF's inventory); deletion (refused with mail attachments or for a guild leader, like NF).
+- Tests: the full STS → Auth → World chain with the test client, creation and deletion included, on memory stores and
+  on a disposable MariaDB; every creation choice of the real client's tables builds.
 
-Not yet: the login queue (every session is admitted; NF queues beyond `MaxPlayers`), costumes on the character screen
-(the equipped gear is shown with every slot visible), one session per account. Deliberate difference: an equipped item
-whose look cannot be resolved is left out of the character's gear; NF drops the whole character from the list.
+NF quirks kept: `ServerCharacterCreate` carries its result on 3 bits, so results above 7 reach the client cut (an
+invalid name arrives as 2); a guild leader's deletion fails with `DeleteFailed`, not `DeleteFailedGuildMaster`; the name
+filter looks for English words anywhere in the name; `XpPerLevel` picks the first level whose minimum is at least the
+starting experience.
 
-Next steps: character creation (names, customisation, start locations, starting items), deletion, then the real
-client.
+Not yet: entering the world (`ClientCharacterSelect` is answered with `ServerCharacterSelectFail`: phase 3), the login
+queue (every session is admitted; NF queues beyond `MaxPlayers`), costumes on the character screen (the equipped gear is
+shown with every slot visible), one session per account, housing (NF drops a deleted character's residence from its
+in-memory registry).
+
+Deliberate differences, none visible to a regular client: an equipped item whose look cannot be resolved is left out of
+the character's gear (NF drops the whole character from the list); a full account, a path outside 0–3 or a label chosen
+twice is refused with `CreateFailed` (NF relies on the client, stores the path, or fails on the duplicate key); two
+looks for one item slot keep the first (NF's save fails; it does not happen with the 16042 tables); database errors are
+answered with `CreateFailed`/`DeleteFailed` (NF sends nothing). Like NF, new ids follow the highest ones found at
+startup: StarCore must be the only server creating characters in its character database.
+
+The real-client test needs the world port (24000) as well as STS and Auth: StarHome's NexusForever services stopped,
+or the StarHome launcher closed.
 
 ### Phase 3 — In the world
 

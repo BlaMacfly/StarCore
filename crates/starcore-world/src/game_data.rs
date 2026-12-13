@@ -2,9 +2,14 @@
 //!
 //! Only the columns StarCore uses are kept. NexusForever loads the same tables through its `GameTableManager`.
 
+use crate::customisation::Customisation;
+use crate::names::NameFilter;
 use starcore_data::{DataError, GameTable};
 use std::collections::HashMap;
 use std::path::Path;
+
+/// `SecondaryItemFlags.Bag`, on `Item2Family.flags`.
+const FAMILY_BAG: u32 = 0x100;
 
 /// An `Item2` row.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -13,6 +18,24 @@ pub struct ItemEntry {
     pub item_display_id: u32,
     pub item_source_id: u32,
     pub power_level: u32,
+    pub item2_family_id: u32,
+    pub max_stack_count: u32,
+}
+
+/// A `CharacterCreation` row: a class, race, sex and faction choice of the creation screen, where it starts and
+/// what it wears.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CreationEntry {
+    pub class_id: u32,
+    pub race_id: u32,
+    pub sex: u32,
+    pub faction_id: u32,
+    /// The starting items that are set (`itemId0` to `itemId015`, zeros left out), in order.
+    pub item_ids: Vec<u32>,
+    /// `CharacterCreationStart`: 3 Nexus, 4 pre-tutorial, 5 level 50 (costs a promotion token), 99 costume only.
+    pub start: u32,
+    pub xp: u32,
+    pub entitlement_id_required: u32,
 }
 
 /// An `ItemDisplaySourceEntry` row: the look of a level-scaled item for one item type and level range.
@@ -55,6 +78,19 @@ pub struct GameData {
     pub premium_modifiers: Vec<PremiumModifier>,
     /// `Entitlement.flags` by id (1 per character, 2 disabled).
     pub entitlement_flags: HashMap<u32, u32>,
+    /// `Item2Family.flags` by id.
+    pub item_family_flags: HashMap<u32, u32>,
+    /// `ItemSlot.equippedSlotFlags` by id: bit n set when the slot can be equipped in equipped bag index n.
+    pub equipped_slot_flags: HashMap<u32, u32>,
+    /// `CharacterCreation` by id.
+    pub creation: HashMap<u32, CreationEntry>,
+    /// `XpPerLevel` as (level, minXpForLevel), in file order.
+    pub xp_per_level: Vec<(u32, u32)>,
+    /// The spells a class knows at level 1, as `Spell4Base` ids in `SpellLevel` order (spells missing from
+    /// `Spell4` left out, as NexusForever does).
+    pub level_one_spells: HashMap<u32, Vec<u32>>,
+    pub customisation: Customisation,
+    pub names: NameFilter,
 }
 
 impl GameData {
@@ -66,6 +102,7 @@ impl GameData {
         let table = open("Item2")?;
         let (type_id, display_id) = (table.column("item2TypeId")?, table.column("itemDisplayId")?);
         let (source_id, power_level) = (table.column("itemSourceId")?, table.column("powerLevel")?);
+        let (family_id, max_stack) = (table.column("item2FamilyId")?, table.column("maxStackCount")?);
         data.items = table
             .rows()
             .map(|row| {
@@ -74,6 +111,8 @@ impl GameData {
                     item_display_id: row.get(display_id),
                     item_source_id: row.get(source_id),
                     power_level: row.get(power_level),
+                    item2_family_id: row.get(family_id),
+                    max_stack_count: row.get(max_stack),
                 };
                 (row.id(), entry)
             })
@@ -128,7 +167,108 @@ impl GameData {
         let table = open("Entitlement")?;
         let flags = table.column("flags")?;
         data.entitlement_flags = table.rows().map(|row| (row.id(), row.get(flags))).collect();
+
+        let table = open("Item2Family")?;
+        let flags = table.column("flags")?;
+        data.item_family_flags = table.rows().map(|row| (row.id(), row.get(flags))).collect();
+
+        let table = open("ItemSlot")?;
+        let flags = table.column("equippedSlotFlags")?;
+        data.equipped_slot_flags = table.rows().map(|row| (row.id(), row.get(flags))).collect();
+
+        let table = open("CharacterCreation")?;
+        let columns = (
+            table.column("classId")?,
+            table.column("raceId")?,
+            table.column("sex")?,
+            table.column("factionId")?,
+            table.column("characterCreationStartEnum")?,
+            table.column("xp")?,
+            table.column("entitlementIdRequired")?,
+        );
+        let mut item_columns = vec![table.column::<u32>("itemId0")?];
+        for i in 1..16 {
+            item_columns.push(table.column(&format!("itemId0{i}"))?);
+        }
+        data.creation = table
+            .rows()
+            .map(|row| {
+                let entry = CreationEntry {
+                    class_id: row.get(columns.0),
+                    race_id: row.get(columns.1),
+                    sex: row.get(columns.2),
+                    faction_id: row.get(columns.3),
+                    item_ids: item_columns.iter().map(|&c| row.get(c)).filter(|&id| id != 0).collect(),
+                    start: row.get(columns.4),
+                    xp: row.get(columns.5),
+                    entitlement_id_required: row.get(columns.6),
+                };
+                (row.id(), entry)
+            })
+            .collect();
+
+        let table = open("XpPerLevel")?;
+        let min_xp = table.column("minXpForLevel")?;
+        data.xp_per_level = table.rows().map(|row| (row.id(), row.get(min_xp))).collect();
+
+        let table = open("SpellLevel")?;
+        let (class, level, spell) =
+            (table.column::<u32>("classId")?, table.column::<u32>("characterLevel")?, table.column::<u32>("spell4Id")?);
+        let level_one: Vec<(u32, u32)> =
+            table.rows().filter(|row| row.get(level) == 1).map(|row| (row.get(class), row.get(spell))).collect();
+        let table = open("Spell4")?;
+        let base = table.column::<u32>("spell4BaseIdBaseSpell")?;
+        for (class, spell) in level_one {
+            if let Some(row) = table.get(spell) {
+                data.level_one_spells.entry(class).or_default().push(row.get(base));
+            }
+        }
+
+        data.customisation = Customisation::load(tbl_dir)?;
+        data.names = NameFilter::load(tbl_dir)?;
         Ok(data)
+    }
+
+    /// The `ItemSlot` id of an item's type, if that slot exists (NexusForever's `ItemInfo.SlotEntry`).
+    fn slot_entry(&self, item: &ItemEntry) -> Option<u32> {
+        let slot = *self.item_slots.get(&item.item2_type_id)?;
+        self.equipped_slot_flags.contains_key(&slot).then_some(slot)
+    }
+
+    /// Whether an item can be equipped (`ItemInfo.IsEquippable`).
+    pub fn is_equippable(&self, item_id: u32) -> bool {
+        self.items
+            .get(&item_id)
+            .and_then(|item| self.slot_entry(item))
+            .is_some_and(|slot| self.equipped_slot_flags[&slot] != 0)
+    }
+
+    /// The equipped bag indexes an item can go to, in order (`ItemManager.GetEquippedBagIndexes`: indexes 0 to 29).
+    pub fn equipped_bag_indexes(&self, item_id: u32) -> Vec<u32> {
+        let Some(slot) = self.items.get(&item_id).and_then(|item| self.slot_entry(item)) else {
+            return Vec::new();
+        };
+        let flags = self.equipped_slot_flags[&slot];
+        (0..30).filter(|i| flags & (1 << i) != 0).collect()
+    }
+
+    /// Whether an item is a bag (`ItemInfo.IsEquippableBag`).
+    pub fn is_bag(&self, item_id: u32) -> bool {
+        self.items
+            .get(&item_id)
+            .and_then(|item| self.item_family_flags.get(&item.item2_family_id))
+            .is_some_and(|flags| flags & FAMILY_BAG != 0)
+    }
+
+    /// Whether copies of an item stack (`ItemInfo.IsStackable`).
+    pub fn is_stackable(&self, item_id: u32) -> bool {
+        !self.is_bag(item_id) && self.items.get(&item_id).is_some_and(|item| item.max_stack_count > 1)
+    }
+
+    /// The level for an amount of experience, like NexusForever's character creation: the first level whose
+    /// minimum is at least that amount (so an amount between two minimums gives the higher level).
+    pub fn level_for_xp(&self, xp: u32) -> Option<u32> {
+        self.xp_per_level.iter().find(|&&(_, min)| min >= xp).map(|&(level, _)| level)
     }
 
     /// The display id of an item, like NexusForever's `ItemInfo.GetDisplayId`: its own, or for level-scaled items
@@ -173,6 +313,7 @@ mod tests {
             item_display_id,
             item_source_id,
             power_level,
+            ..Default::default()
         };
         data.items.insert(1, item(10, 500, 0, 1));
         data.items.insert(2, item(10, 0, 7, 1));

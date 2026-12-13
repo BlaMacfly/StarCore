@@ -9,7 +9,7 @@ CREATE TABLE `__EFMigrationsHistory` (
   PRIMARY KEY (`MigrationId`)
 );
 INSERT INTO `__EFMigrationsHistory` VALUES
-  ('20200229014627_HelloWorld', '8.0.4'),
+  ('20200229014638_HelloWorld', '8.0.4'),
   ('20260726061619_StatData', '8.0.4');
 
 CREATE TABLE `character` (
@@ -32,8 +32,8 @@ CREATE TABLE `character` (
   `locationX` float NOT NULL DEFAULT 0,
   `locationY` float NOT NULL DEFAULT 0,
   `locationZ` float NOT NULL DEFAULT 0,
-  `name` varchar(50) NOT NULL DEFAULT '',
-  `originalName` varchar(50) NOT NULL DEFAULT '',
+  `name` varchar(50) NULL DEFAULT '',
+  `originalName` varchar(50) NULL,
   `pathActivatedTimestamp` datetime NOT NULL DEFAULT current_timestamp(),
   `race` tinyint(3) unsigned NOT NULL DEFAULT 0,
   `restBonusXp` int unsigned NOT NULL DEFAULT 0,
@@ -102,3 +102,127 @@ CREATE TABLE `item` (
   CONSTRAINT `FK__item_ownerId__character_id` FOREIGN KEY (`ownerId`) REFERENCES `character` (`id`)
     ON DELETE CASCADE
 );
+
+CREATE TABLE `character_path` (
+  `id` bigint(20) unsigned NOT NULL DEFAULT 0,
+  `path` tinyint(3) unsigned NOT NULL DEFAULT 0,
+  `levelRewarded` tinyint(4) unsigned NOT NULL DEFAULT 0,
+  `totalXp` int(10) unsigned NOT NULL DEFAULT 0,
+  `unlocked` tinyint(1) unsigned NOT NULL DEFAULT 0,
+  PRIMARY KEY (`id`, `path`),
+  CONSTRAINT `FK__character_path_id__character_id` FOREIGN KEY (`id`) REFERENCES `character` (`id`) ON DELETE CASCADE
+);
+
+CREATE TABLE `character_spell` (
+  `id` bigint(20) unsigned NOT NULL DEFAULT 0,
+  `spell4BaseId` int(10) unsigned NOT NULL DEFAULT 0,
+  `tier` tinyint(3) unsigned NOT NULL DEFAULT 0,
+  PRIMARY KEY (`id`, `spell4BaseId`),
+  CONSTRAINT `FK__character_spell_id__character_id` FOREIGN KEY (`id`) REFERENCES `character` (`id`) ON DELETE CASCADE
+);
+
+CREATE TABLE `character_action_set_shortcut` (
+  `id` bigint(20) unsigned NOT NULL DEFAULT 0,
+  `specIndex` tinyint(3) unsigned NOT NULL DEFAULT 0,
+  `location` smallint(5) unsigned NOT NULL DEFAULT 0,
+  `objectId` int(10) unsigned NOT NULL DEFAULT 0,
+  `shortcutType` tinyint(3) unsigned NOT NULL DEFAULT 0,
+  `tier` tinyint(3) unsigned NOT NULL DEFAULT 0,
+  PRIMARY KEY (`id`, `specIndex`, `location`),
+  CONSTRAINT `FK__character_action_set_shortcut_id__character_id` FOREIGN KEY (`id`) REFERENCES `character` (`id`)
+    ON DELETE CASCADE
+);
+
+CREATE TABLE `character_mail` (
+  `id` bigint(20) unsigned NOT NULL DEFAULT 0,
+  `createTime` datetime NOT NULL DEFAULT current_timestamp(),
+  `creatureId` int(10) unsigned NOT NULL DEFAULT 0,
+  `currencyAmount` bigint(20) unsigned NOT NULL DEFAULT 0,
+  `currencyType` tinyint(3) unsigned NOT NULL DEFAULT 0,
+  `deliveryTime` tinyint(8) unsigned NOT NULL DEFAULT 0,
+  `flags` tinyint(8) unsigned NOT NULL DEFAULT 0,
+  `hasPaidOrCollectedCurrency` tinyint(8) unsigned NOT NULL DEFAULT 0,
+  `isCashOnDelivery` tinyint(8) unsigned NOT NULL DEFAULT 0,
+  `message` varchar(2000) NOT NULL DEFAULT '',
+  `recipientId` bigint(20) unsigned NOT NULL DEFAULT 0,
+  `senderId` bigint(20) unsigned NOT NULL DEFAULT 0,
+  `senderType` tinyint(3) unsigned NOT NULL DEFAULT 0,
+  `subject` varchar(200) NOT NULL DEFAULT '',
+  `textEntryMessage` int(10) unsigned NOT NULL DEFAULT 0,
+  `textEntrySubject` int(10) unsigned NOT NULL DEFAULT 0,
+  PRIMARY KEY (`id`),
+  KEY `IX_character_mail_recipientId` (`recipientId`)
+);
+
+CREATE TABLE `character_mail_attachment` (
+  `id` bigint(20) unsigned NOT NULL DEFAULT 0,
+  `index` int(10) unsigned NOT NULL DEFAULT 0,
+  `itemGuid` bigint(20) unsigned NOT NULL DEFAULT 0,
+  PRIMARY KEY (`id`, `index`),
+  CONSTRAINT `FK__character_mail_attachment_id__character_mail_id` FOREIGN KEY (`id`) REFERENCES `character_mail` (`id`)
+    ON DELETE CASCADE
+);
+
+CREATE TABLE `guild` (
+  `id` bigint(20) unsigned NOT NULL DEFAULT 0,
+  `createTime` datetime NOT NULL DEFAULT current_timestamp(),
+  `deleteTime` datetime NULL,
+  `flags` int(10) unsigned NOT NULL DEFAULT 0,
+  `leaderId` bigint(20) unsigned NULL,
+  `name` varchar(30) NULL DEFAULT '',
+  `originalLeaderId` bigint(20) unsigned NULL,
+  `originalName` varchar(30) NULL,
+  `type` tinyint(3) unsigned NOT NULL DEFAULT 0,
+  PRIMARY KEY (`id`)
+);
+
+CREATE TABLE `guild_member` (
+  `id` bigint(20) unsigned NOT NULL DEFAULT 0,
+  `characterId` bigint(20) unsigned NOT NULL DEFAULT 0,
+  `communityPlotReservation` int(11) NOT NULL DEFAULT -1,
+  `note` varchar(32) NULL DEFAULT '',
+  `rank` tinyint(3) unsigned NOT NULL DEFAULT 0,
+  PRIMARY KEY (`id`, `characterId`),
+  CONSTRAINT `FK__guild_member_id__guild_id` FOREIGN KEY (`id`) REFERENCES `guild` (`id`) ON DELETE CASCADE
+);
+
+-- Start locations, with NexusForever's seed rows (migration 20210906140425_StartingLocations).
+CREATE TABLE `character_create` (
+  `race` tinyint(4) unsigned NOT NULL DEFAULT 0,
+  `faction` smallint(5) unsigned NOT NULL DEFAULT 0,
+  `creationStart` tinyint(4) unsigned NOT NULL DEFAULT 0,
+  `comment` varchar(200) NULL DEFAULT '',
+  `rx` float NOT NULL DEFAULT 0,
+  `ry` float NOT NULL DEFAULT 0,
+  `rz` float NOT NULL DEFAULT 0,
+  `worldId` int(10) unsigned NOT NULL DEFAULT 0,
+  `x` float NOT NULL DEFAULT 0,
+  `y` float NOT NULL DEFAULT 0,
+  `z` float NOT NULL DEFAULT 0,
+  PRIMARY KEY (`race`, `faction`, `creationStart`)
+);
+INSERT INTO `character_create` (race, faction, creationStart, comment, rx, ry, rz, worldId, x, y, z) VALUES
+  (1, 167, 4, 'Exile Human - Novice', -2.751458, 0, 0, 3460, 29.1286, -853.8716, -560.188),
+  (1, 167, 3, 'Exile Human - Veteran', 0.317613, 0, 0, 426, 4110.71, -658.6249, -5145.48),
+  (1, 167, 5, 'Exile Human - Level 50', 0, 0, 0, 51, 4074.34, -797.8368, -2399.37),
+  (3, 167, 4, 'Exile Granok - Novice', -2.751458, 0, 0, 3460, 29.1286, -853.8716, -560.188),
+  (3, 167, 3, 'Exile Granok- Veteran', 0.317613, 0, 0, 426, 4110.71, -658.6249, -5145.48),
+  (3, 167, 5, 'Exile Granok - Level 50', 0, 0, 0, 51, 4074.34, -797.8368, -2399.37),
+  (4, 167, 4, 'Exile Aurin - Novice', -2.751458, 0, 0, 3460, 29.1286, -853.8716, -560.188),
+  (4, 167, 3, 'Exile Aurin - Veteran', -1.1214035, 0, 0, 990, -771.823, -904.2852, -2269.56),
+  (4, 167, 5, 'Exile Aurin - Level 50', 0, 0, 0, 51, 4074.34, -797.8368, -2399.37),
+  (16, 167, 4, 'Exile Mordesh - Novice', -2.751458, 0, 0, 3460, 29.1286, -853.8716, -560.188),
+  (16, 167, 3, 'Exile Mordesh - Veteran', -1.1214035, 0, 0, 990, -771.823, -904.2852, -2269.56),
+  (16, 167, 5, 'Exile Mordesh - Level 50', 0, 0, 0, 51, 4074.34, -797.8368, -2399.37),
+  (13, 166, 4, 'Dominion Chua - Novice', -2.751458, 0, 0, 3460, 29.1286, -853.8716, -560.188),
+  (13, 166, 3, 'Dominion Chua - Veteran', -2.215535, 0, 0, 870, -8261.398, -995.471, -242.3648),
+  (13, 166, 5, 'Dominion Chua - Level 50', -0.7632219, 0, 0, 22, -3343.58, -887.4646, -536.03),
+  (5, 166, 4, 'Dominion Draken - Novice', -2.751458, 0, 0, 3460, 29.1286, -853.8716, -560.188),
+  (5, 166, 3, 'Dominion Draken - Veteran', -2.215535, 0, 0, 870, -8261.398, -995.471, -242.3648),
+  (5, 166, 5, 'Dominion Draken - Level 50', -0.7632219, 0, 0, 22, -3343.58, -887.4646, -536.03),
+  (1, 166, 4, 'Dominion Cassian - Novice', -2.751458, 0, 0, 3460, 29.1286, -853.8716, -560.188),
+  (1, 166, 3, 'Dominion Cassian - Veteran', -0.45682, 0, 0, 1387, -3835.341, -980.2174, -6050.524),
+  (1, 166, 5, 'Dominion Cassian - Level 50', -0.7632219, 0, 0, 22, -3343.58, -887.4646, -536.03),
+  (12, 166, 4, 'Dominion Mechari - Novice', -2.751458, 0, 0, 3460, 29.1286, -853.8716, -560.188),
+  (12, 166, 3, 'Dominion Mechari - Veteran', -0.45682, 0, 0, 1387, -3835.341, -980.2174, -6050.524),
+  (12, 166, 5, 'Dominion Mechari - Level 50', -0.7632219, 0, 0, 22, -3343.58, -887.4646, -536.03);

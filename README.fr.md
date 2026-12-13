@@ -15,10 +15,10 @@ MariaDB** de NexusForever : une installation existante (comptes, personnages) co
 serveurs peuvent se relayer sur les mêmes données.
 
 > **État : début du développement.** Les serveurs de connexion (STS et Auth) et l'écran des personnages du serveur de
-> monde (connexion au royaume, liste des personnages, liste des royaumes) fonctionnent : ils sont vérifiés octet par
-> octet contre NexusForever et testés de bout en bout avec un client sans interface, sur un vrai MariaDB portant le
-> schéma de NexusForever. Ils n'ont pas encore été essayés avec le vrai client du jeu. La création et la suppression de
-> personnages viennent ensuite ; StarCore ne fait pas encore tourner le monde du jeu lui-même.
+> monde (connexion au royaume, liste, création et suppression des personnages, liste des royaumes) fonctionnent : ils
+> sont vérifiés octet par octet contre NexusForever et testés de bout en bout avec un client sans interface, sur un vrai
+> MariaDB portant le schéma de NexusForever. Ils n'ont pas encore été essayés avec le vrai client du jeu. StarCore ne
+> fait pas encore tourner le monde du jeu lui-même : choisir un personnage pour entrer dans le monde est refusé.
 
 ## Objectifs
 
@@ -46,7 +46,7 @@ principale du projet).
 | `crates/starcore-database` | bases auth et personnages de NexusForever (sqlx), contrôle du schéma, stockages en mémoire |
 | `crates/starcore-sts` | serveur STS (port 6600) : connexion SRP6, jetons de jeu |
 | `crates/starcore-auth` | serveur Auth (port 23115) : contrôle du jeton, envoi vers un royaume |
-| `crates/starcore-world` | serveur de monde (port 24000) : connexion au royaume, écran des personnages, liste des royaumes |
+| `crates/starcore-world` | serveur de monde (port 24000) : connexion au royaume, écran des personnages, création et suppression de personnages, liste des royaumes |
 | `crates/starcore-server` | l'exécutable `starcore` : configuration, journaux, serveurs, commandes de comptes |
 | `crates/starcore-testkit` | client sans interface et MariaDB jetable pour les tests d'intégration |
 | `starcore.example.toml` | modèle de configuration |
@@ -98,6 +98,11 @@ il est envoyé est la première ligne de la table `server` dont le serveur de mo
 l'adresse et au port de la ligne (`realm_id` dans `[world]`). StarCore et les serveurs de NexusForever ne peuvent pas
 écouter sur les mêmes ports en même temps : arrêtez ces derniers, ou désactivez les serveurs de StarCore dont vous ne
 voulez pas (`enabled = false`).
+
+Les nouveaux personnages apparaissent là où l'indique la table `character_create` de la base personnages (remplie par
+les migrations de NexusForever). Comme NexusForever, StarCore numérote les nouveaux personnages et objets à la suite
+des plus grands identifiants trouvés au démarrage : il doit donc être le seul serveur à créer des personnages dans
+cette base.
 
 ## Données du jeu
 

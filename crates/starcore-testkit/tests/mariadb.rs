@@ -10,7 +10,8 @@ use starcore_crypto::srp6::generate_salt_and_verifier;
 use starcore_database::rbac::permission;
 use starcore_database::schema::SchemaStatus;
 use starcore_database::{
-    AuthDatabase, AuthStore, CharacterDatabase, CharacterStore, DatabaseConfig, DbError, EquippedItem, Realm,
+    ActionShortcut, AuthDatabase, AuthStore, CharacterDatabase, CharacterStore, DatabaseConfig, DbError,
+    DeletionBlockers, EquippedItem, NewCharacter, NewItem, Realm,
 };
 use starcore_protocol::messages::auth::LoginResult;
 use starcore_protocol::messages::world::AccountTier;
@@ -215,12 +216,9 @@ async fn world_database_and_character_list_on_mariadb() {
     auth_sql(format!("UPDATE server SET port = {} WHERE id = 1;", world.port()));
     tokio::spawn(starcore_sts::serve(sts_listener, auth.clone(), StsConfig::default(), shutdown.clone()));
     tokio::spawn(starcore_auth::serve(auth_listener, auth.clone(), AuthConfig::default(), shutdown.clone()));
-    let state = World {
-        auth: auth.clone(),
-        characters: characters.clone(),
-        game: Arc::new(GameData::default()),
-        config: WorldConfig::default(),
-    };
+    let state = World::new(auth.clone(), characters.clone(), Arc::new(GameData::default()), WorldConfig::default())
+        .await
+        .unwrap();
     tokio::spawn(starcore_world::serve(world_listener, state, shutdown.clone()));
 
     let token = StsClient::connect(sts).await.unwrap().login(EMAIL, PASSWORD).await.unwrap();
@@ -238,6 +236,112 @@ async fn world_database_and_character_list_on_mariadb() {
     assert_eq!(screen.entitlements.entitlements.len(), 1);
     assert_eq!(client.realm_list().await.unwrap().realms[0].realm_name, "NexusForever");
     shutdown.cancel();
+
+    // Creation: start locations (NexusForever's seed), ids, counts, names, one transaction for every row.
+    let starts = characters.start_locations().await.unwrap();
+    assert_eq!(starts.len(), 24);
+    let novice = starts.iter().find(|l| (l.race, l.faction, l.creation_start) == (1, 167, 4)).unwrap();
+    assert_eq!((novice.world_id, novice.position), (3460, [29.1286, -853.8716, -560.188]));
+    assert_eq!(characters.max_ids().await.unwrap(), (40, 3));
+    assert_eq!(characters.character_count(id).await.unwrap(), 2);
+    assert!(characters.name_exists("étoile").await.unwrap(), "the collation ignores case");
+    assert!(!characters.name_exists("Nobody").await.unwrap());
+    let new = NewCharacter {
+        id: 41,
+        account_id: id,
+        name: "Nouvelle Étoile".into(),
+        race: 1,
+        sex: 0,
+        class: 1,
+        faction_id: 167,
+        active_path: 2,
+        total_xp: 0,
+        world_id: 3460,
+        location: [29.1286, -853.8716, -560.188],
+        paths: (0..4).map(|p| (p, p == 2)).collect(),
+        customisations: vec![(1, 5), (3, 0)],
+        appearance: vec![(20, 77)],
+        bones: vec![0.5, -0.25],
+        spells: vec![(5000, 1)],
+        shortcuts: vec![ActionShortcut { spec_index: 0, location: 0, shortcut_type: 4, object_id: 5000, tier: 1 }],
+        stats: vec![(0, 800.0), (10, 1.0)],
+        items: vec![NewItem {
+            id: 4,
+            item_id: 100,
+            location: 0,
+            bag_index: 0,
+            stack_count: 1,
+            durability: 1.0,
+            ..Default::default()
+        }],
+    };
+    characters.create_character(&new).await.unwrap();
+    assert!(matches!(characters.create_character(&new).await, Err(DbError::Sql(_))), "same id: nothing written");
+    let listed = characters.characters(id).await.unwrap();
+    let created = listed.iter().find(|c| c.id == 41).unwrap();
+    assert_eq!((created.name.as_str(), created.level, created.active_costume_index), ("Nouvelle Étoile", 0, -1));
+    assert_eq!(
+        (created.appearance.as_slice(), created.bones.as_slice()),
+        ([(20, 77)].as_slice(), [0.5, -0.25].as_slice())
+    );
+    assert_eq!(
+        (created.level_stat, created.equipped.as_slice()),
+        (Some(1.0), [EquippedItem { bag_index: 0, item_id: 100 }].as_slice())
+    );
+    let character_sql = |sql: &str| server.sql(Some("nexus_forever_character"), sql).unwrap();
+    character_sql(
+        "CREATE TABLE counts AS SELECT \
+         (SELECT COUNT(*) FROM character_path WHERE id = 41 AND unlocked = 1 AND path = 2) AS unlocked_path, \
+         (SELECT COUNT(*) FROM character_path WHERE id = 41) AS paths, \
+         (SELECT COUNT(*) FROM character_customisation WHERE id = 41) AS customisations, \
+         (SELECT COUNT(*) FROM character_spell WHERE id = 41) AS spells, \
+         (SELECT COUNT(*) FROM character_action_set_shortcut WHERE id = 41) AS shortcuts, \
+         (SELECT COUNT(*) FROM `character` WHERE id = 41 AND activePath = 2 AND totalXp = 0 AND worldId = 3460) AS row_ok;",
+    );
+    let counts: (i64, i64, i64, i64, i64, i64) =
+        sqlx::query_as("SELECT unlocked_path, paths, customisations, spells, shortcuts, row_ok FROM counts")
+            .fetch_one(characters.pool())
+            .await
+            .unwrap();
+    assert_eq!(counts, (1, 4, 2, 1, 1, 1));
+    assert_eq!(characters.max_ids().await.unwrap(), (41, 4));
+
+    // Account currencies are spent only when there is enough.
+    assert!(auth.spend_currency(id, 11, 3).await.unwrap());
+    assert!(!auth.spend_currency(id, 11, 3).await.unwrap());
+    assert!(!auth.spend_currency(id, 13, 1).await.unwrap(), "no such currency row");
+    assert_eq!(auth.account_data(id, 1).await.unwrap().currencies, [(6, 1500), (11, 2)]);
+
+    // Deletion: blockers, then NexusForever's soft delete.
+    assert_eq!(characters.deletion_blockers(id, 20).await.unwrap(), Some(DeletionBlockers::default()));
+    assert_eq!(characters.deletion_blockers(id, 40).await.unwrap(), None, "another account's character");
+    assert_eq!(characters.deletion_blockers(id, 30).await.unwrap(), None, "already deleted");
+    character_sql(
+        "INSERT INTO character_mail (id, recipientId) VALUES (1, 20), (2, 10); \
+         INSERT INTO character_mail_attachment VALUES (1, 0, 99); \
+         INSERT INTO guild (id, leaderId, name) VALUES (1, 20, 'Led'), (2, 20, 'Gone'), (3, 10, 'Other'); \
+         UPDATE guild SET deleteTime = NOW() WHERE id = 2; \
+         INSERT INTO guild_member (id, characterId) VALUES (1, 20), (2, 20), (3, 20), (3, 10);",
+    );
+    let blocked = DeletionBlockers { mail_with_attachments: true, guilds_led: 1 };
+    assert_eq!(characters.deletion_blockers(id, 20).await.unwrap(), Some(blocked));
+    assert_eq!(
+        characters.deletion_blockers(id, 10).await.unwrap(),
+        Some(DeletionBlockers { mail_with_attachments: false, guilds_led: 1 })
+    );
+    let now = chrono::Utc::now().naive_utc();
+    assert!(!characters.delete_character(id + 1, 10, now).await.unwrap(), "not the account's character");
+    assert!(characters.delete_character(id, 10, now).await.unwrap());
+    assert!(!characters.delete_character(id, 10, now).await.unwrap(), "already deleted");
+    let (name, original): (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT name, originalName FROM `character` WHERE id = 10")
+            .fetch_one(characters.pool())
+            .await
+            .unwrap();
+    assert_eq!((name, original.as_deref()), (None, Some("Second")));
+    assert!(!characters.name_exists("Second").await.unwrap(), "the name is free again");
+    assert_eq!(characters.character_count(id).await.unwrap(), 2);
+
     auth.pool().close().await;
     characters.pool().close().await;
 }

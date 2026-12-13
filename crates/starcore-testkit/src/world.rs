@@ -7,7 +7,10 @@ use starcore_protocol::message::{
     ClientMessageWrite, Packet, ServerMessageRead, encrypt_client_message, unwrap_server_frame,
 };
 use starcore_protocol::messages::shared::ServerHello;
-use starcore_protocol::messages::world::{ClientCharacterList, ClientHelloRealm, ClientRealmList, ServerRealmList};
+use starcore_protocol::messages::world::{
+    ClientCharacterCreate, ClientCharacterDelete, ClientCharacterList, ClientCharacterSelect, ClientHelloRealm,
+    ClientRealmList, ServerCharacterCreate, ServerCharacterDeleteResult, ServerCharacterSelectFail, ServerRealmList,
+};
 use starcore_protocol::{CLIENT_BUILD, Opcode};
 use starcore_world::character_list::CharacterScreen;
 use std::time::Duration;
@@ -71,6 +74,25 @@ impl WorldClient {
 
     pub async fn realm_list(&mut self) -> Result<ServerRealmList, ClientError> {
         self.send(&ClientRealmList).await?;
+        self.expect().await
+    }
+
+    pub async fn create_character(
+        &mut self,
+        request: &ClientCharacterCreate,
+    ) -> Result<ServerCharacterCreate, ClientError> {
+        self.send(request).await?;
+        self.expect().await
+    }
+
+    pub async fn delete_character(&mut self, character_id: u64) -> Result<ServerCharacterDeleteResult, ClientError> {
+        self.send(&ClientCharacterDelete { character_id }).await?;
+        self.expect().await
+    }
+
+    /// Asks to enter the world; StarCore refuses for now.
+    pub async fn select_character(&mut self, character_id: u64) -> Result<ServerCharacterSelectFail, ClientError> {
+        self.send(&ClientCharacterSelect { character_id }).await?;
         self.expect().await
     }
 

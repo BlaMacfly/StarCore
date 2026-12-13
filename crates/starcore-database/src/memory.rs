@@ -1,9 +1,13 @@
 //! In-memory stores, for tests and for running the servers without a database.
 
-use crate::model::{Account, AccountData, CharacterSummary, Realm, RealmMessageRow, Suspension};
+use crate::model::{
+    Account, AccountData, CharacterSummary, DeletionBlockers, EquippedItem, NewCharacter, Realm, RealmMessageRow,
+    StartLocation, Suspension,
+};
 use crate::rbac::{self, RoleDefinition, effective_permissions, permission, role};
 use crate::{AuthStore, CharacterStore, DbError};
-use std::collections::BTreeSet;
+use chrono::NaiveDateTime;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 #[derive(Debug)]
@@ -210,13 +214,35 @@ impl AuthStore for MemoryAuthStore {
             permissions: effective_permissions(&roles, &own, &state.known_permissions),
         })
     }
+
+    async fn spend_currency(&self, account_id: u32, currency: u8, amount: u64) -> Result<bool, DbError> {
+        let mut state = self.state();
+        match state.currencies.iter_mut().find(|(a, c, _)| (*a, *c) == (account_id, currency)) {
+            Some((_, _, held)) if *held >= amount => {
+                *held -= amount;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
 }
 
 /// A character database held in memory.
 #[derive(Debug, Clone, Default)]
 pub struct MemoryCharacterStore {
-    /// Characters, and whether they are deleted.
-    characters: Arc<Mutex<Vec<(CharacterSummary, bool)>>>,
+    state: Arc<Mutex<CharacterState>>,
+}
+
+#[derive(Debug, Default)]
+struct CharacterState {
+    /// Characters, and their deletion time.
+    characters: Vec<(CharacterSummary, Option<NaiveDateTime>)>,
+    /// Characters written by `create_character`, by id.
+    created: HashMap<u64, NewCharacter>,
+    start_locations: Vec<StartLocation>,
+    /// Deletion blockers by character id.
+    blockers: HashMap<u64, DeletionBlockers>,
+    max_item_id: u64,
 }
 
 impl MemoryCharacterStore {
@@ -224,37 +250,144 @@ impl MemoryCharacterStore {
         Self::default()
     }
 
-    fn characters_mut(&self) -> MutexGuard<'_, Vec<(CharacterSummary, bool)>> {
-        self.characters.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    fn state(&self) -> MutexGuard<'_, CharacterState> {
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Adds a character as is (its id must be unique).
     pub fn add_character(&self, character: CharacterSummary) {
-        self.characters_mut().push((character, false));
+        self.state().characters.push((character, None));
     }
 
     /// Marks a character deleted, as `deleteTime` does.
     pub fn mark_deleted(&self, id: u64) {
-        for (character, deleted) in self.characters_mut().iter_mut() {
+        for (character, deleted) in self.state().characters.iter_mut() {
             if character.id == id {
-                *deleted = true;
+                *deleted = Some(NaiveDateTime::default());
             }
         }
+    }
+
+    pub fn add_start_location(&self, location: StartLocation) {
+        self.state().start_locations.push(location);
+    }
+
+    pub fn set_deletion_blockers(&self, character_id: u64, blockers: DeletionBlockers) {
+        self.state().blockers.insert(character_id, blockers);
+    }
+
+    /// A character as `create_character` received it.
+    pub fn created(&self, id: u64) -> Option<NewCharacter> {
+        self.state().created.get(&id).cloned()
+    }
+
+    /// When a character was deleted, if it was.
+    pub fn delete_time(&self, id: u64) -> Option<NaiveDateTime> {
+        self.state().characters.iter().find(|(c, _)| c.id == id).and_then(|(_, time)| *time)
+    }
+}
+
+/// What the character list reads back of a new character.
+fn summary(c: &NewCharacter) -> CharacterSummary {
+    let mut equipped: Vec<EquippedItem> = c
+        .items
+        .iter()
+        .filter(|i| i.location == 0)
+        .map(|i| EquippedItem { bag_index: i.bag_index, item_id: i.item_id })
+        .collect();
+    equipped.sort_by_key(|i| i.bag_index);
+    let mut appearance = c.appearance.clone();
+    appearance.sort_unstable();
+    CharacterSummary {
+        id: c.id,
+        account_id: c.account_id,
+        name: c.name.clone(),
+        sex: c.sex,
+        race: c.race,
+        class: c.class,
+        level: 0,
+        faction_id: c.faction_id,
+        active_path: c.active_path.into(),
+        world_id: c.world_id,
+        world_zone_id: 0,
+        location: c.location,
+        active_costume_index: -1,
+        last_online: None,
+        appearance,
+        bones: c.bones.clone(),
+        level_stat: c.stats.iter().find(|(stat, _)| *stat == 10).map(|&(_, value)| value),
+        equipped,
     }
 }
 
 impl CharacterStore for MemoryCharacterStore {
     async fn characters(&self, account_id: u32) -> Result<Vec<CharacterSummary>, DbError> {
         let mut characters: Vec<CharacterSummary> = self
-            .characters_mut()
+            .state()
+            .characters
             .iter()
-            .filter(|(c, deleted)| c.account_id == account_id && !deleted)
+            .filter(|(c, deleted)| c.account_id == account_id && deleted.is_none())
             .map(|(c, _)| c.clone())
             .collect();
         characters.sort_by_key(|c| c.id);
         Ok(characters)
     }
+
+    async fn max_ids(&self) -> Result<(u64, u64), DbError> {
+        let state = self.state();
+        Ok((state.characters.iter().map(|(c, _)| c.id).max().unwrap_or(0), state.max_item_id))
+    }
+
+    async fn start_locations(&self) -> Result<Vec<StartLocation>, DbError> {
+        Ok(self.state().start_locations.clone())
+    }
+
+    async fn character_count(&self, account_id: u32) -> Result<u32, DbError> {
+        Ok(self.characters(account_id).await?.len() as u32)
+    }
+
+    async fn name_exists(&self, name: &str) -> Result<bool, DbError> {
+        // Like StarHome's case-insensitive collation.
+        let name = name.to_lowercase();
+        Ok(self.state().characters.iter().any(|(c, deleted)| deleted.is_none() && c.name.to_lowercase() == name))
+    }
+
+    async fn create_character(&self, character: &NewCharacter) -> Result<(), DbError> {
+        let mut state = self.state();
+        if state.characters.iter().any(|(c, _)| c.id == character.id) {
+            return Err(DbError::Integrity(format!("character {} already exists", character.id)));
+        }
+        let max_item = character.items.iter().map(|i| i.id).max().unwrap_or(0);
+        state.max_item_id = state.max_item_id.max(max_item);
+        state.characters.push((summary(character), None));
+        state.created.insert(character.id, character.clone());
+        Ok(())
+    }
+
+    async fn deletion_blockers(&self, account_id: u32, character_id: u64) -> Result<Option<DeletionBlockers>, DbError> {
+        let state = self.state();
+        let owned = state
+            .characters
+            .iter()
+            .any(|(c, deleted)| c.id == character_id && c.account_id == account_id && deleted.is_none());
+        Ok(owned.then(|| state.blockers.get(&character_id).copied().unwrap_or_default()))
+    }
+
+    async fn delete_character(
+        &self,
+        account_id: u32,
+        character_id: u64,
+        delete_time: NaiveDateTime,
+    ) -> Result<bool, DbError> {
+        let mut state = self.state();
+        let found = state
+            .characters
+            .iter_mut()
+            .find(|(c, deleted)| c.id == character_id && c.account_id == account_id && deleted.is_none());
+        Ok(found.map(|(_, deleted)| *deleted = Some(delete_time)).is_some())
+    }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;

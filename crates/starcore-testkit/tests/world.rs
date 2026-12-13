@@ -1,15 +1,25 @@
-//! The whole login down to the character screen, over TCP on ephemeral ports: STS, Auth, then the world server.
+//! The whole login down to the character screen, over TCP on ephemeral ports: STS, Auth, then the world server;
+//! then character creation and deletion.
 
 use starcore_auth::AuthConfig;
 use starcore_crypto::srp6::generate_salt_and_verifier;
 use starcore_database::rbac::{permission, role};
-use starcore_database::{CharacterSummary, MemoryAuthStore, MemoryCharacterStore, Realm, RealmMessageRow};
+use starcore_database::{
+    AuthStore, CharacterSummary, DeletionBlockers, MemoryAuthStore, MemoryCharacterStore, Realm, RealmMessageRow,
+    StartLocation,
+};
 use starcore_protocol::messages::auth::ServerRealmInfo;
-use starcore_protocol::messages::world::{AccountTier, RealmStatus};
+use starcore_protocol::messages::world::{
+    AccountTier, CharacterModifyResult, CharacterSelectResult, ClientCharacterCreate, Customisations, RealmStatus,
+};
 use starcore_sts::StsConfig;
 use starcore_testkit::{AuthClient, AuthOutcome, StsClient, WorldClient};
+use starcore_world::customisation::{Customisation, CustomisationEntry};
+use starcore_world::game_data::{CreationEntry, ItemEntry};
+use starcore_world::names::NameFilter;
 use starcore_world::session::World;
 use starcore_world::{GameData, WorldConfig};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -34,6 +44,16 @@ impl Servers {
         let (salt, verifier) = generate_salt_and_verifier(EMAIL, PASSWORD).unwrap();
         let account_id = store.add_account(EMAIL, &salt, &verifier);
         let characters = MemoryCharacterStore::new();
+        for creation_start in [4, 5] {
+            characters.add_start_location(StartLocation {
+                race: 1,
+                faction: 167,
+                creation_start,
+                world_id: 3460,
+                position: [29.1, -853.8, -560.1],
+                rotation: [-2.75, 0.0, 0.0],
+            });
+        }
 
         let shutdown = CancellationToken::new();
         let bind = || TcpListener::bind("127.0.0.1:0");
@@ -64,12 +84,8 @@ impl Servers {
 
         tokio::spawn(starcore_sts::serve(sts_listener, store.clone(), StsConfig::default(), shutdown.clone()));
         tokio::spawn(starcore_auth::serve(auth_listener, store.clone(), AuthConfig::default(), shutdown.clone()));
-        let world_state = World {
-            auth: store.clone(),
-            characters: characters.clone(),
-            game: Arc::new(GameData::default()),
-            config: WorldConfig { realm_check_timeout: std::time::Duration::from_millis(500), ..Default::default() },
-        };
+        let config = WorldConfig { realm_check_timeout: std::time::Duration::from_millis(500), ..Default::default() };
+        let world_state = World::new(store.clone(), characters.clone(), Arc::new(game_data()), config).await.unwrap();
         tokio::spawn(starcore_world::serve(world_listener, world_state, shutdown.clone()));
         Self { store, characters, account_id, sts, auth, world, shutdown }
     }
@@ -95,6 +111,67 @@ impl Servers {
 impl Drop for Servers {
     fn drop(&mut self) {
         self.shutdown.cancel();
+    }
+}
+
+/// Game tables for one creation choice (exile human, male) and its level 50 variant.
+fn game_data() -> GameData {
+    let item = ItemEntry {
+        item2_type_id: 10,
+        item_display_id: 321,
+        item2_family_id: 1,
+        max_stack_count: 1,
+        ..Default::default()
+    };
+    let entry = |start| CreationEntry {
+        class_id: 1,
+        race_id: 1,
+        sex: 0,
+        faction_id: 167,
+        item_ids: vec![100],
+        start,
+        xp: 0,
+        entitlement_id_required: 0,
+    };
+    let race = CustomisationEntry {
+        race: 1,
+        sex: 0,
+        item_slot: 0,
+        item_display_id: 0,
+        flags: 6,
+        labels: [30, 0],
+        values: [1, 0],
+    };
+    let look = CustomisationEntry {
+        race: 1,
+        sex: 0,
+        item_slot: 20,
+        item_display_id: 77,
+        flags: 2,
+        labels: [1, 0],
+        values: [1, 0],
+    };
+    GameData {
+        items: HashMap::from([(100, item)]),
+        item_slots: HashMap::from([(10, 1)]),
+        equipped_slot_flags: HashMap::from([(1, 1)]),
+        item_family_flags: HashMap::from([(1, 0)]),
+        creation: HashMap::from([(1, entry(4)), (2, entry(5))]),
+        xp_per_level: vec![(1, 0), (2, 100)],
+        level_one_spells: HashMap::from([(1, vec![5000, 5001])]),
+        customisation: Customisation::new(&[(1, 0), (30, 167)], &[(2, 1, 1)], &[race, look]),
+        names: NameFilter::new(&[("darn".into(), 0)]),
+        ..Default::default()
+    }
+}
+
+fn create(creation_id: u32, name: &str) -> ClientCharacterCreate {
+    ClientCharacterCreate {
+        character_creation_id: creation_id,
+        name: name.into(),
+        path: 1,
+        customisations: Customisations(vec![(1, 1)]),
+        bones: vec![0.5, -0.25],
     }
 }
 
@@ -174,4 +251,77 @@ async fn a_wrong_session_key_is_disconnected() {
     let mut world = WorldClient::connect(servers.world).await.unwrap();
     let answer = tokio::time::timeout(std::time::Duration::from_millis(300), world.character_list()).await;
     assert!(answer.is_err(), "no character list before ClientHelloRealm");
+}
+
+#[tokio::test]
+async fn characters_are_created_listed_and_deleted() {
+    use CharacterModifyResult::*;
+    let servers = Servers::start().await;
+    let mut world = servers.world_client().await;
+
+    let created = world.create_character(&create(1, "Étoile Filante")).await.unwrap();
+    assert_eq!((created.result, created.character_id, created.world_id), (CreateOk, 1, 3460));
+    let stored = servers.characters.created(1).unwrap();
+    assert_eq!(
+        (stored.account_id, stored.race, stored.faction_id, stored.active_path),
+        (servers.account_id, 1, 167, 1)
+    );
+    assert_eq!(stored.appearance, [(20, 77)]);
+    assert_eq!(stored.spells, [(5000, 1), (5001, 1)]);
+    assert_eq!(stored.items.iter().map(|i| (i.item_id, i.location, i.bag_index)).collect::<Vec<_>>(), [(100, 0, 0)]);
+
+    let screen = world.character_list().await.unwrap();
+    let listed = &screen.list.characters[0];
+    assert_eq!((listed.name.as_str(), listed.level, listed.world_id), ("Étoile Filante", 1, 3460));
+    assert_eq!(listed.gear.iter().map(|g| (g.slot, g.display_id)).collect::<Vec<_>>(), [(1, 321)]);
+    assert_eq!(listed.appearance.iter().map(|a| (a.slot, a.display_id)).collect::<Vec<_>>(), [(20, 77)]);
+
+    // Refusals. Results above 7 reach the client cut to 3 bits, as with NexusForever.
+    let refused = |name: &str, id| create(id, name);
+    assert_eq!(world.create_character(&refused("étoile filante", 1)).await.unwrap().result, CreateFailedUniqueName);
+    assert_eq!(world.create_character(&refused("Darned Thing", 1)).await.unwrap().result, DeleteFailedGuildMaster);
+    assert_eq!(world.create_character(&refused("Lonely", 1)).await.unwrap().result, DeleteFailedGuildMaster);
+    assert_eq!(world.create_character(&refused("Gamma Ray", 2)).await.unwrap().result, DeleteFailed, "no token");
+    assert_eq!(world.create_character(&refused("Gamma Ray", 9)).await.unwrap().result, CreateFailed, "unknown entry");
+    let mut bad = create(1, "Gamma Ray");
+    bad.customisations = Customisations(vec![(1, 2)]);
+    assert_eq!(world.create_character(&bad).await.unwrap().result, CreateFailed, "invalid customisation");
+    bad.customisations = Customisations(vec![(1, 1), (1, 1)]);
+    assert_eq!(world.create_character(&bad).await.unwrap().result, CreateFailed, "a label twice");
+    bad = create(1, "Gamma Ray");
+    bad.path = 5;
+    assert_eq!(world.create_character(&bad).await.unwrap().result, CreateFailed, "no such path");
+
+    // A level 50 character spends a promotion token (read at realm login).
+    servers.store.set_currency(servers.account_id, 13, 1);
+    let mut world = servers.world_client().await;
+    let created = world.create_character(&create(2, "Gamma Ray")).await.unwrap();
+    assert_eq!((created.result, created.character_id), (CreateOk, 2));
+    let tokens = servers.store.account_data(servers.account_id, 1).await.unwrap().currencies;
+    assert_eq!(tokens, [(13, 0)]);
+    // Two slots, two characters.
+    assert_eq!(world.create_character(&create(1, "Third Wheel")).await.unwrap().result, CreateFailed, "account full");
+
+    // Deletion: not someone else's character, not a guild leader, not with mail attachments.
+    servers.characters.add_character(character(50, servers.account_id + 1, "Someone Else", 1));
+    assert_eq!(world.delete_character(50).await.unwrap().result, DeleteFailed);
+    servers.characters.set_deletion_blockers(2, DeletionBlockers { mail_with_attachments: false, guilds_led: 2 });
+    let answer = world.delete_character(2).await.unwrap();
+    assert_eq!((answer.result, answer.data), (DeleteFailed, 2));
+    servers.characters.set_deletion_blockers(2, DeletionBlockers { mail_with_attachments: true, guilds_led: 0 });
+    assert_eq!(world.delete_character(2).await.unwrap().data, 0);
+
+    let answer = world.delete_character(1).await.unwrap();
+    assert_eq!((answer.result, answer.data), (DeleteOk, 0));
+    assert!(servers.characters.delete_time(1).is_some());
+    assert_eq!(world.delete_character(1).await.unwrap().result, DeleteFailed, "already deleted");
+    let names: Vec<String> =
+        world.character_list().await.unwrap().list.characters.into_iter().map(|c| c.name).collect();
+    assert_eq!(names, ["Gamma Ray"]);
+    // The name of a deleted character is free again; ids keep growing.
+    let created = world.create_character(&create(1, "Étoile Filante")).await.unwrap();
+    assert_eq!((created.result, created.character_id), (CreateOk, 3));
+
+    // Entering the world is not available yet.
+    assert_eq!(world.select_character(3).await.unwrap().result, CharacterSelectResult::Failed);
 }

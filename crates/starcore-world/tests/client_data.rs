@@ -35,3 +35,58 @@ fn game_data_of_the_client() {
     assert_eq!(account(vec![(12, 4)], &[]).character_slots(&game), 6);
     assert_eq!(account(vec![(12, 4)], &[permission::SIGNATURE]).character_slots(&game), 6);
 }
+
+#[test]
+#[ignore = "needs client data: set STARCORE_TEST_DATA and run with --include-ignored"]
+fn every_creation_choice_of_the_client_builds() {
+    use starcore_database::StartLocation;
+    use starcore_protocol::messages::world::ClientCharacterCreate;
+    use starcore_world::character_create::{Ids, build, start_locations};
+
+    let game = GameData::load(&tbl_dir()).unwrap();
+    for name in ["Étoile Filante", "Jean Dupont"] {
+        assert!(game.names.is_valid(name), "{name} is refused");
+    }
+
+    // NexusForever's character_create rows cover starts 3, 4 and 5 for each race and faction with a race entry;
+    // any location will do here.
+    let mut rows = Vec::new();
+    for entry in game.creation.values() {
+        for creation_start in [3, 4, 5] {
+            rows.push(StartLocation {
+                race: entry.race_id as u8,
+                faction: entry.faction_id as u16,
+                creation_start,
+                ..Default::default()
+            });
+        }
+    }
+    let starts = start_locations(rows);
+    let ids = Ids::default();
+    let (mut built, mut failures) = (0, Vec::new());
+    for (&id, entry) in &game.creation {
+        if ![3, 4, 5].contains(&entry.start) {
+            continue;
+        }
+        if !game.customisation.validate(entry.race_id, entry.sex, entry.faction_id, &[]) {
+            failures.push((id, "customisation"));
+            continue;
+        }
+        let request = ClientCharacterCreate {
+            character_creation_id: id,
+            name: "Jean Dupont".into(),
+            path: 1,
+            ..Default::default()
+        };
+        match build(&game, &starts, &ids, 1, &request, entry) {
+            Ok(character) => {
+                assert!(!character.items.is_empty(), "creation {id} has no starting item");
+                assert!(!character.spells.is_empty(), "class {} has no level 1 spell", entry.class_id);
+                built += 1;
+            }
+            Err(reason) => failures.push((id, reason)),
+        }
+    }
+    assert!(failures.is_empty(), "creation entries that do not build: {failures:?}");
+    assert!(built > 200, "{built} creation entries built");
+}

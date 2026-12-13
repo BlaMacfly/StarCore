@@ -15,9 +15,10 @@ schema unchanged**, so that an existing installation (accounts, characters) keep
 swapped on the same data.
 
 > **Status: early development.** The login servers (STS and Auth) and the world server's character screen (realm
-> login, character list, realm list) work: they are checked byte for byte against NexusForever and tested end to end
-> with a headless client, on a real MariaDB carrying NexusForever's schema. They have not yet been tried with the real
-> game client. Character creation and deletion come next; StarCore cannot run the game world itself yet.
+> login, character list, creation and deletion, realm list) work: they are checked byte for byte against NexusForever
+> and tested end to end with a headless client, on a real MariaDB carrying NexusForever's schema. They have not yet
+> been tried with the real game client. StarCore cannot run the game world itself yet: selecting a character to enter
+> the world is refused.
 
 ## Goals
 
@@ -43,7 +44,7 @@ The plan, phase by phase, is in [`docs/roadmap.md`](docs/roadmap.md); the study 
 | `crates/starcore-database` | NexusForever's auth and character databases (sqlx), schema check, in-memory stores |
 | `crates/starcore-sts` | STS server (port 6600): SRP6 login, game tokens |
 | `crates/starcore-auth` | Auth server (port 23115): game token check, realm hand-off |
-| `crates/starcore-world` | World server (port 24000): realm login, character screen, realm list |
+| `crates/starcore-world` | World server (port 24000): realm login, character screen, character creation and deletion, realm list |
 | `crates/starcore-server` | the `starcore` executable: configuration, logs, servers, account commands |
 | `crates/starcore-testkit` | headless client and disposable MariaDB for integration tests |
 | `starcore.example.toml` | configuration template |
@@ -93,6 +94,10 @@ The client is pointed at StarCore as at NexusForever (`/auth=` and `/sts=` on it
 to is the first row of the `server` table whose world server answers: StarCore's own, at the row's address and port
 (`realm_id` in `[world]`). StarCore and NexusForever's servers cannot listen on the same ports at the same time: stop
 those, or disable StarCore's servers you do not want (`enabled = false`).
+
+New characters start where the `character_create` table of the character database says (NexusForever's migrations
+fill it). Like NexusForever, StarCore numbers new characters and items after the highest ids it finds at startup, so
+it must be the only server creating characters in that database.
 
 ## Game data
 

@@ -3,9 +3,13 @@
 //! On connect the server sends `ServerHello` (connection type 11), encrypted with the build key like everything the
 //! client and server exchange until `ClientHelloRealm`. That message carries the session key the auth server stored
 //! in `account.sessionKey`; once the account is found, both directions switch to a key derived from it. Then the
-//! client asks for the character list, the realm list, and so on.
+//! client asks for the character list, the realm list, creates and deletes characters, and so on.
+//!
+//! Entering the world (`ClientCharacterSelect`) is refused until StarCore runs the game world (roadmap phase 3).
 
 use crate::account::WorldAccount;
+use crate::character_create::{self, Ids, StartLocations, start_locations};
+use crate::character_delete;
 use crate::character_list::character_screen;
 use crate::game_data::GameData;
 use crate::realm_list::realm_list;
@@ -18,7 +22,10 @@ use starcore_database::{AuthStore, CharacterStore, DbError};
 use starcore_protocol::frame::{Frame, FrameCodec, FrameError};
 use starcore_protocol::message::{encrypted_frame, unwrap_client_frame};
 use starcore_protocol::messages::shared::ServerHello;
-use starcore_protocol::messages::world::ClientHelloRealm;
+use starcore_protocol::messages::world::{
+    CharacterSelectResult, ClientCharacterCreate, ClientCharacterDelete, ClientCharacterSelect, ClientHelloRealm,
+    ServerCharacterSelectFail,
+};
 use starcore_protocol::{CLIENT_BUILD, Opcode, ReadError, ServerMessage};
 use std::sync::Arc;
 use std::time::Duration;
@@ -56,6 +63,19 @@ pub struct World<A, C> {
     pub characters: C,
     pub game: Arc<GameData>,
     pub config: WorldConfig,
+    /// Ids of new characters and items.
+    pub ids: Ids,
+    /// `character_create`, read at startup like NexusForever.
+    pub start_locations: StartLocations,
+}
+
+impl<A: AuthStore, C: CharacterStore> World<A, C> {
+    /// Reads from the character database what the world keeps in memory: the next ids and the start locations.
+    pub async fn new(auth: A, characters: C, game: Arc<GameData>, config: WorldConfig) -> Result<Self, DbError> {
+        let (max_character, max_item) = characters.max_ids().await?;
+        let starts = start_locations(characters.start_locations().await?);
+        Ok(Self { auth, characters, game, config, ids: Ids::after(max_character, max_item), start_locations: starts })
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -113,7 +133,7 @@ where
             return Ok(());
         };
         let packet = unwrap_client_frame(&incoming, &crypt)?;
-        match (packet.known_opcode(), &account) {
+        match (packet.known_opcode(), account.as_mut()) {
             (Some(Opcode::ClientHelloRealm), None) => {
                 let (hello, _) = packet.decode::<ClientHelloRealm>()?;
                 let session_key = hex::encode_upper(hello.session_key);
@@ -146,6 +166,22 @@ where
             (Some(Opcode::ClientRealmList), Some(_)) => {
                 let list = realm_list(&world.auth, world.config.realm_id, world.config.realm_check_timeout).await?;
                 framed.send(frame(&list, &crypt)).await?;
+            }
+            (Some(Opcode::ClientCharacterCreate), Some(account)) => {
+                let (request, _) = packet.decode::<ClientCharacterCreate>()?;
+                let answer = character_create::create(world, account, &request).await;
+                framed.send(frame(&answer, &crypt)).await?;
+            }
+            (Some(Opcode::ClientCharacterDelete), Some(account)) => {
+                let (request, _) = packet.decode::<ClientCharacterDelete>()?;
+                let answer = character_delete::delete(world, account.id, request.character_id).await;
+                framed.send(frame(&answer, &crypt)).await?;
+            }
+            (Some(Opcode::ClientCharacterSelect), Some(_)) => {
+                let (request, _) = packet.decode::<ClientCharacterSelect>()?;
+                tracing::info!(character = request.character_id, "entering the world is not available yet");
+                let answer = ServerCharacterSelectFail { result: CharacterSelectResult::Failed };
+                framed.send(frame(&answer, &crypt)).await?;
             }
             (Some(Opcode::ClientPregameKeepAlive), _) => {}
             (_, None) => {

@@ -18,10 +18,12 @@ pub mod schema;
 pub use config::DatabaseConfig;
 pub use memory::{MemoryAuthStore, MemoryCharacterStore};
 pub use model::{
-    Account, AccountData, AccountSummary, CharacterSummary, EquippedItem, Realm, RealmMessageRow, Suspension,
+    Account, AccountData, AccountSummary, ActionShortcut, CharacterSummary, DeletionBlockers, EquippedItem,
+    NewCharacter, NewItem, Realm, RealmMessageRow, StartLocation, Suspension,
 };
 pub use mysql::{AuthDatabase, CharacterDatabase};
 
+use chrono::NaiveDateTime;
 use std::future::Future;
 
 #[derive(Debug, thiserror::Error)]
@@ -74,10 +76,49 @@ pub trait AuthStore: Clone + Send + Sync + 'static {
         account_id: u32,
         default_role: u32,
     ) -> impl Future<Output = Result<AccountData, DbError>> + Send;
+
+    /// Takes `amount` of an account currency if the account has that much; `false` (and nothing taken) otherwise.
+    fn spend_currency(
+        &self,
+        account_id: u32,
+        currency: u8,
+        amount: u64,
+    ) -> impl Future<Output = Result<bool, DbError>> + Send;
 }
 
 /// What the world server needs from the character database (`nexus_forever_character`).
 pub trait CharacterStore: Clone + Send + Sync + 'static {
     /// The account's characters that are not deleted, by id.
     fn characters(&self, account_id: u32) -> impl Future<Output = Result<Vec<CharacterSummary>, DbError>> + Send;
+
+    /// The highest character id and item id in use (0 when there is none): new ids follow them, as in NexusForever.
+    fn max_ids(&self) -> impl Future<Output = Result<(u64, u64), DbError>> + Send;
+
+    /// The start locations (`character_create`).
+    fn start_locations(&self) -> impl Future<Output = Result<Vec<StartLocation>, DbError>> + Send;
+
+    /// How many characters of the account are not deleted.
+    fn character_count(&self, account_id: u32) -> impl Future<Output = Result<u32, DbError>> + Send;
+
+    /// Whether a character has this name, compared like the database does (deleted characters have none).
+    fn name_exists(&self, name: &str) -> impl Future<Output = Result<bool, DbError>> + Send;
+
+    /// Writes a new character and all its rows, or nothing.
+    fn create_character(&self, character: &NewCharacter) -> impl Future<Output = Result<(), DbError>> + Send;
+
+    /// What keeps one of the account's characters from being deleted; `None` if the account has no such character.
+    fn deletion_blockers(
+        &self,
+        account_id: u32,
+        character_id: u64,
+    ) -> impl Future<Output = Result<Option<DeletionBlockers>, DbError>> + Send;
+
+    /// Deletes one of the account's characters the way NexusForever does: `deleteTime` set, the name moved to
+    /// `originalName` (freeing it). `false` if the account has no such character.
+    fn delete_character(
+        &self,
+        account_id: u32,
+        character_id: u64,
+        delete_time: NaiveDateTime,
+    ) -> impl Future<Output = Result<bool, DbError>> + Send;
 }

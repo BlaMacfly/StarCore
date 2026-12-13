@@ -1,7 +1,8 @@
 //! MariaDB implementations, on NexusForever's `nexus_forever_auth` and `nexus_forever_character` schemas.
 
 use crate::model::{
-    Account, AccountData, AccountSummary, CharacterSummary, EquippedItem, Realm, RealmMessageRow, Suspension,
+    Account, AccountData, AccountSummary, CharacterSummary, DeletionBlockers, EquippedItem, NewCharacter, Realm,
+    RealmMessageRow, StartLocation, Suspension,
 };
 use crate::rbac::{RoleDefinition, effective_permissions};
 use crate::schema::{self, SchemaStatus};
@@ -256,6 +257,19 @@ impl AuthStore for AuthDatabase {
             permissions: effective_permissions(&roles, &own, &known),
         })
     }
+
+    async fn spend_currency(&self, account_id: u32, currency: u8, amount: u64) -> Result<bool, DbError> {
+        let result = sqlx::query(
+            "UPDATE account_currency SET amount = amount - ? WHERE id = ? AND currencyId = ? AND amount >= ?",
+        )
+        .bind(amount)
+        .bind(account_id)
+        .bind(currency)
+        .bind(amount)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
 }
 
 /// The character database.
@@ -389,5 +403,205 @@ impl CharacterStore for CharacterDatabase {
             }
         }
         Ok(characters)
+    }
+
+    async fn max_ids(&self) -> Result<(u64, u64), DbError> {
+        let (character,): (Option<u64>,) =
+            sqlx::query_as("SELECT MAX(id) FROM `character`").fetch_one(&self.pool).await?;
+        let (item,): (Option<u64>,) = sqlx::query_as("SELECT MAX(id) FROM item").fetch_one(&self.pool).await?;
+        Ok((character.unwrap_or(0), item.unwrap_or(0)))
+    }
+
+    async fn start_locations(&self) -> Result<Vec<StartLocation>, DbError> {
+        type Row = (u8, u16, u8, u32, f32, f32, f32, f32, f32, f32);
+        let rows: Vec<Row> =
+            sqlx::query_as("SELECT race, faction, creationStart, worldId, x, y, z, rx, ry, rz FROM character_create")
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| StartLocation {
+                race: r.0,
+                faction: r.1,
+                creation_start: r.2,
+                world_id: r.3,
+                position: [r.4, r.5, r.6],
+                rotation: [r.7, r.8, r.9],
+            })
+            .collect())
+    }
+
+    async fn character_count(&self, account_id: u32) -> Result<u32, DbError> {
+        let (count,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM `character` WHERE accountId = ? AND deleteTime IS NULL")
+                .bind(account_id)
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(u32::try_from(count).unwrap_or(u32::MAX))
+    }
+
+    async fn name_exists(&self, name: &str) -> Result<bool, DbError> {
+        let (exists,): (i64,) = sqlx::query_as("SELECT EXISTS(SELECT 1 FROM `character` WHERE name = ?)")
+            .bind(name)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(exists != 0)
+    }
+
+    async fn create_character(&self, c: &NewCharacter) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO `character` (id, accountId, name, race, sex, class, factionId, activePath, totalXp, \
+             locationX, locationY, locationZ, worldId, activeSpec) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+        )
+        .bind(c.id)
+        .bind(c.account_id)
+        .bind(&c.name)
+        .bind(c.race)
+        .bind(c.sex)
+        .bind(c.class)
+        .bind(c.faction_id)
+        .bind(u32::from(c.active_path))
+        .bind(c.total_xp)
+        .bind(c.location[0])
+        .bind(c.location[1])
+        .bind(c.location[2])
+        .bind(c.world_id)
+        .execute(&mut *tx)
+        .await?;
+        for &(path, unlocked) in &c.paths {
+            sqlx::query("INSERT INTO character_path (id, path, unlocked) VALUES (?, ?, ?)")
+                .bind(c.id)
+                .bind(path)
+                .bind(u8::from(unlocked))
+                .execute(&mut *tx)
+                .await?;
+        }
+        for &(label, value) in &c.customisations {
+            sqlx::query("INSERT INTO character_customisation (id, label, value) VALUES (?, ?, ?)")
+                .bind(c.id)
+                .bind(label)
+                .bind(value)
+                .execute(&mut *tx)
+                .await?;
+        }
+        for &(slot, display_id) in &c.appearance {
+            sqlx::query("INSERT INTO character_appearance (id, slot, displayId) VALUES (?, ?, ?)")
+                .bind(c.id)
+                .bind(slot)
+                .bind(display_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        for (index, &bone) in c.bones.iter().enumerate() {
+            let index = u8::try_from(index).map_err(|_| DbError::Integrity("more than 256 bones".into()))?;
+            sqlx::query("INSERT INTO character_bone (id, boneIndex, bone) VALUES (?, ?, ?)")
+                .bind(c.id)
+                .bind(index)
+                .bind(bone)
+                .execute(&mut *tx)
+                .await?;
+        }
+        for &(spell, tier) in &c.spells {
+            sqlx::query("INSERT INTO character_spell (id, spell4BaseId, tier) VALUES (?, ?, ?)")
+                .bind(c.id)
+                .bind(spell)
+                .bind(tier)
+                .execute(&mut *tx)
+                .await?;
+        }
+        for s in &c.shortcuts {
+            sqlx::query(
+                "INSERT INTO character_action_set_shortcut (id, specIndex, location, shortcutType, objectId, tier) \
+                 VALUES (?, ?, ?, ?, ?, ?)",
+            )
+            .bind(c.id)
+            .bind(s.spec_index)
+            .bind(s.location)
+            .bind(s.shortcut_type)
+            .bind(s.object_id)
+            .bind(s.tier)
+            .execute(&mut *tx)
+            .await?;
+        }
+        for &(stat, value) in &c.stats {
+            sqlx::query("INSERT INTO character_stats (id, stat, value) VALUES (?, ?, ?)")
+                .bind(c.id)
+                .bind(stat)
+                .bind(value)
+                .execute(&mut *tx)
+                .await?;
+        }
+        for item in &c.items {
+            sqlx::query(
+                "INSERT INTO item (id, ownerId, itemId, location, bagIndex, stackCount, charges, durability, \
+                 expirationTimeLeft) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(item.id)
+            .bind(c.id)
+            .bind(item.item_id)
+            .bind(item.location)
+            .bind(item.bag_index)
+            .bind(item.stack_count)
+            .bind(item.charges)
+            .bind(item.durability)
+            .bind(item.expiration_time_left)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn deletion_blockers(&self, account_id: u32, character_id: u64) -> Result<Option<DeletionBlockers>, DbError> {
+        let (owned,): (i64,) = sqlx::query_as(
+            "SELECT EXISTS(SELECT 1 FROM `character` WHERE id = ? AND accountId = ? AND deleteTime IS NULL)",
+        )
+        .bind(character_id)
+        .bind(account_id)
+        .fetch_one(&self.pool)
+        .await?;
+        if owned == 0 {
+            return Ok(None);
+        }
+        let (mail,): (i64,) = sqlx::query_as(
+            "SELECT EXISTS(SELECT 1 FROM character_mail m JOIN character_mail_attachment a ON a.id = m.id \
+             WHERE m.recipientId = ?)",
+        )
+        .bind(character_id)
+        .fetch_one(&self.pool)
+        .await?;
+        // NexusForever counts, among the live guilds the character belongs to, those it leads.
+        let (led,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM guild g JOIN guild_member m ON m.id = g.id \
+             WHERE m.characterId = ? AND g.leaderId = ? AND g.deleteTime IS NULL",
+        )
+        .bind(character_id)
+        .bind(character_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(Some(DeletionBlockers {
+            mail_with_attachments: mail != 0,
+            guilds_led: u32::try_from(led).unwrap_or(u32::MAX),
+        }))
+    }
+
+    async fn delete_character(
+        &self,
+        account_id: u32,
+        character_id: u64,
+        delete_time: NaiveDateTime,
+    ) -> Result<bool, DbError> {
+        // Single-table UPDATE assignments run left to right: originalName receives the name before it is cleared.
+        let result = sqlx::query(
+            "UPDATE `character` SET deleteTime = ?, originalName = name, name = NULL \
+             WHERE id = ? AND accountId = ? AND deleteTime IS NULL",
+        )
+        .bind(delete_time)
+        .bind(character_id)
+        .bind(account_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
     }
 }
