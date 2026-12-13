@@ -16,10 +16,11 @@ swapped on the same data.
 
 > **Status: early development.** The login servers (STS and Auth), the world server's character screen (realm login,
 > character list, creation and deletion, realm list) and the first steps in the world work: a character enters the
-> world, moves, sees the other players, talks to them (say, yell, emote), types commands in the chat, logs out and
-> finds itself back where it left. They are checked byte for byte against NexusForever and tested end to end with a
-> headless client, on a real MariaDB carrying NexusForever's schema; the world itself has not yet been tried with the
-> real game client. The world is still empty: no creatures, no combat, no quests.
+> world, moves, sees the other players and the creatures of NexusForever's world database, talks to them (say, yell,
+> emote), types commands in the chat, logs out and finds itself back where it left. They are checked byte for byte
+> against NexusForever and tested end to end with a headless client, on a real MariaDB carrying NexusForever's schema;
+> the world itself has not yet been tried with the real game client. The creatures stand still: no combat, no
+> vendors, no quests yet.
 
 ## Goals
 
@@ -42,10 +43,10 @@ The plan, phase by phase, is in [`docs/roadmap.md`](docs/roadmap.md); the study 
 | `crates/starcore-protocol` | bit stream, frames, opcodes, messages |
 | `crates/starcore-macros` | derive macros generating the bit-level encoding of messages |
 | `crates/starcore-data` | readers for the client's game tables (`.tbl`), text tables (`.bin`) and NexusForever's base maps (`.nfmap`) |
-| `crates/starcore-database` | NexusForever's auth and character databases (sqlx), schema check, in-memory stores |
+| `crates/starcore-database` | NexusForever's auth, character and world databases (sqlx), schema check, in-memory stores |
 | `crates/starcore-sts` | STS server (port 6600): SRP6 login, game tokens |
 | `crates/starcore-auth` | Auth server (port 23115): game token check, realm hand-off |
-| `crates/starcore-world` | World server (port 24000): realm login, character screen, character creation and deletion, realm list; in the world: entry, visibility, movement, local chat, chat commands, logout and save |
+| `crates/starcore-world` | World server (port 24000): realm login, character screen, character creation and deletion, realm list; in the world: entry, creatures of the world database, visibility, movement, local chat, chat commands, logout and save |
 | `crates/starcore-locale` | translations of the server's messages (Fluent): `en-US`, `fr-FR` |
 | `crates/starcore-command` | server commands (NexusForever's): RBAC permissions, parameters, help, shutdown |
 | `crates/starcore-soap` | SOAP remote commands, compatible with TrinityCore's and AzerothCore's `executeCommand` |
@@ -83,8 +84,9 @@ cargo test -p starcore-data -p starcore-world --test client_data -- --include-ig
 
 ## Running
 
-Copy `starcore.example.toml` to `starcore.toml`, set the connections to NexusForever's auth and character databases
-(created and migrated by NexusForever; StarCore checks their migration version but never changes their schema) and
+Copy `starcore.example.toml` to `starcore.toml`, set the connections to NexusForever's auth, character and world
+databases (created and migrated by NexusForever; StarCore checks their migration version but never changes their
+schema; without `[database.world]`, the world database is looked for on the character database's server) and
 `data_directory`, the folder of extracted game data. Then:
 
 ```powershell
@@ -101,7 +103,9 @@ to is the first row of the `server` table whose world server answers: StarCore's
 those, or disable StarCore's servers you do not want (`enabled = false`).
 
 New characters start where the `character_create` table of the character database says (NexusForever's migrations
-fill it). Like NexusForever, StarCore numbers new characters and items after the highest ids it finds at startup, so
+fill it). The worlds are peopled from the world database, filled by
+[NexusForever.WorldDatabase](https://github.com/NexusForever/NexusForever.WorldDatabase)'s files; StarCore only
+reads it. Like NexusForever, StarCore numbers new characters and items after the highest ids it finds at startup, so
 it must be the only server creating characters in that database.
 
 ### Commands: console and SOAP

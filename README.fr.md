@@ -16,11 +16,12 @@ serveurs peuvent se relayer sur les mêmes données.
 
 > **État : début du développement.** Les serveurs de connexion (STS et Auth), l'écran des personnages du serveur de
 > monde (connexion au royaume, liste, création et suppression des personnages, liste des royaumes) et les premiers pas
-> dans le monde fonctionnent : un personnage entre dans le monde, se déplace, voit les autres joueurs, leur parle (dire,
-> crier, emote), tape des commandes dans la discussion, se déconnecte et se retrouve là où il était. Ils sont vérifiés
-> octet par octet contre NexusForever et testés de bout en bout avec un client sans interface, sur un vrai MariaDB
-> portant le schéma de NexusForever ; le monde lui-même n'a pas encore été essayé avec le vrai client du jeu. Le monde
-> est encore vide : ni créatures, ni combats, ni quêtes.
+> dans le monde fonctionnent : un personnage entre dans le monde, se déplace, voit les autres joueurs et les créatures
+> de la base monde de NexusForever, leur parle (dire, crier, emote), tape des commandes dans la discussion, se
+> déconnecte et se retrouve là où il était. Ils sont vérifiés octet par octet contre NexusForever et testés de bout en
+> bout avec un client sans interface, sur un vrai MariaDB portant le schéma de NexusForever ; le monde lui-même n'a pas
+> encore été essayé avec le vrai client du jeu. Les créatures restent immobiles : pas encore de combats, de vendeurs
+> ni de quêtes.
 
 ## Objectifs
 
@@ -45,10 +46,10 @@ principale du projet).
 | `crates/starcore-protocol` | flux de bits, trames, opcodes, messages |
 | `crates/starcore-macros` | macros de dérivation qui génèrent l'encodage bit à bit des messages |
 | `crates/starcore-data` | lecture des tables de jeu (`.tbl`) et des tables de textes (`.bin`) du client, et des cartes de base de NexusForever (`.nfmap`) |
-| `crates/starcore-database` | bases auth et personnages de NexusForever (sqlx), contrôle du schéma, stockages en mémoire |
+| `crates/starcore-database` | bases auth, personnages et monde de NexusForever (sqlx), contrôle du schéma, stockages en mémoire |
 | `crates/starcore-sts` | serveur STS (port 6600) : connexion SRP6, jetons de jeu |
 | `crates/starcore-auth` | serveur Auth (port 23115) : contrôle du jeton, envoi vers un royaume |
-| `crates/starcore-world` | serveur de monde (port 24000) : connexion au royaume, écran des personnages, création et suppression de personnages, liste des royaumes ; dans le monde : entrée, visibilité, déplacements, discussion locale, commandes dans la discussion, déconnexion et sauvegarde |
+| `crates/starcore-world` | serveur de monde (port 24000) : connexion au royaume, écran des personnages, création et suppression de personnages, liste des royaumes ; dans le monde : entrée, créatures de la base monde, visibilité, déplacements, discussion locale, commandes dans la discussion, déconnexion et sauvegarde |
 | `crates/starcore-locale` | traductions des messages du serveur (Fluent) : `en-US`, `fr-FR` |
 | `crates/starcore-command` | commandes du serveur (celles de NexusForever) : permissions RBAC, paramètres, aide, arrêt |
 | `crates/starcore-soap` | commandes à distance par SOAP, compatibles avec l'`executeCommand` de TrinityCore et d'AzerothCore |
@@ -87,9 +88,10 @@ cargo test -p starcore-data -p starcore-world --test client_data -- --include-ig
 
 ## Utilisation
 
-Copiez `starcore.example.toml` en `starcore.toml`, renseignez les connexions aux bases auth et personnages de
+Copiez `starcore.example.toml` en `starcore.toml`, renseignez les connexions aux bases auth, personnages et monde de
 NexusForever (créées et migrées par NexusForever ; StarCore vérifie leur version de migration mais ne modifie jamais
-leur schéma) et `data_directory`, le dossier des données de jeu extraites. Puis :
+leur schéma ; sans section `[database.world]`, la base monde est cherchée sur le serveur de la base personnages) et
+`data_directory`, le dossier des données de jeu extraites. Puis :
 
 ```powershell
 starcore account create joueur@exemple.fr MonMotDePasse  # --role game-master|administrator
@@ -106,7 +108,9 @@ l'adresse et au port de la ligne (`realm_id` dans `[world]`). StarCore et les se
 voulez pas (`enabled = false`).
 
 Les nouveaux personnages apparaissent là où l'indique la table `character_create` de la base personnages (remplie par
-les migrations de NexusForever). Comme NexusForever, StarCore numérote les nouveaux personnages et objets à la suite
+les migrations de NexusForever). Les mondes sont peuplés d'après la base monde, remplie par les fichiers de
+[NexusForever.WorldDatabase](https://github.com/NexusForever/NexusForever.WorldDatabase) ; StarCore ne fait que la
+lire. Comme NexusForever, StarCore numérote les nouveaux personnages et objets à la suite
 des plus grands identifiants trouvés au démarrage : il doit donc être le seul serveur à créer des personnages dans
 cette base.
 

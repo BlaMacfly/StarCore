@@ -213,7 +213,7 @@ startup: StarCore must be the only server creating characters in its character d
 The real-client test needs the world port (24000) as well as STS and Auth: StarHome's NexusForever services stopped,
 or the StarHome launcher closed.
 
-### Phase 3 — In the world *(in progress)*
+### Phase 3 — In the world *(done, but for the real client test)*
 
 `.nfmap` reader, maps/grids/cells with lazy activation, entities and `ServerEntityCreate`, player creation sequence up to
 `ServerPlayerEnteredWorld`, movement (relaying entity commands first), visibility, say/yell/emote, creature spawns from
@@ -261,16 +261,46 @@ Status (2026-12-13), step 2 done — entering the world, moving, local chat, log
 - Tests: a two-player test over TCP (entry, seeing each other, movement, chat, a command, logout and save), and, on
   the real client's tables, a level 1 character of every class entering the world.
 
-Not yet: creatures and the world database, other channels than say/yell/emote (party, guild, whispers: the chat
-server), periodic saves, the shutdown announcement to players, everything else a character has but sends empty
-(titles, costumes, quests, achievements, mail, reputations, pets, amps, cooldowns). Equipped items do not add their
-stats yet.
+Not yet: other channels than say/yell/emote (party, guild, whispers: the chat server), periodic saves, the shutdown
+announcement to players, everything else a character has but sends empty (titles, costumes, quests, achievements,
+mail, reputations, pets, amps, cooldowns). Equipped items do not add their stats yet. Creatures came with phase 4's
+first step.
 
-Next steps: try the world entry with the real client; then creatures from the world database (spawns, visibility).
+Still to do: try the world entry with the real client.
 
-### Phase 4 — Core gameplay
+### Phase 4 — Core gameplay *(in progress)*
 
 Items and inventory, stats, spells and combat basics, creature behaviour, experience and levels, loot, vendors, quests.
+
+Steps, each needing the one before: (1) the world database's creatures in the world; (2) inventory and items (moving,
+equipping, item stats); (3) spells and combat basics (casting, damage, death); (4) creature behaviour, experience and
+levels; (5) loot and vendors; (6) quests.
+
+Status (2026-12-13), step 1 done — the creatures of the world database:
+
+- `starcore-protocol`: the entity models of every type the world database holds, checked against NexusForever (new
+  reference vectors, and a creature's `ServerEntityCreate`).
+- `starcore-database`: `WorldStore` reads a world's entities from NexusForever's world database (`entity` with its
+  stats, emote and vendor flag; the entities of public events left out); `[database.world]` in `starcore.toml`, by
+  default on the character database's server.
+- `starcore-world`: when its first player arrives, a world spawns its entities as NexusForever's
+  `WorldEntity.Initialise` and each type's do — stats of the row, the 150 properties of the level (scaled by the
+  creature's archetype, difficulty and tier for non-players), full health and shield, the emote's stand state, closed
+  doors with 101 base health, vendors flagged, simple entities' quest checklist index, active props and sockets.
+  Players see the entities closer than 128 units, created and destroyed as they move. Movement commands now start as
+  NexusForever's (`SetVelocityDefaults`, `SetMoveDefaults`, `SetStateDefault`, `SetModeDefault`).
+- Tests: spawn rules (unit), a player meeting creatures over TCP, the world database on MariaDB, and on the real
+  client's tables every `Creature2` row spawning and every entity type's packet read back. With the client's tables,
+  the 78,070 entities of NexusForever.WorldDatabase's files outside events spawn in 35 ms (a one-off check).
+
+Deliberate differences: StarCore spawns a world's entities all at once and keeps them (NexusForever: by 512-unit grid
+as players come near, unloaded ten minutes after the last one left); taxis are left out (NexusForever throws when it
+builds their model); a non-player whose creature is unknown is left out (NexusForever throws).
+
+Not yet: the entities stand still, as on NexusForever's `game_rework`, which loads their splines but never starts
+them; nothing can be done with them yet (vendors, doors, harvesting, mail, bind points).
+
+Next steps: step 2, inventory and items.
 
 ### Phase 5 — Social
 
