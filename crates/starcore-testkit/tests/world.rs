@@ -8,9 +8,9 @@ use starcore_command::{Commands, Shutdown};
 use starcore_crypto::srp6::generate_salt_and_verifier;
 use starcore_database::rbac::{permission, role};
 use starcore_database::{
-    AuthStore, CharacterSummary, ChatCharacter, DeletionBlockers, FriendRows, LogoutSave, LootGroup, LootItem,
-    LootTables, MemoryAuthStore, MemoryCharacterStore, MemoryChatStore, MemoryFriendStore, MemoryWorldStore, Realm,
-    RealmMessageRow, StartLocation, Vendor, VendorItem, WorldEntity,
+    AuthStore, CharacterSummary, ChatCharacter, DeletionBlockers, FriendRows, GroupRows, LogoutSave, LootGroup,
+    LootItem, LootTables, MemoryAuthStore, MemoryCharacterStore, MemoryChatStore, MemoryFriendStore, MemoryGroupStore,
+    MemoryWorldStore, Realm, RealmMessageRow, StartLocation, Vendor, VendorItem, WorldEntity,
 };
 use starcore_protocol::Opcode;
 use starcore_protocol::message::{Packet, ServerMessageRead};
@@ -42,6 +42,12 @@ use starcore_protocol::messages::friendship::{
     ServerFriendshipLastOnlineUpdate, ServerFriendshipList, ServerFriendshipLocationUpdate, ServerFriendshipRemove,
     ServerFriendshipResult, ServerFriendshipSetNote, ServerFriendshipTypeUpdate, friendship_response,
     friendship_result, friendship_type, presence,
+};
+use starcore_protocol::messages::group::{
+    ClientGroupInvite, ClientGroupInviteResponse, ClientGroupLeave, ClientGroupPromote, ServerEntityGroupAssociation,
+    ServerGroupActionResult, ServerGroupInviteReceived, ServerGroupInviteResult, ServerGroupJoin, ServerGroupLeave,
+    ServerGroupMemberFlagsChanged, ServerGroupPromote, action_result, invite_result,
+    member_flags as group_member_flags, remove_reason,
 };
 use starcore_protocol::messages::info::{
     ClientPlayerInfoRequest, ServerPlayerInfoBasicResponse, ServerPlayerInfoFullResponse, request_type,
@@ -109,6 +115,8 @@ struct Servers {
     chat: MemoryChatStore,
     /// The friendship database.
     friends: MemoryFriendStore,
+    /// The group database.
+    groups: MemoryGroupStore,
     account_id: u32,
     other_account_id: u32,
     sts: SocketAddr,
@@ -184,6 +192,7 @@ impl Servers {
         world_entities.set_loot(loot);
         let chat = MemoryChatStore::new();
         let friends = MemoryFriendStore::new();
+        let groups = MemoryGroupStore::new();
         let world_state = World::new(store.clone(), characters.clone(), Arc::new(game), config)
             .await
             .unwrap()
@@ -196,6 +205,9 @@ impl Servers {
             .unwrap()
             .with_friend_store(friends.clone())
             .await
+            .unwrap()
+            .with_group_store(groups.clone())
+            .await
             .unwrap();
         tokio::spawn(starcore_world::serve(world_listener, world_state, shutdown.clone()));
         Self {
@@ -204,6 +216,7 @@ impl Servers {
             world_entities,
             chat,
             friends,
+            groups,
             account_id,
             other_account_id,
             sts,
@@ -1870,4 +1883,137 @@ async fn players_befriend_ignore_and_meet_as_accounts() {
     assert_eq!((status.nickname.as_str(), status.public_status.as_str()), ("Gamma", "En raid"));
     assert_eq!(find::<ServerFriendshipAccountList>(&entry).friends[0].account_id, servers.account_id);
     assert!(find::<ServerFriendshipList>(&entry).friends.is_empty());
+}
+
+/// The next message of a type that is wanted, past the others.
+async fn wait_for<M: ServerMessageRead>(client: &mut WorldClient, wanted: impl Fn(&M) -> bool) -> M {
+    loop {
+        let packet = client.receive_until(M::OPCODE).await.unwrap().pop().unwrap();
+        let message = packet.decode_server::<M>().unwrap();
+        if wanted(&message) {
+            return message;
+        }
+    }
+}
+
+async fn groups_written(groups: &MemoryGroupStore, done: impl Fn(&GroupRows) -> bool) -> GroupRows {
+    for _ in 0..250 {
+        let rows = groups.snapshot();
+        if done(&rows) {
+            return rows;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("group database not written: {:?}", groups.snapshot());
+}
+
+#[tokio::test]
+async fn players_group_speak_share_a_kill_and_find_their_group_again() {
+    let servers = Servers::start_with(creature_fight_game_data(1)).await;
+    let start = [29.1, -853.8, -560.1];
+    // A creature of no faction: it fights back but does not attack first.
+    servers.world_entities.add_entity(creature_at([start[0] + 4.0, start[1], start[2]], 171));
+    let mut first = servers.world_client().await;
+    first.create_character(&create(1, "Étoile Filante")).await.unwrap();
+    let mut second = servers.world_client_for(OTHER_EMAIL).await;
+    second.create_character(&create(1, "Gamma Ray")).await.unwrap();
+    let entry = first.enter_world(1).await.unwrap();
+    let seen: Vec<u32> = entry
+        .iter()
+        .filter(|p| p.opcode == Opcode::ServerEntityCreate as u16)
+        .map(|p| p.decode_server::<ServerEntityCreate>().unwrap().guid)
+        .collect();
+    let (player, creature) = (seen[0], seen[1]);
+    first.send(&ClientEnteredWorld { world_zone_id: 0 }).await.unwrap();
+    first.expect::<ServerPlayerEnteredWorld>().await.unwrap();
+    second.enter_world(2).await.unwrap();
+    second_arrival(&mut first).await;
+    second.send(&ClientEnteredWorld { world_zone_id: 0 }).await.unwrap();
+    second.expect::<ServerPlayerEnteredWorld>().await.unwrap();
+    let (me, them) = (Identity { realm_id: 1, id: 1 }, Identity { realm_id: 1, id: 2 });
+    let invite = |name: &str| ClientGroupInvite { name: name.into(), realm_name: String::new() };
+
+    // An invite by name: the first player now leads a group of one, which the second joins.
+    first.send(&invite("gamma ray")).await.unwrap();
+    let packets = first.receive_until(Opcode::ServerGroupInviteResult).await.unwrap();
+    let join: ServerGroupJoin = find(&packets);
+    assert_eq!((join.group.group_id, join.group.leader, join.group.members.len()), (1, me, 1));
+    let sent: ServerGroupInviteResult = find(&packets);
+    assert_eq!((sent.name.as_str(), sent.result), ("Gamma Ray", invite_result::SENT));
+    let invited: ServerGroupInviteReceived = wait_for(&mut second, |_| true).await;
+    assert_eq!((invited.group_id, invited.members[0].name.as_str()), (1, "Étoile Filante"));
+    second.send(&ClientGroupInviteResponse { group_id: 1, accept: true, unk1: 0 }).await.unwrap();
+    let join: ServerGroupJoin = wait_for(&mut second, |_| true).await;
+    assert_eq!((join.target, join.group.members.len()), (them, 2));
+    let packets = first.receive_until(Opcode::ServerGroupInviteResult).await.unwrap();
+    assert_eq!(find::<ServerGroupInviteResult>(&packets).result, invite_result::ACCEPTED);
+    // The first player sees the second's entity join the group, before the answer.
+    let association = packets
+        .iter()
+        .filter(|p| p.opcode == Opcode::ServerEntityGroupAssociation as u16)
+        .map(|p| p.decode_server::<ServerEntityGroupAssociation>().unwrap())
+        .find(|a| a.unit_id != player)
+        .expect("the second player's association");
+    assert_eq!(association.group_id, 1);
+
+    // The party channel: the line shows over its speaker's head.
+    first.send(&chat(Channel { channel_type: channel::PARTY, chat_id: 0 }, "En avant", 8)).await.unwrap();
+    let heard: ServerChat = wait_for(&mut second, |c: &ServerChat| c.channel.channel_type == channel::PARTY).await;
+    assert_eq!(
+        (heard.unit_id, heard.from_name.as_str(), heard.text.as_str()),
+        (u64::from(player), "Étoile Filante", "En avant")
+    );
+
+    // The first player kills the creature: the second, who sees it, gets experience too (StarCore).
+    let cast = ClientCastSpell {
+        client_spell_cast_unique_id: 1,
+        bag_index: 0,
+        target_unit_id: creature,
+        button_pressed: true,
+    };
+    for id in 1..=3 {
+        first.send(&ClientCastSpell { client_spell_cast_unique_id: id, ..cast }).await.unwrap();
+        first.receive_until(Opcode::ServerSpellGo).await.unwrap();
+    }
+    let shared: ServerExperienceGained = wait_for(&mut second, |_| true).await;
+    assert_eq!((shared.reason, shared.unit_target), (exp_reason::KILL_CREATURE, creature));
+    assert!(shared.total_xp_gained > 0);
+
+    // The second player is promoted, then leaves: a group of two is disbanded.
+    first.send(&ClientGroupPromote { group_id: 1, target: them }).await.unwrap();
+    let promoted: ServerGroupActionResult = wait_for(&mut first, |_| true).await;
+    assert_eq!((promoted.target, promoted.result), (them, action_result::PROMOTE_SUCCESS));
+    let promote: ServerGroupPromote = wait_for(&mut second, |_| true).await;
+    assert_eq!((promote.new_leader, promote.leader_index), (them, 2));
+    second.send(&ClientGroupLeave { group_id: 1, disband: false }).await.unwrap();
+    let left: ServerGroupLeave = wait_for(&mut second, |_| true).await;
+    assert_eq!(left.reason, remove_reason::DISBAND);
+    let result: ServerGroupActionResult = wait_for(&mut second, |_| true).await;
+    assert_eq!(result.result, action_result::LEAVE_SUCCESS);
+    assert_eq!(wait_for::<ServerGroupLeave>(&mut first, |_| true).await.reason, remove_reason::DISBAND);
+    groups_written(&servers.groups, |rows| rows.groups.is_empty()).await;
+
+    // Together again; the second player leaves the game: disconnected, it finds its group again on its return.
+    first.send(&invite("Gamma Ray")).await.unwrap();
+    let invited: ServerGroupInviteReceived = wait_for(&mut second, |_| true).await;
+    assert_eq!(invited.group_id, 2);
+    second.send(&ClientGroupInviteResponse { group_id: 2, accept: true, unk1: 0 }).await.unwrap();
+    wait_for(&mut first, |r: &ServerGroupInviteResult| r.result == invite_result::ACCEPTED).await;
+    drop(second);
+    let disconnected = group_member_flags::DISCONNECTED;
+    let gone: ServerGroupMemberFlagsChanged =
+        wait_for(&mut first, |f: &ServerGroupMemberFlagsChanged| f.flags & disconnected != 0).await;
+    assert_eq!(gone.target, them);
+    let rows = groups_written(&servers.groups, |rows| {
+        rows.groups.iter().any(|g| g.members.iter().any(|m| m.flags & disconnected != 0))
+    })
+    .await;
+    assert_eq!(rows.groups[0].leader.map(|l| l.character_id), Some(1));
+    let mut second = servers.world_client_for(OTHER_EMAIL).await;
+    second.enter_world(2).await.unwrap();
+    let join: ServerGroupJoin = wait_for(&mut second, |_| true).await;
+    assert_eq!((join.group.group_id, join.group.members.len()), (2, 2));
+    let back: ServerGroupMemberFlagsChanged =
+        wait_for(&mut first, |f: &ServerGroupMemberFlagsChanged| f.target == them).await;
+    assert_eq!(back.flags & disconnected, 0);
 }
