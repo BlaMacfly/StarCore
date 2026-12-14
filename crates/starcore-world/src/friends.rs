@@ -1011,6 +1011,29 @@ impl Friends {
         state.account_of(character_id).is_some_and(|account| state.ignore_strangers.contains(&account))
     }
 
+    /// Whether `character_id`, in the game, ignores the invites of `other` (StarCore, for group invites): its account
+    /// ignores those of strangers, and `other` is neither its friend nor of an account friend.
+    pub fn refuses_invites_from(&self, character_id: u64, other: u64) -> bool {
+        let state = self.state();
+        let Some(account) = state.account_of(character_id) else { return false };
+        if !state.ignore_strangers.contains(&account) {
+            return false;
+        }
+        let friend =
+            |f: &FriendshipRow| matches!(u8::try_from(f.friendship_type), Ok(kind::FRIEND | kind::FRIEND_AND_RIVAL));
+        if state.between(character_id, other).is_some_and(friend) {
+            return false;
+        }
+        let other_account = state.account_of(other).or_else(|| state.characters.get(&other).map(|c| c.account_id));
+        let account_friends = other_account.is_some_and(|other| {
+            state
+                .account_friendships
+                .values()
+                .any(|f| (f.inviter == account && f.invitee == other) || (f.inviter == other && f.invitee == account))
+        });
+        !account_friends
+    }
+
     /// Invites an account to be account friends (`FriendshipAccountEmailInviteRequestHandler`,
     /// `FriendshipAccountFriendInviteRequestHandler`).
     pub fn account_add(

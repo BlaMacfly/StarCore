@@ -28,7 +28,7 @@ use starcore_protocol::messages::entity::{
     PropertyValue, ServerEntityHealthUpdate, ServerEntityStatUpdateInteger, StatData, StatValue, entity_type,
 };
 use starcore_protocol::messages::spell::cast_result;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 /// `UnitEntity.statUpdateTimer`: health and shields regenerate four times a second.
@@ -484,10 +484,23 @@ impl State {
 
     /// `UnitEntity.GenerateRewards` and `RewardKiller`: the players on a creature's threat list that it sees share
     /// the experience of the kill and are told of it for their quests, and each gets loot (see [`crate::loot`]).
+    ///
+    /// StarCore: the members of their groups that see the creature count as having fought it too (NexusForever's
+    /// groups change nothing to rewards).
     fn reward_killers(&mut self, game: &GameData, guid: u32) {
         let killers: Vec<u32> =
             self.units.get(&guid).map(|u| u.threat.iter().map(|&(hated, _)| hated).collect()).unwrap_or_default();
-        let killers: Vec<u32> = killers.into_iter().filter(|&k| self.is_player(k) && self.sees(guid, k)).collect();
+        let mut killers: Vec<u32> = killers.into_iter().filter(|&k| self.is_player(k) && self.sees(guid, k)).collect();
+        let groups: HashSet<u64> = killers.iter().filter_map(|k| self.players.get(k)).map(|p| p.group_id).collect();
+        let mut members: Vec<u32> = self
+            .players
+            .iter()
+            .filter(|(g, p)| p.group_id != 0 && groups.contains(&p.group_id) && !killers.contains(g))
+            .map(|(&g, _)| g)
+            .filter(|&member| self.sees(guid, member))
+            .collect();
+        members.sort_unstable();
+        killers.extend(members);
         if killers.is_empty() {
             return;
         }

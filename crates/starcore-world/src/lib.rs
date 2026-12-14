@@ -40,6 +40,8 @@ pub mod friending;
 pub mod friends;
 pub mod game;
 pub mod game_data;
+pub mod grouping;
+pub mod groups;
 pub mod inventory;
 pub mod items;
 pub mod loot;

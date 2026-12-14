@@ -44,15 +44,20 @@ use starcore_protocol::messages::chat::{
 use starcore_protocol::messages::who::{
     ClientWhoRequest, NO_PATH, ServerWhoResponse, WhoParameter, WhoPlayer, who_result,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 
 /// `ChatChannelJoinHandler`: a character is in 20 channels at most, the realm's included.
 pub const MAX_CHANNELS: usize = 20;
-/// `ChatChannelReferenceType.Realm`.
+/// `ChatChannelReferenceType.Realm` and `Group`.
 const REFERENCE_REALM: u8 = 0;
+const REFERENCE_GROUP: u8 = 1;
+
+/// A group as its chat channel needs it: its id, whether it is an open world group, and its members (character id,
+/// name, faction).
+pub type GroupChannel = (u64, bool, Vec<(u64, String, u32)>);
 /// `ChatChannelEntryFlags`.
 const SHOW_CHAT_BUBBLE: u32 = 0x10;
 const SERVER_SIDE: u32 = 0x80;
@@ -123,6 +128,16 @@ impl Channel {
     fn is_custom(&self) -> bool {
         self.channel_type == channel::CUSTOM
     }
+
+    /// The channels whose members the chat database keeps: custom channels and those of groups.
+    fn keeps_members(&self) -> bool {
+        self.is_custom() || self.reference.is_some_and(|(kind, _)| kind == REFERENCE_GROUP)
+    }
+}
+
+/// The channel of a group (`GroupMemberAddedHandler`): party in the open world, instance otherwise.
+fn group_channel(open_world: bool) -> u16 {
+    if open_world { channel::PARTY } else { channel::INSTANCE }
 }
 
 /// What the writer task receives.
@@ -220,6 +235,37 @@ impl State {
         }
     }
 
+    /// The channel of a group, if it has one (`ChatChannelManager.GetChatChannelAsync(type, Group, groupId)`).
+    fn group_channel(&self, group_id: u64, open_world: bool) -> Option<u64> {
+        let (channel_type, reference) = (group_channel(open_world), Some((REFERENCE_GROUP, group_id)));
+        self.channels
+            .iter()
+            .find(|(_, c)| c.channel_type == channel_type && c.reference == reference)
+            .map(|(&id, _)| id)
+    }
+
+    /// The channel of a group, made if it has none (`GroupMemberAddedHandler`).
+    fn ensure_group_channel(&mut self, group_id: u64, open_world: bool) -> u64 {
+        if let Some(chat_id) = self.group_channel(group_id, open_world) {
+            return chat_id;
+        }
+        self.last_chat_id += 1;
+        let chat_id = self.last_chat_id;
+        let (channel_type, reference) = (group_channel(open_world), Some((REFERENCE_GROUP, group_id)));
+        let channel = Channel { channel_type, name: None, password: None, reference, owner: None, members: Vec::new() };
+        self.channels.insert(chat_id, channel);
+        self.write(ChatWrite::CreateChannel { chat_id, channel_type, name: None, password: None, reference });
+        chat_id
+    }
+
+    /// `ChatChannel.DisbandAsync` for a group's channel.
+    fn disband_group_channel(&mut self, group_id: u64, open_world: bool) {
+        if let Some(chat_id) = self.group_channel(group_id, open_world) {
+            self.channels.remove(&chat_id);
+            self.write(ChatWrite::DeleteChannel { chat_id });
+        }
+    }
+
     fn realm_channels(&self) -> Vec<u64> {
         let reference = Some((REFERENCE_REALM, u64::from(self.realm_id)));
         self.channels.iter().filter(|(_, c)| !c.is_custom() && c.reference == reference).map(|(&id, _)| id).collect()
@@ -264,7 +310,7 @@ impl State {
         if owns {
             channel.owner = Some(character);
         }
-        if channel.is_custom() {
+        if channel.keeps_members() {
             self.write(ChatWrite::AddMember { chat_id, character, flags });
             if owns {
                 self.write(ChatWrite::SetOwner { chat_id, owner: Some(character) });
@@ -290,7 +336,7 @@ impl State {
         let custom = channel.is_custom();
         let channel_type = channel.channel_type;
         let was_owner = custom && channel.owner == Some(character);
-        if custom {
+        if channel.keeps_members() {
             self.write(ChatWrite::RemoveMember { chat_id, character });
         }
         if let Some(leave) = reason {
@@ -464,8 +510,9 @@ impl Social {
     /// custom channels, and the task writing the changes, which ends once [`Social::close`] is called and every
     /// change is written. The realm channels that are missing are created (their rows are the first writes).
     ///
-    /// The members of realm channels are dropped: they are the characters that were in the game. Channels of other
-    /// realms, groups and guilds are left in the database, untouched.
+    /// The members of realm channels are dropped: they are the characters that were in the game. Group channels are
+    /// kept with their members, to be matched with the groups ([`Social::sync_groups`]). Channels of other realms and
+    /// guilds are left in the database, untouched.
     pub fn attach<S: ChatStore>(
         &self,
         rows: Vec<ChatChannelRow>,
@@ -480,11 +527,13 @@ impl Social {
         for row in rows {
             let custom = row.channel_type == channel::CUSTOM && row.reference.is_none();
             let realm_channel = matches!(row.channel_type, channel::TRADE | channel::NEXUS) && row.reference == realm;
-            if !custom && !realm_channel {
+            let group = matches!(row.channel_type, channel::PARTY | channel::INSTANCE)
+                && row.reference.is_some_and(|(kind, _)| kind == REFERENCE_GROUP);
+            if !custom && !realm_channel && !group {
                 continue;
             }
             let mut members = Vec::new();
-            if custom {
+            if custom || group {
                 for member in row.members {
                     state.names.insert(member.character, member.name);
                     members.push(Member { character: member.character, flags: member.flags });
@@ -508,6 +557,82 @@ impl Social {
     /// No more changes: the task writing them ends once it has written those made so far.
     pub fn close(&self) {
         self.state().writes = None;
+    }
+
+    /// A character joins its group's channel (`GroupMemberAddedHandler`), made if the group has none. Not being a
+    /// server side channel, the character is not told.
+    pub fn group_join(&self, group_id: u64, open_world: bool, character_id: u64) {
+        let mut state = self.state();
+        let character = state.character(character_id);
+        let chat_id = state.ensure_group_channel(group_id, open_world);
+        state.add_member(chat_id, character);
+    }
+
+    /// A character leaves its group's channel (`GroupMemberRemovedHandler`), unannounced.
+    pub fn group_leave(&self, group_id: u64, open_world: bool, character_id: u64) {
+        let mut state = self.state();
+        let character = state.character(character_id);
+        if let Some(chat_id) = state.group_channel(group_id, open_world) {
+            state.remove_member(chat_id, character, None, character);
+        }
+    }
+
+    /// A group is disbanded: so is its channel (`GroupDisbandedHandler`).
+    pub fn group_disband(&self, group_id: u64, open_world: bool) {
+        self.state().disband_group_channel(group_id, open_world);
+    }
+
+    /// Matches the group channels to the groups: a group gets the channel it lacks, a channel the members it lacks (the chat
+    /// database learning of those it does not know, as `GroupMemberAddedHandler` does) and loses those that left; the
+    /// channels of groups that are gone are disbanded. For the groups the server starts with.
+    pub fn sync_groups(&self, groups: &[GroupChannel]) {
+        let mut state = self.state();
+        let wanted: HashSet<(u16, u64)> =
+            groups.iter().map(|(id, open_world, _)| (group_channel(*open_world), *id)).collect();
+        let stale: Vec<u64> = state
+            .channels
+            .iter()
+            .filter(|(_, c)| match c.reference {
+                Some((REFERENCE_GROUP, group_id)) => !wanted.contains(&(c.channel_type, group_id)),
+                _ => false,
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        for chat_id in stale {
+            state.channels.remove(&chat_id);
+            state.write(ChatWrite::DeleteChannel { chat_id });
+        }
+        for (group_id, open_world, members) in groups {
+            let chat_id = state.ensure_group_channel(*group_id, *open_world);
+            let characters: Vec<ChatCharacter> = members.iter().map(|&(id, _, _)| state.character(id)).collect();
+            let gone: Vec<ChatCharacter> = state.channels[&chat_id]
+                .members
+                .iter()
+                .map(|m| m.character)
+                .filter(|c| !characters.contains(c))
+                .collect();
+            for character in gone {
+                state.remove_member(chat_id, character, None, character);
+            }
+            for (character, (_, name, faction)) in characters.into_iter().zip(members) {
+                if state.channels[&chat_id].member(character).is_some() {
+                    continue;
+                }
+                if !state.names.contains_key(&character) {
+                    let realm_name = state.realm_name.clone();
+                    let (name, faction) = (name.clone(), *faction);
+                    state.write(ChatWrite::Character {
+                        character,
+                        name: name.clone(),
+                        realm_name,
+                        faction,
+                        online: false,
+                    });
+                    state.names.insert(character, name);
+                }
+                state.add_member(chat_id, character);
+            }
+        }
     }
 
     /// Waits until the chat database has every change made so far.
@@ -1313,6 +1438,55 @@ mod tests {
         }
         assert_eq!(names(&everyone, now).0, who_result::UNDER_COOLDOWN, "11th request of the minute");
         assert_eq!(names(&everyone, now + WHO_WINDOW).0, who_result::OK, "the next minute");
+    }
+
+    #[tokio::test]
+    async fn a_group_has_a_channel_its_members_speak_in_kept_in_the_chat_database() {
+        let store = MemoryChatStore::new();
+        let social = Social::new(REALM, "StarCore".into(), flags());
+        let (_, writer) = social.attach(Vec::new(), store.clone());
+        let writer = tokio::spawn(writer);
+        let (alice, _alice_inbox) = online(1, "Alice", 166);
+        let (bob, mut bob_inbox) = online(2, "Bob", 166);
+        let (carol, mut carol_inbox) = online(3, "Carol", 166);
+        social.login(10, alice, None);
+        social.login(20, bob, None);
+        social.login(30, carol, None);
+        let filter = filter();
+        let party = NetChannel { channel_type: channel::PARTY, chat_id: 0 };
+        let chat =
+            |text: &str| ClientChat { channel: party, message: text.into(), formats: vec![], chat_message_id: 1 };
+
+        social.group_join(5, true, 10);
+        social.group_join(5, true, 20);
+        // Bob sees Alice: her line shows over her head for him.
+        let sees = |viewer: u32, speaker: u32| (viewer, speaker) == (2, 1);
+        decode::<ServerChatAccept>(&social.text(10, chat("Groupe !"), vec![], &filter, &sees));
+        let heard: ServerChat = decode(&inbox(&mut bob_inbox)[0]);
+        assert_eq!((heard.channel, heard.unit_id, heard.text.as_str()), (party, 1, "Groupe !"), "no chat id");
+        assert!(inbox(&mut carol_inbox).is_empty(), "Carol is not in the group");
+        let refused: ServerChatResult = decode(&social.text(30, chat("Moi ?"), vec![], &filter, &sees));
+        assert_eq!(refused.chat_result, chat_result::NOT_IN_GROUP);
+
+        social.group_leave(5, true, 20);
+        social.text(10, chat("Seule"), vec![], &filter, &sees);
+        assert!(inbox(&mut bob_inbox).is_empty(), "Bob left the group");
+        social.flush().await;
+        let kept =
+            || -> Vec<_> { store.channels().iter().map(|c| (c.channel_type, c.reference, c.members.len())).collect() };
+        assert!(kept().contains(&(channel::PARTY, Some((REFERENCE_GROUP, 5)), 1)), "{:?}", kept());
+
+        // At startup the channels follow the groups: group 5 is gone, group 6 has Alice and Carol.
+        social.sync_groups(&[(6, true, vec![(10, "Alice".into(), 166), (30, "Carol".into(), 166)])]);
+        social.text(30, chat("Nouveau"), vec![], &filter, &sees);
+        social.flush().await;
+        assert!(!kept().iter().any(|c| c.1 == Some((REFERENCE_GROUP, 5))), "{:?}", kept());
+        assert!(kept().contains(&(channel::PARTY, Some((REFERENCE_GROUP, 6)), 2)), "{:?}", kept());
+        social.group_disband(6, true);
+        social.flush().await;
+        assert!(!store.channels().iter().any(|c| c.reference.is_some_and(|(kind, _)| kind == REFERENCE_GROUP)));
+        social.close();
+        writer.await.unwrap();
     }
 
     #[tokio::test]

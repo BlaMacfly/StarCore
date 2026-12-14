@@ -1,5 +1,6 @@
 //! The world listener.
 
+use crate::grouping;
 use crate::session::{self, World};
 use starcore_database::{AuthStore, CharacterStore};
 use std::sync::Arc;
@@ -26,6 +27,7 @@ pub async fn serve<A: AuthStore, C: CharacterStore>(
     let world = Arc::new(world);
     let chat_writer = world.take_chat_writer().map(tokio::spawn);
     let friend_writer = world.take_friend_writer().map(tokio::spawn);
+    let group_writer = world.take_group_writer().map(tokio::spawn);
     let tracker = TaskTracker::new();
     if let Ok(address) = listener.local_addr() {
         tracing::info!(%address, realm = world.config.realm_id, "world server listening");
@@ -38,7 +40,11 @@ pub async fn serve<A: AuthStore, C: CharacterStore>(
             loop {
                 tokio::select! {
                     () = shutdown.cancelled() => break,
-                    _ = interval.tick() => world.players.tick(&world.game, Instant::now()),
+                    _ = interval.tick() => {
+                        let now = Instant::now();
+                        world.players.tick(&world.game, now);
+                        grouping::tick(&world, now);
+                    }
                 }
             }
         }
@@ -71,9 +77,10 @@ pub async fn serve<A: AuthStore, C: CharacterStore>(
     }
     tracker.close();
     tracker.wait().await;
-    // The characters have left: the chat and friendship databases get the last changes.
+    // The characters have left: the chat, friendship and group databases get the last changes.
     world.social.close();
     world.friends.close();
+    world.groups.close();
     if let Some(writer) = chat_writer
         && let Err(error) = writer.await
     {
@@ -83,6 +90,11 @@ pub async fn serve<A: AuthStore, C: CharacterStore>(
         && let Err(error) = writer.await
     {
         tracing::warn!(%error, "friendship database writer failed");
+    }
+    if let Some(writer) = group_writer
+        && let Err(error) = writer.await
+    {
+        tracing::warn!(%error, "group database writer failed");
     }
     tracing::info!("world server stopped");
 }

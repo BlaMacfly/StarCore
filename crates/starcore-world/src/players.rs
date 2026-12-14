@@ -16,9 +16,10 @@ use crate::player::packet;
 use crate::spell::Spell;
 use starcore_data::MapFile;
 use starcore_protocol::messages::entity::{
-    EntityCommand, PackedF32, PackedVector3, ServerEntityCommand, ServerEntityCreate, ServerEntityDestroy,
+    EntityCommand, EntityModel, PackedF32, PackedVector3, ServerEntityCommand, ServerEntityCreate, ServerEntityDestroy,
     ServerPlayerChanged, ServerSetUnitPathType,
 };
+use starcore_protocol::messages::group::ServerEntityGroupAssociation;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -142,6 +143,40 @@ impl Movement {
     }
 }
 
+/// `Stat` and `Property` values a group shows of its members (NexusForever's group server keeps these).
+const STAT_HEALTH: u8 = 0;
+const STAT_FOCUS: u8 = 1;
+const STAT_LEVEL: u8 = 10;
+const STAT_SHIELD: u8 = 20;
+const STAT_INTERRUPT_ARMOUR: u8 = 21;
+const PROPERTY_BASE_FOCUS_POOL: u8 = 5;
+const PROPERTY_BASE_HEALTH: u8 = 7;
+const PROPERTY_SHIELD_CAPACITY_MAX: u8 = 41;
+const PROPERTY_INTERRUPT_ARMOR_THRESHOLD: u8 = 44;
+
+/// Where a character in a group is and how it fares, as its group's members see it.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MemberSnapshot {
+    pub world_id: u16,
+    pub position: [f32; 3],
+    pub level: f32,
+    pub health: f32,
+    pub health_max: f32,
+    pub shield: f32,
+    pub shield_max: f32,
+    pub interrupt_armour: f32,
+    pub interrupt_armour_max: f32,
+    pub focus: f32,
+    pub focus_max: f32,
+}
+
+/// The group a player's entity names (`PlayerEntityModel.GroupId`).
+fn set_group_id(entity: &mut ServerEntityCreate, group_id: u64) {
+    if let EntityModel::Player(model) = &mut entity.model {
+        model.group_id = group_id;
+    }
+}
+
 /// A player joining the game.
 #[derive(Debug)]
 pub struct Arrival {
@@ -182,6 +217,8 @@ pub(crate) struct Present {
     pub rez_flags: u8,
     /// The virtual items its quests want, which the creatures that drop them leave it (see [`crate::loot`]).
     pub virtual_wanted: Vec<u32>,
+    /// Its group (`Player.GroupAssociation`), 0 for none: in its entity, and sharing the rewards of its kills.
+    pub group_id: u64,
 }
 
 impl Present {
@@ -478,6 +515,7 @@ impl Players {
             control: None,
             rez_flags: 0,
             virtual_wanted: Vec::new(),
+            group_id: 0,
         };
         state.units.insert(guid, arrival.unit);
         let mut own: Vec<Packet> = vec![
@@ -564,6 +602,7 @@ impl Players {
         let Some(me) = state.players.get_mut(&guid) else { return };
         let mut entity = entity;
         keep_combat_stats(&me.entity.stats, &mut entity.stats);
+        set_group_id(&mut entity, me.group_id);
         me.entity = entity;
         state.cap_vitals(guid);
         let Some(me) = state.players.get(&guid) else { return };
@@ -585,6 +624,43 @@ impl Players {
     /// Whether a player sees a unit (itself included).
     pub fn sees(&self, viewer: u32, guid: u32) -> bool {
         self.state().sees(viewer, guid)
+    }
+
+    /// A character's group (`PlayerGroupAssociationUpdatedHandler`): its entity carries it, and the character and
+    /// those who see it are told (`ServerEntityGroupAssociation`). Nothing if the character is not in the game.
+    pub fn set_group(&self, character_id: u64, group_id: u64) {
+        let mut state = self.state();
+        let Some((&guid, me)) = state.players.iter_mut().find(|(_, p)| p.character_id == character_id) else { return };
+        me.group_id = group_id;
+        set_group_id(&mut me.entity, group_id);
+        let message = shared(packet(&ServerEntityGroupAssociation { unit_id: guid, group_id }));
+        me.send(&message);
+        for viewer in state.viewers(guid) {
+            if let Some(player) = state.players.get_mut(&viewer) {
+                player.send(&message);
+            }
+        }
+    }
+
+    /// What a group shows of a character in the game: where it is and its vitals, from its entity.
+    pub fn member_snapshot(&self, character_id: u64) -> Option<MemberSnapshot> {
+        let state = self.state();
+        let (&guid, me) = state.players.iter().find(|(_, p)| p.character_id == character_id)?;
+        let property = |id| me.entity.properties.iter().find(|p| p.property == id).map_or(0.0, |p| p.value);
+        let stat = |id| state.stat(guid, id).unwrap_or(0) as f32;
+        Some(MemberSnapshot {
+            world_id: me.world_id,
+            position: me.movement.position,
+            level: stat(STAT_LEVEL),
+            health: stat(STAT_HEALTH),
+            health_max: property(PROPERTY_BASE_HEALTH),
+            shield: stat(STAT_SHIELD),
+            shield_max: property(PROPERTY_SHIELD_CAPACITY_MAX),
+            interrupt_armour: stat(STAT_INTERRUPT_ARMOUR),
+            interrupt_armour_max: property(PROPERTY_INTERRUPT_ARMOR_THRESHOLD),
+            focus: stat(STAT_FOCUS),
+            focus_max: property(PROPERTY_BASE_FOCUS_POOL),
+        })
     }
 
     /// A unit's health and shield as combat left them.

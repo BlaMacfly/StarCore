@@ -10,6 +10,7 @@ use crate::chatting;
 use crate::equipment::Outcome;
 use crate::friending;
 use crate::game_data::GameData;
+use crate::grouping;
 use crate::inventory::{Creation, location};
 use crate::player::{PlayerState, entry_messages, packet};
 use crate::players::{Arrival, LOCAL_CHAT_RANGE, Movement};
@@ -178,6 +179,9 @@ where
     connection.send_packets(&messages.after_entities).await?;
     connection.send_packets(&friends).await?;
     connection.send_packets(&channels).await?;
+    if let Some(in_game) = &session.game {
+        grouping::enter(world, in_game, session.outbox.clone());
+    }
     // `Player.OnAddToMap`: a character saved dead (by NexusForever) dies again, and leaves its ghost.
     world.players.die_if_dead(&world.game, guid);
     Ok(())
@@ -294,6 +298,7 @@ where
         Some(opcode) if chatting::OPCODES.contains(&opcode) => {
             chatting::handle(connection, world, in_game, packet).await?
         }
+        Some(opcode) if grouping::OPCODES.contains(&opcode) => grouping::handle(world, in_game, packet)?,
         Some(opcode) if friending::OPCODES.contains(&opcode) => {
             friending::handle(connection, world, in_game, packet).await?
         }
@@ -670,6 +675,7 @@ where
 {
     chatting::leave(world, &in_game);
     friending::leave(world, &in_game);
+    grouping::leave(world, &in_game);
     let Some((world_id, movement)) = world.players.leave(in_game.guid) else { return Ok(()) };
     let details = &in_game.player.details;
     let mut save =
