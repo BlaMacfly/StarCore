@@ -5,6 +5,8 @@ pub mod auth;
 pub mod chat;
 pub mod combat;
 pub mod entity;
+pub mod friendship;
+pub mod info;
 pub mod item;
 pub mod loot;
 pub mod player;

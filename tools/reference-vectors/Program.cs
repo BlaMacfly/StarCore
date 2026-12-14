@@ -1552,6 +1552,148 @@ string StsReply(uint statusCode, string status, StsWritable message, uint sequen
     };
 }
 
+// ---------------------------------------------------------------- world server: friends (phase 5 step 2)
+{
+    T ReadClient<T>(byte[] data) where T : IReadable, new()
+    {
+        var message = new T();
+        using var reader = new GamePacketReader(new MemoryStream(data));
+        message.Read(reader);
+        return message;
+    }
+    byte[] addByName = Bits(w => { w.WriteStringWide("Étoile Filante"); w.WriteStringWide(""); w.Write(3u, 4u); w.WriteStringWide("rivale"); });
+    var addByNameRead = ReadClient<W.Friendship.ClientFriendshipAddByName>(addByName);
+    if (addByNameRead.Name != "Étoile Filante" || addByNameRead.RealmName != "" || addByNameRead.Type != GS.Friendship.FriendshipType.Rival || addByNameRead.Note != "rivale")
+        throw new Exception("ClientFriendshipAddByName");
+    byte[] addByIdentity = Bits(w => { w.Write(1u, 14u); w.Write(0x0102030405060708ul); w.Write(1u, 4u); w.WriteStringWide(""); });
+    var addByIdentityRead = ReadClient<W.Friendship.ClientFriendshipAddByIdentity>(addByIdentity);
+    if (addByIdentityRead.Target.RealmId != 1 || addByIdentityRead.Target.Id != 0x0102030405060708ul || addByIdentityRead.Type != GS.Friendship.FriendshipType.Ignore)
+        throw new Exception("ClientFriendshipAddByIdentity");
+    byte[] inviteResponse = Bits(w => { w.Write(77ul); w.Write(3u, 3u); });
+    var inviteResponseRead = ReadClient<W.Friendship.ClientFriendshipInviteResponse>(inviteResponse);
+    if (inviteResponseRead.InviteId != 77ul || inviteResponseRead.Response != GS.Friendship.FriendshipResponse.Ignore)
+        throw new Exception("ClientFriendshipInviteResponse");
+    byte[] inviteSeen = Bits(w => { w.Write(2u, 16u); w.Write(5ul); w.Write(6ul); });
+    var inviteSeenRead = ReadClient<W.Friendship.ClientFriendshipInviteMarkSeen>(inviteSeen);
+    if (inviteSeenRead.FriendInviteIds.Count != 2 || inviteSeenRead.FriendInviteIds[1] != 6ul)
+        throw new Exception("ClientFriendshipInviteMarkSeen");
+    byte[] getLocations = Bits(w => { w.Write(1u, 8u); w.Write(1u, 14u); w.Write(9ul); w.Write(2u, 8u); w.Write(3ul); w.Write(4ul); });
+    var getLocationsRead = ReadClient<W.Friendship.ClientFriendshipGetLocations>(getLocations);
+    if (getLocationsRead.FriendIdentities.Count != 1 || getLocationsRead.FriendIdentities[0].Id != 9ul || getLocationsRead.AccountFriendIds.Count != 2 || getLocationsRead.AccountFriendIds[1] != 4ul)
+        throw new Exception("ClientFriendshipGetLocations");
+    byte[] removeByIdentity = Bits(w => { w.Write(1u, 14u); w.Write(12ul); w.Write(4u, 4u); });
+    var removeByIdentityRead = ReadClient<W.Friendship.ClientFriendshipRemoveByIdentity>(removeByIdentity);
+    if (removeByIdentityRead.PlayerIdentity.Id != 12ul || removeByIdentityRead.Type != GS.Friendship.FriendshipType.FriendAndRival)
+        throw new Exception("ClientFriendshipRemoveByIdentity");
+    byte[] privateData = Bits(w => { w.Write(31ul); w.Write(2u); w.WriteStringWide("note privée"); });
+    var privateDataRead = ReadClient<W.Friendship.ClientFriendshipAccountSetPrivateData>(privateData);
+    if (privateDataRead.AccountFriendId != 31ul || privateDataRead.PrivateDataText != "note privée")
+        throw new Exception("ClientFriendshipAccountSetPrivateData");
+    byte[] infoRequest = Bits(w => { w.Write(2u, 4u); w.Write(1u, 14u); w.Write(40ul); });
+    var infoRequestRead = ReadClient<W.Info.ClientPlayerInfoRequest>(infoRequest);
+    if (infoRequestRead.Type != GS.Info.PlayerInfoRequestType.Friend || infoRequestRead.Identity.Id != 40ul)
+        throw new Exception("ClientPlayerInfoRequest");
+
+    W.Friendship.CharacterData Character() => new()
+    {
+        Name = "Étoile", PlayerIdentity = new W.Shared.Identity { RealmId = 1, Id = 40 }, Class = GS.Entity.Class.Medic,
+        Race = GS.Entity.Race.Mordesh, Path = GS.PlayerPath.Path.Explorer, Level = 50, WorldZoneId = 0x4ABC, Faction = GS.Reputation.Faction.Exile
+    };
+    W.Shared.Identity Id(ulong id) => new() { RealmId = 1, Id = id };
+    var friend = new W.Friendship.FriendData { FriendshipId = 3, PlayerIdentity = Id(40), Note = "amie", Type = GS.Friendship.FriendshipType.FriendAndRival };
+    var locations = new W.Friendship.ServerFriendshipLocationUpdate();
+    locations.FriendLocations.Add(new W.Friendship.ServerFriendshipLocationUpdate.FriendLocation { FriendshipId = 3, WorldZoneId = 0x1234 });
+    locations.FriendLocations.Add(new W.Friendship.ServerFriendshipLocationUpdate.FriendLocation { FriendshipId = 4, WorldZoneId = 0 });
+    var accountList = new W.Friendship.ServerFriendshipAccountList();
+    var accountFriend = new W.Friendship.ServerFriendshipAccountList.AccountFriend
+    {
+        AccountId = 7, AccountFriendId = 8, PublicNote = "en ligne", DaysSinceLastLogin = -1.5f, PrivateNote = "copine",
+        DisplayName = "joueur@starhome.local", Presence = GS.Chat.AccountPresenceState.Busy
+    };
+    accountFriend.CharacterList.Add(Character());
+    accountList.FriendListData.Add(accountFriend);
+    accountList.FriendListData.Add(new W.Friendship.ServerFriendshipAccountList.AccountFriend { AccountId = 9, AccountFriendId = 10 });
+    var accountUpdate = new W.Friendship.ServerFriendshipAccountUpdate { AccountId = 7, State = GS.Chat.AccountPresenceState.Away };
+    accountUpdate.Characters.Add(Character());
+
+    root["world_friendship"] = new JsonObject
+    {
+        ["client_add_by_name"] = Hex(addByName),
+        ["client_add_by_identity"] = Hex(addByIdentity),
+        ["client_invite_response"] = Hex(inviteResponse),
+        ["client_invite_mark_seen"] = Hex(inviteSeen),
+        ["client_get_locations"] = Hex(getLocations),
+        ["client_remove_by_identity"] = Hex(removeByIdentity),
+        ["client_account_set_private_data"] = Hex(privateData),
+        ["client_player_info_request"] = Hex(infoRequest),
+        ["list"] = Hex(Bits(new W.Friendship.ServerFriendshipList { Friends = [friend, new W.Friendship.FriendData { FriendshipId = 4, PlayerIdentity = Id(41) }] }.Write)),
+        ["add"] = Hex(Bits(new W.Friendship.ServerFriendshipAdd { Friend = friend }.Write)),
+        ["remove"] = Hex(Bits(new W.Friendship.ServerFriendshipRemove { FriendshipId = 3 }.Write)),
+        ["type_update"] = Hex(Bits(new W.Friendship.ServerFriendshipTypeUpdate { FriendshipId = 3, Type = GS.Friendship.FriendshipType.Rival }.Write)),
+        ["set_note"] = Hex(Bits(new W.Friendship.ServerFriendshipSetNote { FriendshipId = 3, Note = "note" }.Write)),
+        ["invite_list"] = Hex(Bits(new W.Friendship.ServerFriendshipInviteList
+        {
+            Invites =
+            [
+                new W.Friendship.ServerFriendshipInviteList.InviteData
+                {
+                    InviteId = 11, PlayerIdentity = Id(40), Seen = 1, ExpiryInDays = 6.75f, Note = "salut", Name = "Étoile",
+                    Class = GS.Entity.Class.Esper, Path = GS.PlayerPath.Path.Settler, Level = 12
+                },
+            ]
+        }.Write)),
+        ["invite_remove"] = Hex(Bits(new W.Friendship.ServerFriendshipInviteRemove { InviteId = 11 }.Write)),
+        ["level_update"] = Hex(Bits(new W.Friendship.ServerFriendshipLevelUpdate { Character = Id(40), Level = 13 }.Write)),
+        ["last_online_update"] = Hex(Bits(new W.Friendship.ServerFriendshipLastOnlineUpdate { PlayerIdentity = Id(40), LastOnlineInDays = -0.25f }.Write)),
+        ["location_update"] = Hex(Bits(locations.Write)),
+        ["result"] = Hex(Bits(new W.Friendship.ServerFriendshipResult { Result = GS.Friendship.FriendshipResult.PlayerOnIgnored }.Write)),
+        ["ignore_strangers_state"] = Hex(Bits(new W.Friendship.ServerFriendshipIgnoreStrangersState { Flags = 2 }.Write)),
+        ["account_list"] = Hex(Bits(accountList.Write)),
+        ["account_invite_list"] = Hex(Bits(new W.Friendship.ServerFriendshipAccountInviteList
+        {
+            AccountId = 7,
+            FriendAccountInvites =
+            [
+                new W.Friendship.ServerFriendshipAccountInviteList.FriendAccountInviteInfo
+                {
+                    AccountFriendInviteId = 12, Type = GS.Friendship.FriendshipType.Account, DisplayName = "Pseudo", Note = "coucou",
+                    DaysUntilExpired = 7f, Seen = 1
+                },
+            ]
+        }.Write)),
+        ["account_invite_remove"] = Hex(Bits(new W.Friendship.ServerFriendshipAccountInviteRemove { AccountId = 7, AccountFriendInviteId = 12 }.Write)),
+        ["account_update"] = Hex(Bits(accountUpdate.Write)),
+        ["account_presence_update"] = Hex(Bits(new W.Friendship.ServerFriendshipAccountPresenceUpdate { AccountId = 7, Presence = GS.Chat.AccountPresenceState.Invisible }.Write)),
+        ["account_last_online_update"] = Hex(Bits(new W.Friendship.ServerFriendshipAccountLastOnlineUpdate { AccountId = 7, DaysSinceLastOnline = 2.5f }.Write)),
+        ["account_character_level_update"] = Hex(Bits(new W.Friendship.ServerFriendshipAccountCharacterLevelUpdate { AccountId = 7, Character = Id(40), Level = 14 }.Write)),
+        ["account_character_zone_changed"] = Hex(Bits(new W.Friendship.ServerFriendshipAccountCharacterZoneChanged
+        {
+            ZoneInfos = [new W.Friendship.ServerFriendshipAccountCharacterZoneChanged.FriendCharacterZoneInfo { AccountFriendId = 8, CharacterInNewZone = Id(40), WorldZoneId = 0x1234 }]
+        }.Write)),
+        ["account_display_name_update"] = Hex(Bits(new W.Friendship.ServerFriendshipAccountDisplayNameUpdate { AccountId = 7, DisplayName = "Pseudo" }.Write)),
+        ["account_personal_status"] = Hex(Bits(new W.Friendship.ServerFriendshipAccountPersonalStatus
+        {
+            AccountPublicStatus = "statut", AccountNickname = "Pseudo", Presence = GS.Chat.AccountPresenceState.Away, BlockStrangerRequests = true
+        }.Write)),
+        ["account_private_note"] = Hex(Bits(new W.Friendship.ServerFriendshipAccountPrivateNote { AccountId = 7, PrivateNote = "privée" }.Write)),
+        ["account_public_note"] = Hex(Bits(new W.Friendship.ServerFriendshipAccountPublicNote { AccountId = 7, PublicNote = "publique" }.Write)),
+        ["account_removed"] = Hex(Bits(new W.Friendship.ServerFriendshipAccountRemoved { AccountFriendId = 8 }.Write)),
+        ["player_info_basic"] = Hex(Bits(new W.Info.ServerPlayerInfoBasicResponse
+        {
+            BaseData = new W.Info.PlayerInfoBase { Identity = Id(40), Name = "Étoile", Faction = GS.Reputation.Faction.Dominion }
+        }.Write)),
+        ["player_info_full"] = Hex(Bits(new W.Info.ServerPlayerInfoFullResponse
+        {
+            BaseData = new W.Info.PlayerInfoBase { Identity = Id(40), Name = "Étoile", Faction = GS.Reputation.Faction.Exile },
+            Path = GS.PlayerPath.Path.Scientist, Class = GS.Entity.Class.Warrior, Level = 20, IsLastLoggedOnInDaysSet = true, LastLoggedInDays = -3.5f
+        }.Write)),
+        ["player_info_missing"] = Hex(Bits(new W.Info.ServerPlayerInfoBasicResponse
+        {
+            BaseData = new W.Info.PlayerInfoBase { ResultCode = 1, Identity = Id(41) }
+        }.Write)),
+    };
+}
+
 // ---------------------------------------------------------------- password provider (account creation)
 {
     byte[] s = Pattern(16, 17, 3);

@@ -1732,3 +1732,207 @@ fn world_who_messages() {
         },
     );
 }
+
+#[test]
+fn world_friendship_messages() {
+    use starcore_protocol::messages::friendship::*;
+    use starcore_protocol::messages::info::*;
+    use starcore_protocol::messages::world::Identity;
+    let v = vectors();
+    let e = &v["world_friendship"];
+    let id = |id| Identity { realm_id: 1, id };
+
+    let add: ClientFriendshipAddByName = client_payload(&bytes(&e["client_add_by_name"]));
+    assert_eq!(
+        add,
+        ClientFriendshipAddByName {
+            name: "Étoile Filante".into(),
+            realm_name: String::new(),
+            friendship_type: friendship_type::RIVAL,
+            note: "rivale".into(),
+        }
+    );
+    let add: ClientFriendshipAddByIdentity = client_payload(&bytes(&e["client_add_by_identity"]));
+    assert_eq!(add.target, id(0x0102030405060708));
+    assert_eq!(add.friendship_type, friendship_type::IGNORE);
+    let response: ClientFriendshipInviteResponse = client_payload(&bytes(&e["client_invite_response"]));
+    assert_eq!(response, ClientFriendshipInviteResponse { invite_id: 77, response: friendship_response::IGNORE });
+    let seen: ClientFriendshipInviteMarkSeen = client_payload(&bytes(&e["client_invite_mark_seen"]));
+    assert_eq!(seen.invite_ids, [5, 6]);
+    let locations: ClientFriendshipGetLocations = client_payload(&bytes(&e["client_get_locations"]));
+    assert_eq!(locations, ClientFriendshipGetLocations { friends: vec![id(9)], account_friend_ids: vec![3, 4] });
+    let remove: ClientFriendshipRemoveByIdentity = client_payload(&bytes(&e["client_remove_by_identity"]));
+    assert_eq!(
+        remove,
+        ClientFriendshipRemoveByIdentity { identity: id(12), friendship_type: friendship_type::FRIEND_AND_RIVAL }
+    );
+    let note: ClientFriendshipAccountSetPrivateData = client_payload(&bytes(&e["client_account_set_private_data"]));
+    assert_eq!(
+        note,
+        ClientFriendshipAccountSetPrivateData { account_friend_id: 31, unused: 2, private_note: "note privée".into() }
+    );
+    let info: ClientPlayerInfoRequest = client_payload(&bytes(&e["client_player_info_request"]));
+    assert_eq!(info, ClientPlayerInfoRequest { request_type: request_type::FRIEND, identity: id(40) });
+
+    let friend = FriendData {
+        friendship_id: 3,
+        identity: id(40),
+        note: "amie".into(),
+        friendship_type: friendship_type::FRIEND_AND_RIVAL,
+    };
+    let character = CharacterData {
+        name: "Étoile".into(),
+        identity: id(40),
+        class: 4,
+        race: 16,
+        path: 3,
+        level: 50,
+        world_zone_id: 0x4ABC,
+        faction: 167,
+    };
+    let other = FriendData { friendship_id: 4, identity: id(41), ..Default::default() };
+    check(e, "list", ServerFriendshipList { friends: vec![friend.clone(), other] });
+    check(e, "add", ServerFriendshipAdd { friend });
+    check(e, "remove", ServerFriendshipRemove { friendship_id: 3 });
+    check(e, "type_update", ServerFriendshipTypeUpdate { friendship_id: 3, friendship_type: friendship_type::RIVAL });
+    check(e, "set_note", ServerFriendshipSetNote { friendship_id: 3, note: "note".into() });
+    check(
+        e,
+        "invite_list",
+        ServerFriendshipInviteList {
+            invites: vec![FriendInvite {
+                invite_id: 11,
+                identity: id(40),
+                seen: 1,
+                expiry_in_days: 6.75,
+                note: "salut".into(),
+                name: "Étoile".into(),
+                class: 3,
+                path: 1,
+                level: 12,
+            }],
+        },
+    );
+    check(e, "invite_remove", ServerFriendshipInviteRemove { invite_id: 11 });
+    check(e, "level_update", ServerFriendshipLevelUpdate { identity: id(40), level: 13 });
+    check(e, "last_online_update", ServerFriendshipLastOnlineUpdate { identity: id(40), last_online_in_days: -0.25 });
+    check(
+        e,
+        "location_update",
+        ServerFriendshipLocationUpdate { locations: FriendLocations(vec![(3, 0x1234), (4, 0)]) },
+    );
+    check(e, "result", ServerFriendshipResult { message: String::new(), result: friendship_result::PLAYER_ON_IGNORED });
+    check(e, "ignore_strangers_state", ServerFriendshipIgnoreStrangersState { flags: IGNORE_STRANGERS });
+    check(
+        e,
+        "account_list",
+        ServerFriendshipAccountList {
+            friends: vec![
+                AccountFriend {
+                    account_id: 7,
+                    account_friend_id: 8,
+                    public_note: "en ligne".into(),
+                    days_since_last_login: -1.5,
+                    private_note: "copine".into(),
+                    display_name: "joueur@starhome.local".into(),
+                    presence: presence::BUSY,
+                    characters: vec![character.clone()],
+                },
+                AccountFriend { account_id: 9, account_friend_id: 10, ..Default::default() },
+            ],
+        },
+    );
+    check(
+        e,
+        "account_invite_list",
+        ServerFriendshipAccountInviteList {
+            account_id: 7,
+            invites: vec![AccountInvite {
+                account_friend_invite_id: 12,
+                friendship_type: 0,
+                display_name: "Pseudo".into(),
+                note: "coucou".into(),
+                days_until_expired: 7.0,
+                seen: 1,
+            }],
+        },
+    );
+    check(
+        e,
+        "account_invite_remove",
+        ServerFriendshipAccountInviteRemove { account_id: 7, account_friend_invite_id: 12 },
+    );
+    check(
+        e,
+        "account_update",
+        ServerFriendshipAccountUpdate { account_id: 7, presence: presence::AWAY, characters: vec![character] },
+    );
+    check(
+        e,
+        "account_presence_update",
+        ServerFriendshipAccountPresenceUpdate { account_id: 7, presence: presence::INVISIBLE },
+    );
+    check(
+        e,
+        "account_last_online_update",
+        ServerFriendshipAccountLastOnlineUpdate { account_id: 7, days_since_last_online: 2.5 },
+    );
+    check(
+        e,
+        "account_character_level_update",
+        ServerFriendshipAccountCharacterLevelUpdate { account_id: 7, character: id(40), level: 14 },
+    );
+    check(
+        e,
+        "account_character_zone_changed",
+        ServerFriendshipAccountCharacterZoneChanged {
+            zones: vec![AccountCharacterZone { account_friend_id: 8, character: id(40), world_zone_id: 0x1234 }],
+        },
+    );
+    check(
+        e,
+        "account_display_name_update",
+        ServerFriendshipAccountDisplayNameUpdate { account_id: 7, display_name: "Pseudo".into() },
+    );
+    check(
+        e,
+        "account_personal_status",
+        ServerFriendshipAccountPersonalStatus {
+            public_status: "statut".into(),
+            nickname: "Pseudo".into(),
+            presence: presence::AWAY,
+            block_stranger_requests: true,
+        },
+    );
+    check(
+        e,
+        "account_private_note",
+        ServerFriendshipAccountPrivateNote { account_id: 7, private_note: "privée".into() },
+    );
+    check(
+        e,
+        "account_public_note",
+        ServerFriendshipAccountPublicNote { account_id: 7, public_note: "publique".into() },
+    );
+    check(e, "account_removed", ServerFriendshipAccountRemoved { account_friend_id: 8 });
+    let base = |name: &str, faction| PlayerInfoBase { result: 0, identity: id(40), name: name.into(), faction };
+    check(e, "player_info_basic", ServerPlayerInfoBasicResponse { base: base("Étoile", 166) });
+    check(
+        e,
+        "player_info_full",
+        ServerPlayerInfoFullResponse {
+            base: base("Étoile", 167),
+            is_class_path_set: true,
+            path: 2,
+            class: 1,
+            level: 20,
+            is_last_logged_on_in_days_set: true,
+            last_logged_in_days: -3.5,
+        },
+    );
+    check(
+        e,
+        "player_info_missing",
+        ServerPlayerInfoBasicResponse { base: PlayerInfoBase { result: 1, identity: id(41), ..Default::default() } },
+    );
+}
