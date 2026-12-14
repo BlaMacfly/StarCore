@@ -1342,3 +1342,143 @@ fn world_creature_messages() {
     assert_eq!(written(|w| ghost.write_field(w, None)), data, "ghost_model");
     assert_eq!(EntityModel::read_field(&mut BitReader::new(&data), None).unwrap(), ghost);
 }
+
+#[test]
+fn world_loot_and_vendor_messages() {
+    use starcore_protocol::messages::loot::*;
+    use starcore_protocol::messages::player::ItemLocation;
+    use starcore_protocol::messages::vendor::*;
+    use starcore_protocol::messages::world::Identity;
+    let v = vectors();
+    let e = &v["world_loot"];
+
+    fn client<M: message::ClientMessage + std::fmt::Debug>(e: &Value, key: &str) -> M {
+        let data = bytes(&e[key]);
+        let mut r = BitReader::new(&data);
+        let read = M::read(&mut r).unwrap();
+        assert!(r.bytes_remaining() <= 1, "{key}: payload not fully read");
+        read
+    }
+    assert_eq!(
+        client::<ClientLootItem>(e, "client_loot_item"),
+        ClientLootItem { owner_unit_id: 5002, loot_unit_id: 17, request: true }
+    );
+    assert_eq!(
+        client::<ClientEntityInteract>(e, "client_entity_interact"),
+        ClientEntityInteract { unit_id: 5002, interaction: interaction::VENDOR }
+    );
+    assert_eq!(
+        client::<ClientVendorPurchase>(e, "client_vendor_purchase"),
+        ClientVendorPurchase { stock_unique_id: 3, purchase_quantity: 20 }
+    );
+    assert_eq!(
+        client::<ClientVendorSell>(e, "client_vendor_sell"),
+        ClientVendorSell { item_location: ItemLocation { location: 0, bag_index: 12 }, quantity: 4 }
+    );
+    assert_eq!(
+        client::<ClientBuybackItemFromVendor>(e, "client_buyback_item"),
+        ClientBuybackItemFromVendor { unique_id: 7 }
+    );
+
+    let loot = |loot_unit_id, loot_type, static_id, amount| LootItem {
+        loot_unit_id,
+        loot_type,
+        static_id,
+        amount,
+        can_loot: true,
+        roll_time: 0x0102_0304,
+        random_circuit_data: 0x0102_0304_0506_0708,
+        random_glyph_data: 0x0A0B_0C0D,
+        item_quality2_id: 3,
+        ..Default::default()
+    };
+    let master = LootItem {
+        only_master_lootable: true,
+        requires_roll: true,
+        master_list: vec![Identity { realm_id: 1, id: 0x0000_0001_0000_0002 }],
+        ..loot(18, loot_type::STATIC_ITEM, 0x2ABCD, 1)
+    };
+    check(
+        e,
+        "loot_notify",
+        ServerLootNotify {
+            owner_unit_id: 5002,
+            parent_unit_id: 0,
+            explosion: false,
+            loot_items: vec![loot(17, loot_type::CASH, 1, 245), master],
+        },
+    );
+    check(
+        e,
+        "loot_grant",
+        ServerLootGrant { owner_unit_id: 5002, looter_unit_id: 4001, loot_item: loot(17, loot_type::CASH, 1, 245) },
+    );
+    check(e, "loot_remove", ServerLootRemove { owner_unit_id: 5002 });
+    check(e, "loot_can_loot", ServerLootCanLoot { loot_unit_id: 17 });
+
+    check(
+        e,
+        "vendor_items_updated",
+        ServerVendorItemsUpdated {
+            vendor_unit_id: 5002,
+            vendor_groups: vec![VendorGroup { group_index: 1, localised_text_id: 0x12_3456 }],
+            vendor_items: vec![
+                VendorItem {
+                    stock_unique_id: 3,
+                    static_db_id: 0x2ABCD,
+                    vendor_group_id: 1,
+                    extra_cost1: ItemExtraCost {
+                        extra_cost_type: extra_cost::CURRENCY,
+                        quantity: 250,
+                        item_or_currency_id: 15,
+                    },
+                    extra_cost2: ItemExtraCost {
+                        extra_cost_type: extra_cost::ITEM,
+                        quantity: 2,
+                        item_or_currency_id: 0x2ABCE,
+                    },
+                    ..Default::default()
+                },
+                VendorItem { stock_unique_id: 4, static_db_id: 12, ..Default::default() },
+            ],
+            buy_price_multiplier: 1.5,
+            sell_price_multiplier: 0.75,
+            initial_list: true,
+            failed: true,
+            clear_list: false,
+        },
+    );
+    let mut buyback = BuybackItem {
+        unique_id: 7,
+        item2_id: 0x2ABCD,
+        quantity: 4,
+        maker_character_id: 0x0102_0304_0506_0708,
+        world_requirement_item2_id: 0x3FFFF,
+        currency_amount: [1234, 0x0102_0304_0506_0708],
+        currency_type_id: [currency::CREDITS, currency::WAR_COIN],
+        ..Default::default()
+    };
+    buyback.charge_amounts[0] = 5;
+    buyback.charge_amounts[4] = 9;
+    buyback.glyph_item2_ids[7] = 11;
+    check(e, "buyback_item_updated", ServerBuybackItemUpdated { buyback_item: buyback });
+    check(e, "buyback_item_removed", ServerBuybackItemRemoved { unique_id: 7 });
+    check(
+        e,
+        "buyback_items",
+        ServerBuybackItems {
+            buyback_items: vec![buyback, BuybackItem { unique_id: 8, item2_id: 12, quantity: 1, ..Default::default() }],
+        },
+    );
+    check(
+        e,
+        "combat_reward",
+        ServerCombatReward { stat: 0, new_value: 0x0102_0304_0506_0708, combat_reward_id: 3, target_unit_id: 5002 },
+    );
+    check(
+        e,
+        "channel_update_loot",
+        ServerChannelUpdateLoot { currency_id: currency::CREDITS, amount: 245, signature_bonus: 12 },
+    );
+    check(e, "generic_error", ServerGenericError { error: generic_error::VENDOR_NOT_ENOUGH_CASH });
+}

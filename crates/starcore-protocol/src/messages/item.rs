@@ -10,8 +10,10 @@ pub const LOCATION_NONE: u16 = u16::MAX;
 
 /// `ItemUpdateReason` values.
 pub mod reason {
-    pub const LOOT: u8 = 0x0F;
     pub const CHEAT: u8 = 0x04;
+    pub const VENDOR: u8 = 0x07;
+    pub const LOOT: u8 = 0x0F;
+    pub const BUYBACK: u8 = 0x10;
     pub const NO_REASON: u8 = 0x31;
 }
 

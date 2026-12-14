@@ -6,9 +6,11 @@ pub mod chat;
 pub mod combat;
 pub mod entity;
 pub mod item;
+pub mod loot;
 pub mod player;
 pub mod shared;
 pub mod spell;
+pub mod vendor;
 pub mod world;
 
 /// Client language, as sent in `ClientHelloAuth` (NexusForever's `Language` enum).

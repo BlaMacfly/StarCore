@@ -1239,6 +1239,122 @@ string StsReply(uint statusCode, string status, StsWritable message, uint sequen
     };
 }
 
+// ---------------------------------------------------------------- world server: loot, vendors and currencies
+{
+    T ReadClient<T>(byte[] data) where T : IReadable, new()
+    {
+        var message = new T();
+        using var reader = new GamePacketReader(new MemoryStream(data));
+        message.Read(reader);
+        return message;
+    }
+
+    byte[] clientLootItem = Bits(w => { w.Write(5002u); w.Write(17u); w.Write(true); });
+    var lootRead = ReadClient<W.Loot.ClientLootItem>(clientLootItem);
+    if (lootRead.OwnerUnitId != 5002u || lootRead.LootUnitId != 17u || !lootRead.Request)
+        throw new Exception("ClientLootItem");
+    byte[] clientInteract = Bits(w => { w.Write(5002u); w.Write(GS.Entity.InteractionType.Vendor, 7u); });
+    var interactRead = ReadClient<W.ClientEntityInteract>(clientInteract);
+    if (interactRead.UnitId != 5002u || interactRead.Type != GS.Entity.InteractionType.Vendor)
+        throw new Exception("ClientEntityInteract");
+    byte[] clientPurchase = Bits(w => { w.Write(3u); w.Write(20u); });
+    var purchaseRead = ReadClient<W.Item.ClientVendorPurchase>(clientPurchase);
+    if (purchaseRead.StockUniqueId != 3u || purchaseRead.PurchaseQuantity != 20u)
+        throw new Exception("ClientVendorPurchase");
+    byte[] clientSell = Bits(w => { w.Write(0u, 9u); w.Write(12u); w.Write(4u); });
+    var sellRead = ReadClient<W.Item.ClientVendorSell>(clientSell);
+    if ((uint)sellRead.ItemLocation.Location != 0 || sellRead.ItemLocation.BagIndex != 12 || sellRead.Quantity != 4)
+        throw new Exception("ClientVendorSell");
+    byte[] clientBuyback = Bits(w => w.Write(7u));
+    if (ReadClient<W.Item.ClientBuybackItemFromVendor>(clientBuyback).UniqueId != 7u)
+        throw new Exception("ClientBuybackItemFromVendor");
+
+    W.Loot.LootItem Loot(uint id, GS.Loot.LootItemType type, uint staticId, uint amount, bool delivered) => new()
+    {
+        LootUnitId = id,
+        Type = type,
+        StaticId = staticId,
+        Amount = amount,
+        CanLoot = true,
+        Delivered = delivered,
+        RollTime = 0x01020304,
+        RandomCircuitData = 0x0102030405060708ul,
+        RandomGlyphData = 0x0A0B0C0D,
+        ItemQuality2Id = 3,
+    };
+    var masterLoot = Loot(18, GS.Loot.LootItemType.StaticItem, 0x2ABCD, 1, false);
+    masterLoot.OnlyMasterLootable = true;
+    masterLoot.RequiresRoll = true;
+    masterLoot.MasterList.Add(new W.Shared.Identity { RealmId = 1, Id = 0x0000000100000002ul });
+
+    var buyback = new W.Item.BuybackItem { UniqueId = 7, Item2Id = 0x2ABCD, Quantity = 4, MakerCharacterId = 0x0102030405060708ul, WorldReq_Item2Id = 0x3FFFF };
+    buyback.ChargeAmounts[0] = 5;
+    buyback.ChargeAmounts[4] = 9;
+    buyback.GlyphItem2Ids[7] = 11;
+    buyback.CurrencyAmount[0] = 1234;
+    buyback.CurrencyAmount[1] = 0x0102030405060708ul;
+    buyback.CurrencyTypeId[0] = GS.Entity.CurrencyType.Credits;
+    buyback.CurrencyTypeId[1] = GS.Entity.CurrencyType.WarCoin;
+
+    var vendor = new W.Item.ServerVendorItemsUpdated
+    {
+        VendorUnitId = 5002,
+        BuyPriceMultiplier = 1.5f,
+        SellPriceMultiplier = 0.75f,
+        InitialList = true,
+        Failed = true,
+        ClearList = false,
+    };
+    vendor.VendorGroups.Add(new W.Item.ServerVendorItemsUpdated.VendorGroup { GroupIndex = 1, LocalisedTextId = 0x123456 });
+    vendor.VendorItems.Add(new W.Item.ServerVendorItemsUpdated.VendorItem
+    {
+        StockUniqueId = 3,
+        StaticDbId = 0x2ABCD,
+        VendorGroupId = 1,
+        ExchangeRate = 0,
+        // `VendorInfo.Build` leaves these unset, and writing them then fails: see StarCore's vendor module.
+        CircuitData = new(),
+        GlyphData = new(),
+        ExtraCost1 = new W.Item.ServerVendorItemsUpdated.VendorItem.ItemExtraCost { ExtraCostType = GS.Entity.ItemExtraCostType.Currency, Quantity = 250, ItemOrCurrencyId = 15 },
+        ExtraCost2 = new W.Item.ServerVendorItemsUpdated.VendorItem.ItemExtraCost { ExtraCostType = GS.Entity.ItemExtraCostType.Item, Quantity = 2, ItemOrCurrencyId = 0x2ABCE },
+    });
+    vendor.VendorItems.Add(new W.Item.ServerVendorItemsUpdated.VendorItem
+    {
+        StockUniqueId = 4,
+        StaticDbId = 12,
+        CircuitData = new(),
+        GlyphData = new(),
+        ExtraCost1 = new(),
+        ExtraCost2 = new(),
+    });
+
+    root["world_loot"] = new JsonObject
+    {
+        ["client_loot_item"] = Hex(clientLootItem),
+        ["client_entity_interact"] = Hex(clientInteract),
+        ["client_vendor_purchase"] = Hex(clientPurchase),
+        ["client_vendor_sell"] = Hex(clientSell),
+        ["client_buyback_item"] = Hex(clientBuyback),
+        ["loot_notify"] = Hex(Bits(new W.Loot.ServerLootNotify
+        {
+            OwnerUnitId = 5002,
+            ParentUnitId = 0,
+            Explosion = false,
+            LootItems = { Loot(17, GS.Loot.LootItemType.Cash, 1, 245, false), masterLoot },
+        }.Write)),
+        ["loot_grant"] = Hex(Bits(new W.Loot.ServerLootGrant { OwnerUnitId = 5002, LooterUnitId = 4001, LootItem = Loot(17, GS.Loot.LootItemType.Cash, 1, 245, false) }.Write)),
+        ["loot_remove"] = Hex(Bits(new W.Loot.ServerLootRemove { OwnerUnitId = 5002 }.Write)),
+        ["loot_can_loot"] = Hex(Bits(new W.Loot.ServerLootCanLoot { LootUnitId = 17 }.Write)),
+        ["vendor_items_updated"] = Hex(Bits(vendor.Write)),
+        ["buyback_item_updated"] = Hex(Bits(new W.Item.ServerBuybackItemUpdated { BuybackItem = buyback }.Write)),
+        ["buyback_item_removed"] = Hex(Bits(new W.Item.ServerBuybackItemRemoved { UniqueId = 7 }.Write)),
+        ["buyback_items"] = Hex(Bits(new W.Item.ServerBuybackItems { BuybackItems = { buyback, new W.Item.BuybackItem { UniqueId = 8, Item2Id = 12, Quantity = 1 } } }.Write)),
+        ["combat_reward"] = Hex(Bits(new W.ServerCombatReward { Stat = 0, NewValue = 0x0102030405060708ul, CombatRewardId = 3, TargetUnitId = 5002 }.Write)),
+        ["channel_update_loot"] = Hex(Bits(new W.ServerChannelUpdateLoot { CurrencyId = GS.Entity.CurrencyType.Credits, Amount = 245, SignatureBonus = 12 }.Write)),
+        ["generic_error"] = Hex(Bits(new W.Info.ServerGenericError { Error = WStatic.GenericError.VendorNotEnoughCash }.Write)),
+    };
+}
+
 // ---------------------------------------------------------------- password provider (account creation)
 {
     byte[] s = Pattern(16, 17, 3);
