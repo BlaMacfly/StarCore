@@ -427,7 +427,7 @@ pub struct LootItem {
 }
 
 /// A character as the chat database knows it (`characterId`, `realmId`: NexusForever's `Identity`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ChatCharacter {
     pub character_id: u64,
     pub realm_id: u16,
@@ -672,4 +672,119 @@ pub struct CharacterCard {
     pub world_zone_id: u16,
     /// UTC.
     pub last_online: Option<NaiveDateTime>,
+}
+
+/// A character as the group database keys it (`characterId`, `realmId`): the same pair as the chat database's.
+pub type GroupCharacter = ChatCharacter;
+
+/// A `character` row of the group database (`nexus_forever_group`): what a group shows of a member, kept for those
+/// who are not in the game, with the `character_stat` and `character_property` rows NexusForever keeps for it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GroupCharacterRow {
+    pub character: GroupCharacter,
+    pub realm_name: String,
+    pub name: String,
+    pub sex: u8,
+    pub race: u8,
+    pub class: u8,
+    pub path: u8,
+    pub faction: u32,
+    pub current_realm: u16,
+    pub world_zone_id: u16,
+    /// The world (NexusForever's `mapId`).
+    pub map_id: u32,
+    pub position: [f32; 3],
+    /// `Stat` and value: level, health, shield, interrupt armour, focus.
+    pub stats: Vec<(u8, f32)>,
+    /// `Property` and value: the maximums of the same.
+    pub properties: Vec<(u8, f32)>,
+}
+
+/// A `group` row's settings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GroupSettings {
+    pub group_id: u64,
+    /// `GroupFlags`.
+    pub flags: u32,
+    /// `LootRule` under the threshold, then for the threshold and over, the `LootThreshold` and the
+    /// `HarvestLootRule`.
+    pub loot_rule: u8,
+    pub loot_rule_threshold: u8,
+    pub loot_threshold: u8,
+    pub loot_rule_harvest: u8,
+}
+
+/// A `group_member` row.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GroupMemberRow {
+    pub character: GroupCharacter,
+    /// Its place in the group, from 1.
+    pub index: u32,
+    /// `GroupMemberInfoFlags`.
+    pub flags: u32,
+}
+
+/// A group: its `group` row, its leader (`group_leader`), members (`group_member`, with their `character_group`
+/// links) and target markers (`group_marker`: `GroupMarker` and unit).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroupRow {
+    pub settings: GroupSettings,
+    /// A group of a match (`match` set): NexusForever's instance groups, which StarCore leaves alone.
+    pub in_match: bool,
+    pub leader: Option<GroupCharacter>,
+    pub members: Vec<GroupMemberRow>,
+    pub markers: Vec<(i32, u32)>,
+}
+
+/// What the group database holds, but the invites and requests to join (which StarCore keeps in memory: they last
+/// 30 seconds).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GroupRows {
+    pub characters: Vec<GroupCharacterRow>,
+    pub groups: Vec<GroupRow>,
+}
+
+/// A change to the group database, written in the order the world makes them.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GroupWrite {
+    /// Inserts or updates a character, and the stats and properties it lists.
+    Character(GroupCharacterRow),
+    /// A new group, without members yet.
+    AddGroup(GroupSettings),
+    /// Its flags and loot rules.
+    SetGroup(GroupSettings),
+    /// The group and everything of it.
+    RemoveGroup {
+        group_id: u64,
+    },
+    /// A member (its character must exist) and its `character_group` link, as its primary group.
+    AddMember {
+        group_id: u64,
+        member: GroupMemberRow,
+    },
+    SetMemberFlags {
+        group_id: u64,
+        character: GroupCharacter,
+        flags: u32,
+    },
+    /// A member, its link, and the group's leader row if it was the leader.
+    RemoveMember {
+        group_id: u64,
+        character: GroupCharacter,
+    },
+    /// The leader (a member).
+    SetLeader {
+        group_id: u64,
+        leader: GroupCharacter,
+    },
+    /// A target marker on a unit (no other marker of the group may be on it).
+    SetMarker {
+        group_id: u64,
+        marker: i32,
+        unit_id: u32,
+    },
+    RemoveMarker {
+        group_id: u64,
+        marker: i32,
+    },
 }

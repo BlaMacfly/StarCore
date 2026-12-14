@@ -16,8 +16,9 @@ use starcore_database::{
     CharacterPosition, CharacterQuest, CharacterStore, ChatChannelRow, ChatCharacter, ChatDatabase, ChatMemberRow,
     ChatStore, ChatWrite, DatabaseConfig, DbError, DeletionBlockers, EquippedItem, ExtraCost, FriendAccountRow,
     FriendCharacterRow, FriendDatabase, FriendInviteRow, FriendRows, FriendStore, FriendWrite, FriendshipRow,
-    ItemChanges, LogoutSave, LootGroup, LootItem, LootTables, NewCharacter, NewItem, QuestChanges, Realm, Vendor,
-    VendorCategory, VendorItem, WorldDatabase, WorldEntity, WorldStore,
+    GroupCharacter, GroupCharacterRow, GroupDatabase, GroupMemberRow, GroupRow, GroupRows, GroupSettings, GroupStore,
+    GroupWrite, ItemChanges, LogoutSave, LootGroup, LootItem, LootTables, NewCharacter, NewItem, QuestChanges, Realm,
+    Vendor, VendorCategory, VendorItem, WorldDatabase, WorldEntity, WorldStore,
 };
 use starcore_protocol::messages::auth::LoginResult;
 use starcore_protocol::messages::world::AccountTier;
@@ -889,4 +890,101 @@ async fn friendships_on_mariadb() {
     assert!(rows.friendships.is_empty() && rows.invites.is_empty());
     assert!(rows.account_friendships.is_empty() && rows.account_invites.is_empty());
     friends.pool().close().await;
+}
+
+#[tokio::test]
+#[ignore = "needs MariaDB binaries: set STARCORE_TEST_MARIADB_BIN"]
+async fn groups_on_mariadb() {
+    let server = start_server().await;
+    server.create_group_database("nexus_forever_group").unwrap();
+    let groups = GroupDatabase::connect(&config(&server, "nexus_forever_group")).await.unwrap();
+    assert_eq!(groups.check_schema().await.unwrap(), SchemaStatus::Expected);
+    assert_eq!(groups.group_rows().await.unwrap(), GroupRows::default());
+
+    let (a, b) = (GroupCharacter { character_id: 7, realm_id: 1 }, GroupCharacter { character_id: 9, realm_id: 1 });
+    let character = |character, name: &str| GroupCharacterRow {
+        character,
+        realm_name: "StarCore".into(),
+        name: name.into(),
+        sex: 1,
+        race: 16,
+        class: 4,
+        path: 3,
+        faction: 167,
+        current_realm: 1,
+        world_zone_id: 0x1234,
+        map_id: 870,
+        position: [1.5, -2.25, 3.0],
+        stats: vec![(0, 120.0), (10, 12.0)],
+        properties: vec![(7, 200.0)],
+    };
+    let settings = GroupSettings {
+        group_id: 5,
+        flags: 1,
+        loot_rule: 2,
+        loot_rule_threshold: 2,
+        loot_threshold: 3,
+        loot_rule_harvest: 0,
+    };
+    let member = |character, index, flags| GroupMemberRow { character, index, flags };
+    let writes = [
+        GroupWrite::Character(character(a, "Étoile")),
+        GroupWrite::Character(character(b, "Bavard")),
+        GroupWrite::AddGroup(settings),
+        GroupWrite::AddMember { group_id: 5, member: member(a, 1, 0x1a) },
+        GroupWrite::SetLeader { group_id: 5, leader: a },
+        GroupWrite::AddMember { group_id: 5, member: member(b, 2, 8) },
+        GroupWrite::SetMemberFlags { group_id: 5, character: b, flags: 0x8008 },
+        GroupWrite::SetGroup(GroupSettings { flags: 0x11, loot_threshold: 4, ..settings }),
+        GroupWrite::SetMarker { group_id: 5, marker: 1, unit_id: 40 },
+        GroupWrite::SetMarker { group_id: 5, marker: 1, unit_id: 41 },
+        GroupWrite::SetMarker { group_id: 5, marker: 2, unit_id: 42 },
+    ];
+    for write in &writes {
+        groups.write(write).await.unwrap();
+    }
+    let rows = groups.group_rows().await.unwrap();
+    assert_eq!(rows.characters, [character(a, "Étoile"), character(b, "Bavard")]);
+    let group = GroupRow {
+        settings: GroupSettings { flags: 0x11, loot_threshold: 4, ..settings },
+        in_match: false,
+        leader: Some(a),
+        members: vec![member(a, 1, 0x1a), member(b, 2, 0x8008)],
+        markers: vec![(1, 41), (2, 42)],
+    };
+    assert_eq!(rows.groups, std::slice::from_ref(&group));
+    assert_eq!(groups.group_counts().await.unwrap(), (1, 2));
+    let pool = groups.pool().clone();
+    let count = |sql: &'static str| {
+        let pool = pool.clone();
+        async move { sqlx::query_scalar::<_, i64>(sql).fetch_one(&pool).await.unwrap() }
+    };
+    assert_eq!(count("SELECT COUNT(*) FROM character_group WHERE groupId = 5 AND `index` = 0").await, 2);
+
+    // Unique keys and foreign keys hold.
+    let stranger = GroupCharacter { character_id: 99, realm_id: 1 };
+    assert!(groups.write(&GroupWrite::AddMember { group_id: 5, member: member(stranger, 3, 8) }).await.is_err());
+    let marked = GroupWrite::SetMarker { group_id: 5, marker: 3, unit_id: 42 };
+    assert!(groups.write(&marked).await.is_err(), "a unit has one marker");
+    let twice = GroupWrite::AddMember { group_id: 5, member: member(b, 3, 8) };
+    assert!(groups.write(&twice).await.is_err(), "a member once");
+
+    // Stats are merged, the leader goes with its member row, and removing the group takes everything with it.
+    let updated = GroupCharacterRow { stats: vec![(10, 13.0)], properties: Vec::new(), ..character(a, "Étoile") };
+    groups.write(&GroupWrite::Character(updated)).await.unwrap();
+    groups.write(&GroupWrite::RemoveMarker { group_id: 5, marker: 2 }).await.unwrap();
+    groups.write(&GroupWrite::RemoveMember { group_id: 5, character: a }).await.unwrap();
+    let rows = groups.group_rows().await.unwrap();
+    assert_eq!(rows.characters[0].stats, [(0, 120.0), (10, 13.0)]);
+    assert_eq!(rows.characters[0].properties, [(7, 200.0)]);
+    let left = GroupRow { leader: None, members: vec![member(b, 2, 0x8008)], markers: vec![(1, 41)], ..group };
+    assert_eq!(rows.groups, [left]);
+    groups.write(&GroupWrite::SetLeader { group_id: 5, leader: b }).await.unwrap();
+    groups.write(&GroupWrite::RemoveGroup { group_id: 5 }).await.unwrap();
+    let rows = groups.group_rows().await.unwrap();
+    assert!(rows.groups.is_empty());
+    assert_eq!(count("SELECT COUNT(*) FROM character_group").await, 0);
+    assert_eq!(count("SELECT COUNT(*) FROM group_leader").await, 0);
+    assert_eq!(rows.characters.len(), 2, "the characters stay");
+    groups.pool().close().await;
 }

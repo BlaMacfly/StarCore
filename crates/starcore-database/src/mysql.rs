@@ -1,5 +1,5 @@
-//! MariaDB implementations, on NexusForever's `nexus_forever_auth`, `nexus_forever_character`, `nexus_forever_world` and
-//! `nexus_forever_chat` schemas.
+//! MariaDB implementations, on NexusForever's `nexus_forever_auth`, `nexus_forever_character`, `nexus_forever_world`,
+//! `nexus_forever_chat`, `nexus_forever_friendship` and `nexus_forever_group` schemas.
 
 use crate::model::{
     Account, AccountData, AccountSummary, ActionShortcut, BaseProperty, CharacterDetails, CharacterQuest,
@@ -11,9 +11,10 @@ use crate::model::{
     AccountFriendshipRow, AccountInviteRow, CharacterCard, FriendAccountRow, FriendCharacter, FriendCharacterRow,
     FriendInviteRow, FriendRows, FriendWrite, FriendshipRow,
 };
+use crate::model::{GroupCharacter, GroupCharacterRow, GroupMemberRow, GroupRow, GroupRows, GroupSettings, GroupWrite};
 use crate::rbac::{RoleDefinition, effective_permissions};
 use crate::schema::{self, SchemaStatus};
-use crate::{AuthStore, CharacterStore, ChatStore, DatabaseConfig, DbError, FriendStore, WorldStore};
+use crate::{AuthStore, CharacterStore, ChatStore, DatabaseConfig, DbError, FriendStore, GroupStore, WorldStore};
 use chrono::NaiveDateTime;
 use sqlx::Connection;
 use sqlx::mysql::{MySqlConnection, MySqlPool, MySqlPoolOptions};
@@ -1831,6 +1832,309 @@ impl FriendStore for FriendDatabase {
             }
             FriendWrite::RemoveAccountInvite { id } => {
                 sqlx::query("DELETE FROM friendship_account_invite WHERE id = ?").bind(id).execute(&mut *tx).await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+/// NexusForever's group database (`nexus_forever_group`).
+#[derive(Debug, Clone)]
+pub struct GroupDatabase {
+    pool: MySqlPool,
+}
+
+impl GroupDatabase {
+    /// Opens a connection pool. Fails if the database cannot be reached.
+    pub async fn connect(config: &DatabaseConfig) -> Result<Self, DbError> {
+        Ok(Self { pool: open_pool(config).await? })
+    }
+
+    pub fn pool(&self) -> &MySqlPool {
+        &self.pool
+    }
+
+    /// Checks that the schema is NexusForever's group schema at the expected migration.
+    pub async fn check_schema(&self) -> Result<SchemaStatus, DbError> {
+        Ok(schema::check(&self.pool, schema::GROUP_MIGRATION).await?)
+    }
+
+    /// How many groups and group members there are.
+    pub async fn group_counts(&self) -> Result<(i64, i64), DbError> {
+        let groups = sqlx::query_scalar("SELECT COUNT(*) FROM `group`").fetch_one(&self.pool).await?;
+        let members = sqlx::query_scalar("SELECT COUNT(*) FROM group_member").fetch_one(&self.pool).await?;
+        Ok((groups, members))
+    }
+}
+
+/// A group database `character` row.
+type GroupCharacterTuple = (u64, u16, String, String, u8, u8, u8, u8, u32, u16, u16, u32, f32, f32, f32);
+/// A `group` row: id, flags, the four loot rules and the match.
+type GroupTuple = (u64, u32, u8, u8, u8, u8, Option<String>);
+
+impl GroupStore for GroupDatabase {
+    async fn group_rows(&self) -> Result<GroupRows, DbError> {
+        let characters: Vec<GroupCharacterTuple> = sqlx::query_as(
+            "SELECT characterId, realmId, realmName, name, sex, race, class, path, faction, currentRealm, worldZoneId, \
+             mapId, positionX, positionY, positionZ FROM `character` ORDER BY realmId, characterId",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let stats: Vec<(u64, u16, u8, f32)> =
+            sqlx::query_as("SELECT characterId, realmId, stat, value FROM character_stat ORDER BY stat")
+                .fetch_all(&self.pool)
+                .await?;
+        let properties: Vec<(u64, u16, u8, f32)> =
+            sqlx::query_as("SELECT characterId, realmId, property, value FROM character_property ORDER BY property")
+                .fetch_all(&self.pool)
+                .await?;
+        let groups: Vec<GroupTuple> = sqlx::query_as(
+            "SELECT groupId, flags, lootRule, lootRuleThreshold, lootThreshold, lootRuleHarvest, `match` FROM `group` \
+             ORDER BY groupId",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let members: Vec<(u64, u64, u16, u32, u32)> = sqlx::query_as(
+            "SELECT groupId, characterId, realmId, `index`, flags FROM group_member ORDER BY groupId, `index`",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let leaders: Vec<(u64, u64, u16)> =
+            sqlx::query_as("SELECT groupId, characterId, realmId FROM group_leader").fetch_all(&self.pool).await?;
+        let markers: Vec<(u64, i32, u32)> =
+            sqlx::query_as("SELECT groupId, marker, unitId FROM group_marker ORDER BY groupId, marker")
+                .fetch_all(&self.pool)
+                .await?;
+
+        let key = |character_id, realm_id| GroupCharacter { character_id, realm_id };
+        let mut characters: Vec<GroupCharacterRow> = characters
+            .into_iter()
+            .map(|(id, realm, realm_name, name, sex, race, class, path, faction, current, zone, map, x, y, z)| {
+                GroupCharacterRow {
+                    character: key(id, realm),
+                    realm_name,
+                    name,
+                    sex,
+                    race,
+                    class,
+                    path,
+                    faction,
+                    current_realm: current,
+                    world_zone_id: zone,
+                    map_id: map,
+                    position: [x, y, z],
+                    stats: Vec::new(),
+                    properties: Vec::new(),
+                }
+            })
+            .collect();
+        let mut index: HashMap<GroupCharacter, usize> =
+            characters.iter().enumerate().map(|(i, c)| (c.character, i)).collect();
+        for (id, realm, stat, value) in stats {
+            if let Some(&i) = index.get(&key(id, realm)) {
+                characters[i].stats.push((stat, value));
+            }
+        }
+        for (id, realm, property, value) in properties {
+            if let Some(&i) = index.get(&key(id, realm)) {
+                characters[i].properties.push((property, value));
+            }
+        }
+        index.clear();
+
+        let mut groups: Vec<GroupRow> = groups
+            .into_iter()
+            .map(|(group_id, flags, loot_rule, loot_rule_threshold, loot_threshold, loot_rule_harvest, matched)| {
+                GroupRow {
+                    settings: GroupSettings {
+                        group_id,
+                        flags,
+                        loot_rule,
+                        loot_rule_threshold,
+                        loot_threshold,
+                        loot_rule_harvest,
+                    },
+                    in_match: matched.is_some(),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        let at: HashMap<u64, usize> = groups.iter().enumerate().map(|(i, g)| (g.settings.group_id, i)).collect();
+        for (group_id, id, realm, member_index, flags) in members {
+            if let Some(&i) = at.get(&group_id) {
+                groups[i].members.push(GroupMemberRow { character: key(id, realm), index: member_index, flags });
+            }
+        }
+        for (group_id, id, realm) in leaders {
+            if let Some(&i) = at.get(&group_id) {
+                groups[i].leader = Some(key(id, realm));
+            }
+        }
+        for (group_id, marker, unit_id) in markers {
+            if let Some(&i) = at.get(&group_id) {
+                groups[i].markers.push((marker, unit_id));
+            }
+        }
+        Ok(GroupRows { characters, groups })
+    }
+
+    async fn write(&self, write: &GroupWrite) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
+        match write {
+            GroupWrite::Character(c) => {
+                sqlx::query(
+                    "INSERT INTO `character` (characterId, realmId, realmName, name, sex, race, class, path, faction, \
+                     currentRealm, worldZoneId, mapId, positionX, positionY, positionZ) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                     ON DUPLICATE KEY UPDATE realmName = VALUES(realmName), name = VALUES(name), sex = VALUES(sex), \
+                     race = VALUES(race), class = VALUES(class), path = VALUES(path), faction = VALUES(faction), \
+                     currentRealm = VALUES(currentRealm), worldZoneId = VALUES(worldZoneId), mapId = VALUES(mapId), \
+                     positionX = VALUES(positionX), positionY = VALUES(positionY), positionZ = VALUES(positionZ)",
+                )
+                .bind(c.character.character_id)
+                .bind(c.character.realm_id)
+                .bind(&c.realm_name)
+                .bind(&c.name)
+                .bind(c.sex)
+                .bind(c.race)
+                .bind(c.class)
+                .bind(c.path)
+                .bind(c.faction)
+                .bind(c.current_realm)
+                .bind(c.world_zone_id)
+                .bind(c.map_id)
+                .bind(c.position[0])
+                .bind(c.position[1])
+                .bind(c.position[2])
+                .execute(&mut *tx)
+                .await?;
+                for &(stat, value) in &c.stats {
+                    sqlx::query(
+                        "INSERT INTO character_stat (characterId, realmId, stat, value) VALUES (?, ?, ?, ?) \
+                         ON DUPLICATE KEY UPDATE value = VALUES(value)",
+                    )
+                    .bind(c.character.character_id)
+                    .bind(c.character.realm_id)
+                    .bind(stat)
+                    .bind(value)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                for &(property, value) in &c.properties {
+                    sqlx::query(
+                        "INSERT INTO character_property (characterId, realmId, property, value) VALUES (?, ?, ?, ?) \
+                         ON DUPLICATE KEY UPDATE value = VALUES(value)",
+                    )
+                    .bind(c.character.character_id)
+                    .bind(c.character.realm_id)
+                    .bind(property)
+                    .bind(value)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            }
+            GroupWrite::AddGroup(g) => {
+                sqlx::query(
+                    "INSERT INTO `group` (flags, lootRule, lootRuleThreshold, lootThreshold, lootRuleHarvest, groupId) \
+                     VALUES (?, ?, ?, ?, ?, ?)",
+                )
+                .bind(g.flags)
+                .bind(g.loot_rule)
+                .bind(g.loot_rule_threshold)
+                .bind(g.loot_threshold)
+                .bind(g.loot_rule_harvest)
+                .bind(g.group_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+            GroupWrite::SetGroup(g) => {
+                sqlx::query(
+                    "UPDATE `group` SET flags = ?, lootRule = ?, lootRuleThreshold = ?, lootThreshold = ?, \
+                     lootRuleHarvest = ? WHERE groupId = ?",
+                )
+                .bind(g.flags)
+                .bind(g.loot_rule)
+                .bind(g.loot_rule_threshold)
+                .bind(g.loot_threshold)
+                .bind(g.loot_rule_harvest)
+                .bind(g.group_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+            GroupWrite::RemoveGroup { group_id } => {
+                sqlx::query("DELETE FROM `group` WHERE groupId = ?").bind(group_id).execute(&mut *tx).await?;
+            }
+            GroupWrite::AddMember { group_id, member } => {
+                sqlx::query(
+                    "INSERT INTO group_member (groupId, characterId, realmId, `index`, flags, positionDirty) \
+                     VALUES (?, ?, ?, ?, ?, 0)",
+                )
+                .bind(group_id)
+                .bind(member.character.character_id)
+                .bind(member.character.realm_id)
+                .bind(member.index)
+                .bind(member.flags)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query("INSERT INTO character_group (characterId, realmId, groupId, `index`) VALUES (?, ?, ?, 0)")
+                    .bind(member.character.character_id)
+                    .bind(member.character.realm_id)
+                    .bind(group_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            GroupWrite::SetMemberFlags { group_id, character, flags } => {
+                sqlx::query("UPDATE group_member SET flags = ? WHERE groupId = ? AND characterId = ? AND realmId = ?")
+                    .bind(flags)
+                    .bind(group_id)
+                    .bind(character.character_id)
+                    .bind(character.realm_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            GroupWrite::RemoveMember { group_id, character } => {
+                // The member's `character_group` link, and the group's `group_leader` row if it led, go with it.
+                sqlx::query("DELETE FROM group_member WHERE groupId = ? AND characterId = ? AND realmId = ?")
+                    .bind(group_id)
+                    .bind(character.character_id)
+                    .bind(character.realm_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            GroupWrite::SetLeader { group_id, leader } => {
+                sqlx::query(
+                    "INSERT INTO group_leader (groupId, characterId, realmId) VALUES (?, ?, ?) \
+                     ON DUPLICATE KEY UPDATE characterId = VALUES(characterId), realmId = VALUES(realmId)",
+                )
+                .bind(group_id)
+                .bind(leader.character_id)
+                .bind(leader.realm_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+            GroupWrite::SetMarker { group_id, marker, unit_id } => {
+                // Not `ON DUPLICATE KEY UPDATE`: the unit is unique in the group too, and a clash there would update
+                // the other marker instead of failing.
+                let exists: i64 =
+                    sqlx::query_scalar("SELECT COUNT(*) FROM group_marker WHERE groupId = ? AND marker = ?")
+                        .bind(group_id)
+                        .bind(marker)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                let sql = if exists == 0 {
+                    "INSERT INTO group_marker (unitId, groupId, marker) VALUES (?, ?, ?)"
+                } else {
+                    "UPDATE group_marker SET unitId = ? WHERE groupId = ? AND marker = ?"
+                };
+                sqlx::query(sql).bind(unit_id).bind(group_id).bind(marker).execute(&mut *tx).await?;
+            }
+            GroupWrite::RemoveMarker { group_id, marker } => {
+                sqlx::query("DELETE FROM group_marker WHERE groupId = ? AND marker = ?")
+                    .bind(group_id)
+                    .bind(marker)
+                    .execute(&mut *tx)
+                    .await?;
             }
         }
         tx.commit().await?;

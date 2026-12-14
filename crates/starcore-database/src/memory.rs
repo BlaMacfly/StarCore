@@ -6,8 +6,9 @@ use crate::model::{
     Realm, RealmMessageRow, StartLocation, Suspension, WorldEntity,
 };
 use crate::model::{CharacterCard, FriendAccountRow, FriendCharacter, FriendCharacterRow, FriendRows, FriendWrite};
+use crate::model::{GroupCharacterRow, GroupRow, GroupRows, GroupWrite};
 use crate::rbac::{self, RoleDefinition, effective_permissions, permission, role};
-use crate::{AuthStore, CharacterStore, ChatStore, DbError, FriendStore, WorldStore};
+use crate::{AuthStore, CharacterStore, ChatStore, DbError, FriendStore, GroupStore, WorldStore};
 use chrono::NaiveDateTime;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -894,5 +895,131 @@ impl WorldStore for MemoryWorldStore {
 
     async fn loot(&self) -> Result<LootTables, DbError> {
         Ok(self.loot.lock().unwrap_or_else(|p| p.into_inner()).clone())
+    }
+}
+
+/// The group database in memory, for tests: it applies the writes like the MariaDB one, keys included.
+#[derive(Debug, Clone, Default)]
+pub struct MemoryGroupStore {
+    rows: Arc<Mutex<GroupRows>>,
+}
+
+impl MemoryGroupStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn rows(&self) -> MutexGuard<'_, GroupRows> {
+        self.rows.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Everything as stored.
+    pub fn snapshot(&self) -> GroupRows {
+        self.rows().clone()
+    }
+
+    /// Replaces everything, as if a previous run had written it.
+    pub fn set(&self, rows: GroupRows) {
+        *self.rows() = rows;
+    }
+}
+
+/// Sets the values of `incoming` in `values`, keeping the others.
+fn merge_values(values: &mut Vec<(u8, f32)>, incoming: Vec<(u8, f32)>) {
+    for (key, value) in incoming {
+        match values.iter_mut().find(|(k, _)| *k == key) {
+            Some(entry) => entry.1 = value,
+            None => values.push((key, value)),
+        }
+    }
+}
+
+impl GroupStore for MemoryGroupStore {
+    async fn group_rows(&self) -> Result<GroupRows, DbError> {
+        Ok(self.rows().clone())
+    }
+
+    async fn write(&self, write: &GroupWrite) -> Result<(), DbError> {
+        let mut rows = self.rows();
+        let integrity = |what: String| Err(DbError::Integrity(what));
+        match write.clone() {
+            GroupWrite::Character(character) => {
+                match rows.characters.iter_mut().find(|c| c.character == character.character) {
+                    Some(row) => {
+                        let (stats, properties) = (std::mem::take(&mut row.stats), std::mem::take(&mut row.properties));
+                        *row = GroupCharacterRow { stats, properties, ..character.clone() };
+                        merge_values(&mut row.stats, character.stats);
+                        merge_values(&mut row.properties, character.properties);
+                    }
+                    None => rows.characters.push(character),
+                }
+            }
+            GroupWrite::AddGroup(settings) => {
+                if rows.groups.iter().any(|g| g.settings.group_id == settings.group_id) {
+                    return integrity(format!("group {} exists", settings.group_id));
+                }
+                rows.groups.push(GroupRow { settings, ..Default::default() });
+            }
+            GroupWrite::SetGroup(settings) => {
+                if let Some(group) = rows.groups.iter_mut().find(|g| g.settings.group_id == settings.group_id) {
+                    group.settings = settings;
+                }
+            }
+            GroupWrite::RemoveGroup { group_id } => rows.groups.retain(|g| g.settings.group_id != group_id),
+            GroupWrite::AddMember { group_id, member } => {
+                if !rows.characters.iter().any(|c| c.character == member.character) {
+                    return integrity(format!("member {:?} without its character", member.character));
+                }
+                if rows.groups.iter().any(|g| g.members.iter().any(|m| m.character == member.character)) {
+                    return integrity(format!("{:?} is in a group already", member.character));
+                }
+                let Some(group) = rows.groups.iter_mut().find(|g| g.settings.group_id == group_id) else {
+                    return integrity(format!("member of a missing group {group_id}"));
+                };
+                if group.members.iter().any(|m| m.index == member.index) {
+                    return integrity(format!("group {group_id} has a member at {} already", member.index));
+                }
+                group.members.push(member);
+            }
+            GroupWrite::SetMemberFlags { group_id, character, flags } => {
+                let group = rows.groups.iter_mut().find(|g| g.settings.group_id == group_id);
+                if let Some(member) = group.and_then(|g| g.members.iter_mut().find(|m| m.character == character)) {
+                    member.flags = flags;
+                }
+            }
+            GroupWrite::RemoveMember { group_id, character } => {
+                if let Some(group) = rows.groups.iter_mut().find(|g| g.settings.group_id == group_id) {
+                    group.members.retain(|m| m.character != character);
+                    if group.leader == Some(character) {
+                        group.leader = None;
+                    }
+                }
+            }
+            GroupWrite::SetLeader { group_id, leader } => {
+                let group = rows.groups.iter_mut().find(|g| g.settings.group_id == group_id);
+                match group {
+                    Some(group) if group.members.iter().any(|m| m.character == leader) => group.leader = Some(leader),
+                    _ => return integrity(format!("leader {leader:?} is no member of group {group_id}")),
+                }
+            }
+            GroupWrite::SetMarker { group_id, marker, unit_id } => {
+                let Some(group) = rows.groups.iter_mut().find(|g| g.settings.group_id == group_id) else {
+                    return integrity(format!("marker of a missing group {group_id}"));
+                };
+                if group.markers.iter().any(|&(m, unit)| m != marker && unit == unit_id) {
+                    return integrity(format!("unit {unit_id} of group {group_id} has a marker already"));
+                }
+                match group.markers.iter_mut().find(|(m, _)| *m == marker) {
+                    Some(entry) => entry.1 = unit_id,
+                    None => group.markers.push((marker, unit_id)),
+                }
+            }
+            GroupWrite::RemoveMarker { group_id, marker } => {
+                if let Some(group) = rows.groups.iter_mut().find(|g| g.settings.group_id == group_id) {
+                    group.markers.retain(|&(m, _)| m != marker);
+                }
+            }
+        }
+        Ok(())
     }
 }

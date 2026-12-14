@@ -15,6 +15,8 @@ pub const WORLD_MIGRATION: &str = "20261006101007_LootTableGenerationUpdates";
 pub const CHAT_MIGRATION: &str = "20250804092512_HelloWorld";
 /// Latest migration of the friendship database (NexusForever's friendship server) at the same commit.
 pub const FRIENDSHIP_MIGRATION: &str = "20260508031521_HelloWorld";
+/// Latest migration of the group database (NexusForever's group server) at the same commit.
+pub const GROUP_MIGRATION: &str = "20250713123550_HelloWorld";
 
 /// Result of a schema check.
 #[derive(Debug, Clone, PartialEq, Eq)]

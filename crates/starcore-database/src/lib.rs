@@ -8,7 +8,8 @@
 //! against [`MemoryAuthStore`]. [`AuthDatabase`] is the MariaDB implementation. The world server likewise uses
 //! [`CharacterStore`] ([`CharacterDatabase`] or [`MemoryCharacterStore`]) and [`WorldStore`] ([`WorldDatabase`] or
 //! [`MemoryWorldStore`]), which it only reads, [`ChatStore`] ([`ChatDatabase`] or [`MemoryChatStore`]) for its chat
-//! channels and [`FriendStore`] ([`FriendDatabase`] or [`MemoryFriendStore`]) for its friends.
+//! channels, [`FriendStore`] ([`FriendDatabase`] or [`MemoryFriendStore`]) for its friends and [`GroupStore`]
+//! ([`GroupDatabase`] or [`MemoryGroupStore`]) for its groups.
 
 mod config;
 mod memory;
@@ -19,17 +20,19 @@ pub mod schema;
 
 pub use config::DatabaseConfig;
 pub use memory::{
-    MemoryAuthStore, MemoryCharacterStore, MemoryChatCharacter, MemoryChatStore, MemoryFriendStore, MemoryWorldStore,
+    MemoryAuthStore, MemoryCharacterStore, MemoryChatCharacter, MemoryChatStore, MemoryFriendStore, MemoryGroupStore,
+    MemoryWorldStore,
 };
 pub use model::{
     Account, AccountData, AccountFriendshipRow, AccountInviteRow, AccountSummary, ActionShortcut, BaseProperty,
     CharacterCard, CharacterDetails, CharacterPosition, CharacterQuest, CharacterSummary, ChatChannelRow,
     ChatCharacter, ChatMemberRow, ChatWrite, DeletionBlockers, EquippedItem, ExtraCost, FriendAccountRow,
-    FriendCharacter, FriendCharacterRow, FriendInviteRow, FriendRows, FriendWrite, FriendshipRow, ItemChanges,
-    LogoutSave, LootGroup, LootItem, LootTables, NewCharacter, NewItem, QuestChanges, Realm, RealmMessageRow,
-    StartLocation, Suspension, Vendor, VendorCategory, VendorItem, WorldEntity,
+    FriendCharacter, FriendCharacterRow, FriendInviteRow, FriendRows, FriendWrite, FriendshipRow, GroupCharacter,
+    GroupCharacterRow, GroupMemberRow, GroupRow, GroupRows, GroupSettings, GroupWrite, ItemChanges, LogoutSave,
+    LootGroup, LootItem, LootTables, NewCharacter, NewItem, QuestChanges, Realm, RealmMessageRow, StartLocation,
+    Suspension, Vendor, VendorCategory, VendorItem, WorldEntity,
 };
-pub use mysql::{AuthDatabase, CharacterDatabase, ChatDatabase, FriendDatabase, WorldDatabase};
+pub use mysql::{AuthDatabase, CharacterDatabase, ChatDatabase, FriendDatabase, GroupDatabase, WorldDatabase};
 
 use chrono::NaiveDateTime;
 use std::collections::BTreeSet;
@@ -209,4 +212,13 @@ pub trait FriendStore: Clone + Send + Sync + 'static {
 
     /// Writes one change.
     fn write(&self, write: &FriendWrite) -> impl Future<Output = Result<(), DbError>> + Send;
+}
+
+/// NexusForever's group database, which the world reads at startup and writes behind its groups.
+pub trait GroupStore: Clone + Send + Sync + 'static {
+    /// Everything the database holds, but the invites and requests to join.
+    fn group_rows(&self) -> impl Future<Output = Result<GroupRows, DbError>> + Send;
+
+    /// Writes one change.
+    fn write(&self, write: &GroupWrite) -> impl Future<Output = Result<(), DbError>> + Send;
 }

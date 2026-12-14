@@ -142,6 +142,12 @@ impl DisposableMariaDb {
         self.sql(None, &format!("CREATE DATABASE `{name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;"))?;
         self.sql(Some(name), include_str!("../fixtures/nexus_forever_friendship.sql"))
     }
+
+    /// Creates a database with NexusForever's group schema (`fixtures/nexus_forever_group.sql`).
+    pub fn create_group_database(&self, name: &str) -> std::io::Result<()> {
+        self.sql(None, &format!("CREATE DATABASE `{name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;"))?;
+        self.sql(Some(name), include_str!("../fixtures/nexus_forever_group.sql"))
+    }
 }
 
 impl Drop for DisposableMariaDb {
