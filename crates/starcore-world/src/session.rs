@@ -18,6 +18,7 @@ use crate::maps::Maps;
 use crate::player::DEFAULT_DAY_LENGTH;
 use crate::players::{Mail, Players};
 use crate::realm_list::realm_list;
+use crate::social::Social;
 use chrono::{Local, Utc};
 use futures::future::BoxFuture;
 use futures::{SinkExt, StreamExt};
@@ -25,7 +26,7 @@ use starcore_command::Commands;
 use starcore_crypto::PacketCrypt;
 use starcore_crypto::packet_crypt::AUTH_MESSAGE;
 use starcore_database::rbac::role;
-use starcore_database::{AuthStore, BaseProperty, CharacterStore, DbError, WorldEntity, WorldStore};
+use starcore_database::{AuthStore, BaseProperty, CharacterStore, ChatStore, DbError, WorldEntity, WorldStore};
 use starcore_locale::Language;
 use starcore_protocol::frame::{Frame, FrameCodec, FrameError};
 use starcore_protocol::message::{Packet as ClientPacket, encrypted_frame, unwrap_client_frame, wrap};
@@ -95,6 +96,10 @@ pub struct World<A, C> {
     pub maps: Maps,
     /// The commands players type in the chat after `!` (none: such lines are only acknowledged).
     pub commands: Option<Commands<A>>,
+    /// Whispers, chat channels and `/who`.
+    pub social: Social,
+    /// The task writing the chat channels to the chat database, until [`crate::server::serve`] starts it.
+    chat_writer: std::sync::Mutex<Option<ChatWriter>>,
     /// Where the entities of the worlds come from (none: the worlds are empty).
     world_entities: Option<EntitySource>,
     /// Held while a world's entities load, so that they load once.
@@ -107,6 +112,15 @@ type EntityRows = BoxFuture<'static, Result<Vec<WorldEntity>, DbError>>;
 /// Reads the entities of a world from a [`WorldStore`].
 #[derive(Clone)]
 struct EntitySource(Arc<dyn Fn(u16) -> EntityRows + Send + Sync>);
+
+/// Writes the chat channels to the chat database ([`crate::social::Social::attach`]).
+struct ChatWriter(BoxFuture<'static, ()>);
+
+impl std::fmt::Debug for ChatWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ChatWriter")
+    }
+}
 
 impl std::fmt::Debug for EntitySource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -122,6 +136,15 @@ impl<A: AuthStore, C: CharacterStore> World<A, C> {
         let starts = start_locations(characters.start_locations().await?);
         let base_properties = characters.base_properties().await?;
         let maps = Maps::new(config.map_directory.clone());
+        // `RealmContext.RealmName`: the realm's name in the `server` table.
+        let realm_name = auth
+            .realms()
+            .await?
+            .into_iter()
+            .find(|realm| u16::from(realm.id) == config.realm_id)
+            .map(|realm| realm.name)
+            .unwrap_or_default();
+        let social = Social::new(config.realm_id, realm_name);
         Ok(Self {
             auth,
             characters,
@@ -133,6 +156,8 @@ impl<A: AuthStore, C: CharacterStore> World<A, C> {
             players: Players::new(),
             maps,
             commands: None,
+            social,
+            chat_writer: std::sync::Mutex::new(None),
             world_entities: None,
             world_loading: tokio::sync::Mutex::new(()),
         })
@@ -142,6 +167,22 @@ impl<A: AuthStore, C: CharacterStore> World<A, C> {
     pub fn with_commands(mut self, commands: Commands<A>) -> Self {
         self.commands = Some(commands);
         self
+    }
+
+    /// Keeps the custom chat channels in NexusForever's chat database (`nexus_forever_chat`), where the realm's
+    /// characters are first marked offline. Without it, the channels last until the server stops.
+    pub async fn with_chat_store<S: ChatStore>(self, store: S) -> Result<Self, DbError> {
+        store.realm_offline(self.config.realm_id).await?;
+        let rows = store.chat_channels().await?;
+        let (custom, writer) = self.social.attach(rows, store);
+        tracing::info!(custom_channels = custom, "chat database read");
+        *self.chat_writer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ChatWriter(Box::pin(writer)));
+        Ok(self)
+    }
+
+    /// The task writing to the chat database, once.
+    pub(crate) fn take_chat_writer(&self) -> Option<BoxFuture<'static, ()>> {
+        self.chat_writer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take().map(|writer| writer.0)
     }
 
     /// Spawns the entities of NexusForever's world database in the worlds players enter, and reads its loot.

@@ -357,6 +357,23 @@ fn hostile_creatures_hit_players_and_kills_give_experience() {
     assert!(game.creature_ranks.len() > 10 && game.level_differentials.len() == 9);
 }
 
+#[test]
+#[ignore = "needs client data: set STARCORE_TEST_DATA and run with --include-ignored"]
+fn every_zone_of_the_client_has_a_main_zone_for_its_channel() {
+    let game = GameData::load(&tbl_dir()).unwrap();
+    let mut main_zones = std::collections::HashSet::new();
+    for &zone in &game.world_zones {
+        let main = game.main_zone(zone);
+        let parent = game.zone_parents[&main];
+        assert!(!game.world_zones.contains(&parent), "zone {zone}: its main zone {main} has a parent zone");
+        assert!(u16::try_from(main).is_ok_and(|id| id < 1 << 15), "zone {main} fits ServerChatZoneChange");
+        main_zones.insert(main);
+    }
+    // Algoroc, Thayd, Celestion and the other main zones: a hundred or so of the 3,000 zones.
+    assert!((50..500).contains(&main_zones.len()), "{} main zones", main_zones.len());
+    assert!(game.world_zones.len() > 10 * main_zones.len());
+}
+
 /// The packet a client would read: written, then read back as the client's test double does.
 fn sent_and_read(create: &ServerEntityCreate) -> ServerEntityCreate {
     let inner = inner_packet(create);

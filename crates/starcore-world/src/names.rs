@@ -21,6 +21,10 @@ const PART_MIN: usize = 1;
 /// `UserText.Chat`: 1 to 500 characters.
 const CHAT_MAX: usize = 500;
 const CHAT_MIN: usize = 1;
+/// `UserText.ChatCustomChannelName`: 1 to 20 characters, no space.
+const CHANNEL_NAME_MAX: usize = 20;
+/// `UserText.ChatCustomChannelPassword`: at most 20 characters.
+const CHANNEL_PASSWORD_MAX: usize = 20;
 
 #[derive(Debug, Clone, Default)]
 pub struct NameFilter {
@@ -88,6 +92,25 @@ impl NameFilter {
         (CHAT_MIN..=CHAT_MAX).contains(&text.encode_utf16().count())
             && !self.words.iter().any(|word| lower.contains(word.as_str()))
     }
+
+    /// Whether NexusForever accepts this name for a custom chat channel: 1 to 20 UTF-16 units, no space, none of
+    /// the filter words.
+    pub fn is_channel_name_valid(&self, name: &str) -> bool {
+        let length = name.encode_utf16().count();
+        self.has_no_filter_word(name) && (1..=CHANNEL_NAME_MAX).contains(&length) && !name.contains(' ')
+    }
+
+    /// Whether NexusForever accepts this password for a custom chat channel: at most 20 UTF-16 units (empty: no
+    /// password) and none of the filter words.
+    pub fn is_channel_password_valid(&self, password: &str) -> bool {
+        self.has_no_filter_word(password) && password.encode_utf16().count() <= CHANNEL_PASSWORD_MAX
+    }
+
+    /// `TextFilterManager.IsTextValid(text)`, the strict class: no filter word anywhere, in any case.
+    fn has_no_filter_word(&self, text: &str) -> bool {
+        let lower = text.to_lowercase();
+        self.strict_list && !self.words.iter().any(|word| lower.contains(word.as_str()))
+    }
 }
 
 #[cfg(test)]
@@ -126,5 +149,21 @@ mod tests {
         assert!(!filter.is_chat_valid(&"é".repeat(501)));
         assert!(filter.is_chat_valid(&"é".repeat(500)));
         assert!(!filter.is_chat_valid("oh HECK"), "words of every class, any case");
+    }
+
+    #[test]
+    fn channel_names_and_passwords_follow_nexusforever() {
+        let filter = filter();
+        assert!(filter.is_channel_name_valid("Rôlistes"));
+        assert!(filter.is_channel_name_valid(&"é".repeat(20)));
+        assert!(!filter.is_channel_name_valid(&"é".repeat(21)));
+        assert!(!filter.is_channel_name_valid(""));
+        assert!(!filter.is_channel_name_valid("Deux mots"), "no space");
+        assert!(!filter.is_channel_name_valid("HeckFans"), "filter word");
+        assert!(filter.is_channel_password_valid(""), "no password");
+        assert!(filter.is_channel_password_valid("mot de passe"), "spaces allowed");
+        assert!(!filter.is_channel_password_valid(&"x".repeat(21)));
+        assert!(!filter.is_channel_password_valid("darn"));
+        assert!(!NameFilter::new(&[]).is_channel_name_valid("Rôlistes"), "no strict list");
     }
 }

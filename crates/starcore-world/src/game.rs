@@ -6,6 +6,7 @@
 //! `lastOnline`.
 //! NexusForever also saves every few minutes. Health is not saved: a character comes back alive.
 
+use crate::chatting;
 use crate::equipment::Outcome;
 use crate::game_data::GameData;
 use crate::inventory::{Creation, location};
@@ -53,8 +54,22 @@ pub mod channel {
     pub const DEBUG: u16 = 3;
     pub const SAY: u16 = 4;
     pub const YELL: u16 = 5;
+    pub const WHISPER: u16 = 6;
+    pub const PARTY: u16 = 7;
     pub const EMOTE: u16 = 8;
+    pub const ZONE: u16 = 9;
+    pub const TRADE: u16 = 11;
+    pub const GUILD: u16 = 15;
+    pub const GUILD_OFFICER: u16 = 16;
+    pub const SOCIETY: u16 = 17;
+    pub const CUSTOM: u16 = 18;
     pub const REALM: u16 = 25;
+    pub const WAR_PARTY: u16 = 29;
+    pub const WAR_PARTY_OFFICER: u16 = 30;
+    pub const INSTANCE: u16 = 32;
+    pub const NEXUS: u16 = 33;
+    pub const ACCOUNT_WHISPER: u16 = 34;
+    pub const COMMUNITY: u16 = 47;
 }
 
 /// `ChatResult.InvalidMessageText`.
@@ -78,6 +93,8 @@ pub struct InGame {
     pub vendor: Option<OpenVendor>,
     /// The zone it last stood in while a quest wanted it to go somewhere.
     pub quest_zone: Option<u32>,
+    /// The zone it last stood in, for `/who` and the zone channel.
+    pub social_zone: Option<u16>,
 }
 
 /// A chat line of the system channel (`GlobalChatManager.SendMessage`, the command context's `SendText`).
@@ -149,10 +166,15 @@ where
         messages.after_entities.insert(at, motd);
     }
     world.players.set_virtual_wanted(guid, player.quests.virtual_items_wanted(&world.game.quests));
-    session.game = Some(InGame { guid, player, since: Instant::now(), logout: None, vendor: None, quest_zone: None });
+    let mut in_game =
+        InGame { guid, player, since: Instant::now(), logout: None, vendor: None, quest_zone: None, social_zone: None };
+    // NexusForever's chat server answers the login once the character is in the world.
+    let channels = chatting::enter(world, &mut in_game, session.outbox.clone()).await;
+    session.game = Some(in_game);
     connection.send_packets(&messages.before_entities).await?;
     connection.send_packets(&own_entity).await?;
     connection.send_packets(&messages.after_entities).await?;
+    connection.send_packets(&channels).await?;
     // `Player.OnAddToMap`: a character saved dead (by NexusForever) dies again, and leaves its ghost.
     world.players.die_if_dead(&world.game, guid);
     Ok(())
@@ -190,6 +212,7 @@ where
             let (command, _) = packet.decode::<ClientEntityCommand>()?;
             world.players.moved(guid, &command.commands.0);
             questing::moved(connection, world, in_game).await?;
+            chatting::moved(connection, world, in_game).await?;
         }
         Some(Opcode::ClientQuestAccept) => {
             let (request, _) = packet.decode::<ClientQuestAccept>()?;
@@ -261,7 +284,12 @@ where
                 }
                 return Ok(());
             }
-            local_chat(connection, world, account.is_game_master(), in_game, chat).await?;
+            if !chatting::text(connection, world, in_game, chat.clone()).await? {
+                local_chat(connection, world, account.is_game_master(), in_game, chat).await?;
+            }
+        }
+        Some(opcode) if chatting::OPCODES.contains(&opcode) => {
+            chatting::handle(connection, world, in_game, packet).await?
         }
         Some(Opcode::ClientCastSpell) => {
             let (cast, _) = packet.decode::<ClientCastSpell>()?;
@@ -527,6 +555,7 @@ where
         world.players.learn_spells(&world.game, in_game.guid, &progress.spells);
     }
     if progress.levelled {
+        world.social.level(in_game.player.details.character.id, in_game.player.level);
         let entity = in_game.player.entity(0, world.config.realm_id);
         world.players.update(in_game.guid, entity, progress.to_others);
         let calls = in_game.player.communicator_calls(&world.game);
@@ -571,8 +600,7 @@ where
 {
     let guid = in_game.guid;
     if !matches!(chat.channel.channel_type, channel::SAY | channel::YELL | channel::EMOTE) {
-        // NexusForever hands party, guild and the other shared channels to its chat server, which StarCore does not
-        // have yet; to the rest it answers this.
+        // The shared channels went to the social side; to the rest NexusForever answers this.
         tracing::debug!(channel = chat.channel.channel_type, "chat channel not handled");
         return connection.send(&chat_line(channel::DEBUG, "GlobalChatManager", "Currently not implemented", 0)).await;
     }
@@ -608,7 +636,7 @@ where
 
 /// `ChatFormatManager.ToLocal`: a linked item of the player's becomes its item id; a link to an item it does not
 /// have is dropped (NexusForever fails on it).
-fn local_formats(player: &PlayerState, formats: Vec<ChatFormat>) -> Vec<ChatFormat> {
+pub(crate) fn local_formats(player: &PlayerState, formats: Vec<ChatFormat>) -> Vec<ChatFormat> {
     formats
         .into_iter()
         .filter_map(|ChatFormat { start_index, stop_index, model }| {
@@ -630,6 +658,7 @@ where
     A: AuthStore,
     C: CharacterStore,
 {
+    chatting::leave(world, &in_game);
     let Some((world_id, movement)) = world.players.leave(in_game.guid) else { return Ok(()) };
     let details = &in_game.player.details;
     let mut save =

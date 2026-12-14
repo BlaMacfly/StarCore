@@ -236,6 +236,8 @@ pub struct GameData {
     pub world_assets: HashMap<u32, String>,
     /// `WorldZone` ids.
     pub world_zones: HashSet<u32>,
+    /// `WorldZone.parentZoneId` by id (0: a main zone, such as Algoroc or Thayd).
+    pub zone_parents: HashMap<u32, u32>,
     /// `Creature2` by id.
     pub creatures: HashMap<u32, CreatureEntry>,
     /// `Creature2ArcheType.unitPropertyMultiplier000` to `199` by id.
@@ -255,6 +257,21 @@ pub struct GameData {
 }
 
 impl GameData {
+    /// The main zone a zone belongs to (Algoroc, Thayd, Célestion...): its farthest ancestor in `WorldZone`. The
+    /// climb stops at a zone without a parent, or whose parent the table lacks (a few zones name one). A zone the
+    /// table does not know is its own main zone.
+    pub fn main_zone(&self, zone: u32) -> u32 {
+        let mut zone = zone;
+        // `WorldZone` nests 7 deep at most; the bound only guards against a cycle.
+        for _ in 0..32 {
+            match self.zone_parents.get(&zone) {
+                Some(&parent) if self.zone_parents.contains_key(&parent) => zone = parent,
+                _ => break,
+            }
+        }
+        zone
+    }
+
     /// Loads the tables from `tbl_dir` (StarHome: `Server/Data/tbl`).
     pub fn load(tbl_dir: &Path) -> Result<Self, DataError> {
         let open = |name: &str| GameTable::open(&tbl_dir.join(format!("{name}.tbl")));
@@ -570,7 +587,10 @@ impl GameData {
         let asset = table.column::<String>("assetPath")?;
         data.world_assets = table.rows().map(|row| (row.id(), row.get(asset))).collect();
 
-        data.world_zones = open("WorldZone")?.rows().map(|row| row.id()).collect();
+        let table = open("WorldZone")?;
+        let parent = table.column::<u32>("parentZoneId")?;
+        data.zone_parents = table.rows().map(|row| (row.id(), row.get(parent))).collect();
+        data.world_zones = data.zone_parents.keys().copied().collect();
 
         let table = open("Creature2")?;
         let (archetype, difficulty) = (table.column("creature2ArcheTypeId")?, table.column("creature2DifficultyId")?);
@@ -721,6 +741,17 @@ mod tests {
         };
         data.display_sources.insert(7, vec![source(10, 1, 50, 601), source(11, 1, 20, 602), source(11, 21, 50, 603)]);
         data
+    }
+
+    #[test]
+    fn main_zones_are_the_farthest_known_ancestors() {
+        // Algoroc (13) holds 100, which holds 101; 200's parent is not in the table.
+        let zone_parents = HashMap::from([(13, 0), (100, 13), (101, 100), (200, 999)]);
+        let data = GameData { zone_parents, ..Default::default() };
+        assert_eq!(data.main_zone(101), 13);
+        assert_eq!(data.main_zone(13), 13);
+        assert_eq!(data.main_zone(200), 200, "a missing parent ends the climb");
+        assert_eq!(data.main_zone(7), 7, "an unknown zone is its own main zone");
     }
 
     #[test]
