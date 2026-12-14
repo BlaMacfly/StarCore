@@ -18,7 +18,7 @@ swapped on the same data.
 > character list, creation and deletion, realm list) and the first steps in the world work: a character enters the
 > world, moves, sees the other players and the creatures of NexusForever's world database, talks to them (say, yell,
 > emote), whispers to other players, talks in chat channels (its own, trade, nexus, its zone's), finds players with
-> `/who`, types commands in the chat, moves, wears, splits and destroys its items (worn items add their stats and
+> `/who`, keeps friends, rivals, ignored players and account friends, types commands in the chat, moves, wears, splits and destroys its items (worn items add their stats and
 > show on the character), fights the creatures, which attack, chase and hit back, gains experience and levels for
 > them, takes their loot (credits and equipment), sells to vendors and buys from them, takes quests from those who
 > give them or from communicator calls, does them and hands them in for their rewards, dies and wakes up again, logs
@@ -47,10 +47,10 @@ The plan, phase by phase, is in [`docs/roadmap.md`](docs/roadmap.md); the study 
 | `crates/starcore-protocol` | bit stream, frames, opcodes, messages |
 | `crates/starcore-macros` | derive macros generating the bit-level encoding of messages |
 | `crates/starcore-data` | readers for the client's game tables (`.tbl`), text tables (`.bin`) and NexusForever's base maps (`.nfmap`) |
-| `crates/starcore-database` | NexusForever's auth, character and world databases (sqlx), schema check, in-memory stores |
+| `crates/starcore-database` | NexusForever's auth, character, world, chat and friendship databases (sqlx), schema check, in-memory stores |
 | `crates/starcore-sts` | STS server (port 6600): SRP6 login, game tokens |
 | `crates/starcore-auth` | Auth server (port 23115): game token check, realm hand-off |
-| `crates/starcore-world` | World server (port 24000): realm login, character screen, character creation and deletion, realm list; in the world: entry, creatures of the world database, visibility, movement, local chat, chat commands, inventory and equipment (item stats), spells and combat, creature behaviour, death and resurrection, experience and levels, loot, vendors and currencies, logout and save |
+| `crates/starcore-world` | World server (port 24000): realm login, character screen, character creation and deletion, realm list; in the world: entry, creatures of the world database, visibility, movement, local chat, chat commands, chat channels and whispers, friends, inventory and equipment (item stats), spells and combat, creature behaviour, death and resurrection, experience and levels, loot, vendors and currencies, logout and save |
 | `crates/starcore-locale` | translations of the server's messages (Fluent): `en-US`, `fr-FR` |
 | `crates/starcore-command` | server commands (NexusForever's): RBAC permissions, parameters, help, shutdown, items |
 | `crates/starcore-soap` | SOAP remote commands, compatible with TrinityCore's and AzerothCore's `executeCommand` |
@@ -88,10 +88,10 @@ cargo test -p starcore-data -p starcore-world --test client_data -- --include-ig
 
 ## Running
 
-Copy `starcore.example.toml` to `starcore.toml`, set the connections to NexusForever's auth, character, world and
-chat databases (created and migrated by NexusForever; StarCore checks their migration version but never changes their
-schema; without `[database.world]` or `[database.chat]`, these databases are looked for on the character database's
-server) and
+Copy `starcore.example.toml` to `starcore.toml`, set the connections to NexusForever's auth, character, world, chat
+and friendship databases (created and migrated by NexusForever; StarCore checks their migration version but never
+changes their schema; without `[database.world]`, `[database.chat]` or `[database.friendship]`, these databases are
+looked for on the character database's server) and
 `data_directory`, the folder of extracted game data. Then:
 
 ```powershell
@@ -113,7 +113,8 @@ fill it). The worlds are peopled from the world database, filled by
 reads it. Like NexusForever, StarCore numbers new characters and items after the highest ids it finds at startup, so
 it must be the only server creating characters in that database. Custom chat channels (`/join name [password]`) are
 kept in NexusForever's chat database, which StarCore reads at startup and writes as players use them, as
-NexusForever's chat server does.
+NexusForever's chat server does; friends, rivals, ignored players and account friends likewise in its friendship
+database. Unlike NexusForever, an ignored player's whispers fail and its lines do not reach the one ignoring it.
 
 ### Commands: console and SOAP
 

@@ -512,8 +512,39 @@ names typed by players are compared ignoring case; the realm channels' members s
 them to the chat database at each login and logout); an empty `/who` criteria group matches nothing (NexusForever
 fails on it). Also fixed: `ServerChatAccept` carries NexusForever's premium tier (1) instead of 0.
 
-Not yet: friends, groups, guilds and the like (their channels answer that the character is not in one), mail, other
-realms (whispers and channels stay within this realm).
+Status (2026-12-14), step 2 done — friends:
+
+- `starcore-protocol`: the friendship messages (adding by name and identity, invites and their answers, removing,
+  notes, locations, the block settings; account friends by email or from a friend, their invites, notes, nickname,
+  public note, presence, and the updates of their characters) and the player information requests
+  (`ClientPlayerInfoRequest`, `ServerPlayerInfoBasicResponse`, `ServerPlayerInfoFullResponse`), checked against
+  NexusForever (new reference vectors).
+- `starcore-database`: `FriendStore` on NexusForever's friendship database (`nexus_forever_friendship`: `account`,
+  `character` and its level, `friendship`, `friendship_invite`, `friendship_account`, `friendship_account_invite` and
+  the tables linking them); `[database.friendship]` in `starcore.toml`, by default on the character database's server;
+  `starcore check` reports it. `CharacterStore` finds a character of any account by id or name (its card).
+- `starcore-world`: NexusForever's friendship server folded in (`friends`). Friends by invite (a week to answer,
+  accepted one way or both, or answered by ignoring), rivals, friend-and-rival, ignored characters, with
+  NexusForever's checks (faction, limits of 100, 10 invites waiting, notes, filter words); account friends by email or
+  from a character, both ways, with their nickname, public and private notes and presence; friends and account friends
+  told of logins, logouts, levels and the active character; locations; what the client asks about a character (basic,
+  or in full for friends, rivals and neighbours). In memory, read at startup, written behind in order by one task.
+- Tests: friends, invites, rivals, ignoring, expiry, account friends, levels and departures, the database's rows
+  (unit); over TCP, two players befriend each other, rival, ignore and stop ignoring, become account friends, set a
+  nickname, presence and notes, ask about each other, and the second leaves and comes back to its settings; the
+  friendship database on MariaDB.
+
+Deliberate differences: an ignored character's whispers fail as if it were absent, and its lines in shared channels,
+say, yell and emote do not reach the one ignoring it (NexusForever leaves ignoring to the client); "block friend
+requests" refuses account friend requests and is kept in the friendship database, "ignore stranger invites" is kept
+until the server stops and sent back at login (NexusForever reads both and does nothing; groups, step 3, will use the
+second); removing and setting a note by name work (NexusForever has no handler for them); expired invites are dropped
+(NexusForever keeps them); the queue of 10 invites limits friend invites only; a note too long answers "invalid note"
+(NexusForever: "invalid display name"); the friendship database's character row is refreshed at each login and its
+zone written at logout.
+
+Not yet: groups, guilds and the like (their channels answer that the character is not in one), mail, other realms
+(whispers, channels and friends stay within this realm), the auto-response message.
 
 ### Phase 6 — Content
 
