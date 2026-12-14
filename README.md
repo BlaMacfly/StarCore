@@ -19,10 +19,11 @@ swapped on the same data.
 > world, moves, sees the other players and the creatures of NexusForever's world database, talks to them (say, yell,
 > emote), types commands in the chat, moves, wears, splits and destroys its items (worn items add their stats and
 > show on the character), fights the creatures, which attack, chase and hit back, gains experience and levels for
-> them, takes their loot (credits and equipment), sells to vendors and buys from them, dies and wakes up again, logs
+> them, takes their loot (credits and equipment), sells to vendors and buys from them, takes quests from those who
+> give them or from communicator calls, does them and hands them in for their rewards, dies and wakes up again, logs
 > out and finds itself back where it left. They are checked byte for byte against NexusForever and tested end to end
 > with a headless client, on a real MariaDB carrying NexusForever's schema; the world itself has not yet been tried
-> with the real game client. No quests yet.
+> with the real game client.
 
 ## Goals
 
@@ -118,8 +119,10 @@ allowed): `account create someone@example.com Password GameMaster`, `account del
 (`fr-FR`). In the game, a chat line starting with `!` runs a command with the permissions of the player's account
 (`!help`), answered in the system channel in the language of `[world]`; there, as on NexusForever,
 `!item add <itemId> [quantity] [charges]` puts items in the player's inventory, `!character xp <amount>` grants
-experience, `!character level <level>` raises the player to a level and `!currency character add <currencyId>
-<amount>` gives currencies (`currency character list` lists them; credits are 1).
+experience, `!character level <level>` raises the player to a level, `!currency character add <currencyId>
+<amount>` gives currencies (`currency character list` lists them; credits are 1), and `!quest list`, `!quest add
+<questId>`, `!quest achieve <questId>`, `!quest achieveobjective <questId> <index>`, `!quest objective <type> <data>
+[progress]` and `!quest kill <creatureId> [quantity]` manage the player's quests.
 
 With `[soap] enabled = true`, the same commands are open to other programs the way TrinityCore and AzerothCore open
 theirs: SOAP 1.1 over HTTP on port 7878, one operation `executeCommand(command) → result`, HTTP Basic credentials of

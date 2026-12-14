@@ -268,7 +268,7 @@ first step.
 
 Still to do: try the world entry with the real client.
 
-### Phase 4 — Core gameplay *(in progress)*
+### Phase 4 — Core gameplay *(done, but for the real client test)*
 
 Items and inventory, stats, spells and combat basics, creature behaviour, experience and levels, loot, vendors, quests.
 
@@ -428,7 +428,52 @@ creature that left a player nothing, and a player's loot goes when they leave th
 Not yet: items as a price, loot for groups (master loot, rolls), account currencies as loot, the account currency
 commands, durability and repairs.
 
-Next steps: step 6, quests.
+Status (2026-12-14), step 6 done — quests:
+
+- `starcore-protocol`: the quest messages (`ServerQuestInit` with its lists, `ServerQuestStateChange`,
+  `ServerQuestObjectiveUpdate`, `ClientQuestAccept`, `ClientQuestComplete`, `ClientQuestAbandon`,
+  `ClientQuestSetTracked`, `ClientQuestSetIgnore`, `ClientQuestRetry`, `ServerDialogStart`,
+  `ServerCommunicatorMessage`, `ClientCommunicatorAction`, `ClientActivateUnit` and `ClientActivateUnitCast`), checked
+  against NexusForever (new reference vectors).
+- `starcore-database`: the character's quests and their objectives (`character_quest`,
+  `character_quest_objective`), read at login and written by the logout save.
+- `starcore-world`: the quest tables (`Quest2` and its objectives, rewards and difficulties, who gives and receives
+  each quest, `CommunicatorMessages`, `Prerequisite`, the target groups down to their creatures). A character's quests
+  follow NexusForever's `QuestManager`: taking a quest from a creature in sight that gives it, an item or a call
+  (faction, race, class, level, quests done before, prerequisites, the limit of quests under way), the items it gives
+  to carry, objectives moving on in order (kills, in thousandths for counts above one; talking, using and activating
+  creatures and their target groups; zones; collected items), optional objectives, achieving it, handing it in to a
+  creature in sight or through the communicator (its items back, the reward items, the chosen reward, experience and
+  credits), abandoning, retrying, ignoring and tracking it, time limits, daily and weekly resets. Talking to a creature
+  opens its dialog. The client gets its quests at login (done, set aside and under way).
+- `starcore-command`: `quest list`, `quest add`, `quest achieve`, `quest achieveobjective`, `quest objective` and
+  `quest kill`, as NexusForever's.
+- Tests: the objectives, the log, the resets (unit); over TCP, a quest taken from its giver, its creature killed, the
+  item its kind leaves picked up, a creature talked to, the quest handed in for its rewards, the call it unlocks, a
+  quest taken and handed in through the communicator, the commands, and the log found again at the next login; the
+  quests on MariaDB; on the real client's tables, every one of the 5,194 quests given and achieved, and those the game
+  offers (from a creature, a call or an item) handed in with their rewards: 3,616 of 3,644, the others having nobody
+  to hand them in to.
+
+Deliberate differences (StarCore's own, chosen for quests NexusForever cannot finish): activating an object moves on
+the objectives of a successful interaction with it and of a checklist of objects (one per object, by its quest
+checklist index; NexusForever counts neither); the creatures of the target group a virtual collect objective shows
+leave its items to the players whose quests want them (the world database names none); calls that deliver a quest ring
+when the character enters the world, levels and changes a quest's state (NexusForever sends none, so the quests only
+calls deliver are out of reach), their level window using the call's minimum level and their race checked. Where NexusForever loses or
+blocks: kill counts of more than one round each kill up and stay whole (NexusForever rounds down, an objective of 3
+needs a fourth kill); a quest without objectives is achieved as it is taken; a quest is handed in only when its reward
+items fit, and an invalid reward choice is refused before anything is taken; only quests not under way nor done can be
+ignored; daily and weekly resets come at the next 10:00 UTC (NexusForever skips the first one after a start before
+10:00); a prerequisite of a type NexusForever has no check for counts as met (the client checks it too). Also fixed in
+passing: game data without equipment no longer stops the world when a creature would drop some (a step 5 bug, only
+with test data).
+
+Not yet: quests shared with a group, path missions, public events, contracts' daily choice, quests started by
+scripted events, the objectives NexusForever does not count either (escorts, scripted challenges); a call is checked
+again only when the character enters, levels or changes a quest's state.
+
+Next steps: the real client test of phases 2 to 4, then phase 5, social.
 
 ### Phase 5 — Social
 

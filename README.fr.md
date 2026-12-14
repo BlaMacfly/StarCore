@@ -20,10 +20,11 @@ serveurs peuvent se relayer sur les mêmes données.
 > de la base monde de NexusForever, leur parle (dire, crier, emote), tape des commandes dans la discussion, déplace,
 > porte, divise et détruit ses objets (les objets portés ajoutent leurs statistiques et se voient sur le personnage),
 > combat les créatures, qui attaquent, poursuivent et ripostent, gagne de l'expérience et des niveaux en les tuant,
-> ramasse leur butin (crédits et équipement), vend aux marchands et leur achète, meurt et se relève, se déconnecte et se
-> retrouve là où il était. Ils sont vérifiés octet par octet contre NexusForever et testés de bout en bout avec un client
-> sans interface, sur un vrai MariaDB portant le schéma de NexusForever ; le monde lui-même n'a pas encore été essayé
-> avec le vrai client du jeu. Pas encore de quêtes.
+> ramasse leur butin (crédits et équipement), vend aux marchands et leur achète, prend des quêtes auprès de ceux qui les
+> donnent ou par les appels du communicateur, les accomplit et les rend contre leurs récompenses, meurt et se relève, se
+> déconnecte et se retrouve là où il était. Ils sont vérifiés octet par octet contre NexusForever et testés de bout en
+> bout avec un client sans interface, sur un vrai MariaDB portant le schéma de NexusForever ; le monde lui-même n'a pas
+> encore été essayé avec le vrai client du jeu.
 
 ## Objectifs
 
@@ -124,9 +125,11 @@ ce qui est permis) : `account create quelqun@exemple.fr MotDePasse GameMaster`, 
 (`fr-FR`). En jeu, une ligne de discussion qui commence par `!` lance une commande avec les permissions du compte du
 joueur (`!help`) ; la réponse arrive dans le canal système, dans la langue de `[world]`. En jeu, comme sur
 NexusForever, `!item add <itemId> [quantité] [charges]` met des objets dans l'inventaire du joueur,
-`!character xp <quantité>` donne de l'expérience, `!character level <niveau>` fait monter le joueur à un niveau et
+`!character xp <quantité>` donne de l'expérience, `!character level <niveau>` fait monter le joueur à un niveau,
 `!currency character add <idMonnaie> <quantité>` donne des monnaies (`currency character list` les liste ; les crédits
-ont l'identifiant 1).
+ont l'identifiant 1), et `!quest list`, `!quest add <idQuête>`, `!quest achieve <idQuête>`,
+`!quest achieveobjective <idQuête> <index>`, `!quest objective <type> <donnée> [progression]` et
+`!quest kill <idCréature> [quantité]` gèrent les quêtes du joueur.
 
 Avec `[soap] enabled = true`, les mêmes commandes s'ouvrent aux autres programmes comme TrinityCore et AzerothCore
 ouvrent les leurs : SOAP 1.1 sur HTTP, port 7878, une seule opération `executeCommand(command) → result`,
