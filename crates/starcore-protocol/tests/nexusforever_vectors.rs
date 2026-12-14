@@ -1936,3 +1936,263 @@ fn world_friendship_messages() {
         ServerPlayerInfoBasicResponse { base: PlayerInfoBase { result: 1, identity: id(41), ..Default::default() } },
     );
 }
+
+#[test]
+fn world_group_messages() {
+    use starcore_protocol::messages::entity::PackedF32;
+    use starcore_protocol::messages::group::*;
+    use starcore_protocol::messages::world::Identity;
+    let v = vectors();
+    let e = &v["world_group"];
+    let id = |id| Identity { realm_id: 1, id };
+
+    let invite: ClientGroupInvite = client_payload(&bytes(&e["client_invite"]));
+    assert_eq!(invite, ClientGroupInvite { name: "Étoile".into(), realm_name: String::new() });
+    let response: ClientGroupInviteResponse = client_payload(&bytes(&e["client_invite_response"]));
+    assert_eq!(response, ClientGroupInviteResponse { group_id: 0x1122334455667788, accept: true, unk1: 7 });
+    let request: ClientGroupRequestJoin = client_payload(&bytes(&e["client_request_join"]));
+    assert_eq!(request, ClientGroupRequestJoin { name: "Chef".into(), realm_name: "StarCore".into() });
+    let answer: ClientGroupRequestJoinResponse = client_payload(&bytes(&e["client_request_join_response"]));
+    assert_eq!(answer, ClientGroupRequestJoinResponse { group_id: 9, accept: true, invitee_name: "Étoile".into() });
+    let kick: ClientGroupKick = client_payload(&bytes(&e["client_kick"]));
+    assert_eq!(kick, ClientGroupKick { group_id: 9, target: id(41) });
+    let leave: ClientGroupLeave = client_payload(&bytes(&e["client_leave"]));
+    assert_eq!(leave, ClientGroupLeave { group_id: 9, disband: true });
+    let promote: ClientGroupPromote = client_payload(&bytes(&e["client_promote"]));
+    assert_eq!(promote, ClientGroupPromote { group_id: 9, target: id(42) });
+    let flags: ClientGroupFlagsChanged = client_payload(&bytes(&e["client_flags_changed"]));
+    assert_eq!(
+        flags,
+        ClientGroupFlagsChanged {
+            group_id: 9,
+            flags: group_flags::OPEN_WORLD | group_flags::RAID | group_flags::JOIN_REQUEST_CLOSED
+        }
+    );
+    let role: ClientGroupSetRole = client_payload(&bytes(&e["client_set_role"]));
+    assert_eq!(
+        role,
+        ClientGroupSetRole {
+            group_id: 9,
+            target: id(41),
+            current_flags: member_flags::CAN_MARK,
+            changed_flag: member_flags::HEALER
+        }
+    );
+    let rules: ClientGroupLootRulesChange = client_payload(&bytes(&e["client_loot_rules_change"]));
+    assert_eq!(
+        rules,
+        ClientGroupLootRulesChange {
+            group_id: 9,
+            under_threshold: loot_rule::FREE_FOR_ALL,
+            threshold_and_over: loot_rule::MASTER,
+            threshold: 4,
+            harvest: harvest_rule::ROUND_ROBIN
+        }
+    );
+    let mark: ClientGroupMark = client_payload(&bytes(&e["client_mark"]));
+    assert_eq!(mark, ClientGroupMark { marker: 5, unit_id: 0x1234 });
+    let ready: ClientGroupSendReadyCheck = client_payload(&bytes(&e["client_send_ready_check"]));
+    assert_eq!(ready, ClientGroupSendReadyCheck { group_id: 9, message: "Prêts ?".into() });
+
+    let character = GroupCharacter {
+        name: "Étoile".into(),
+        faction: 167,
+        race: 16,
+        class: 4,
+        sex: 1,
+        level: 50,
+        effective_level: 42,
+        path: 3,
+        unknown4: 0x1ABCD,
+        group_member_id: 0x1234,
+        stats: Default::default(),
+        mentoring_target: id(43),
+        unknown10: 10,
+        unknowns: [11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22],
+        realm: 1,
+        world_zone_id: 0x4ABC,
+        map_id: 870,
+        phase_id: 1,
+        synced_to_group: true,
+        unknown28: 28,
+        unknown29: 29,
+        unknown_list: vec![GroupUnknown { unknown30: 0x7ABC, unknown31: 0xBEEF }],
+    };
+    let plain = |name: &str| GroupCharacter {
+        name: name.into(),
+        faction: 166,
+        race: 1,
+        class: 1,
+        sex: 0,
+        level: 3,
+        path: 0,
+        realm: 1,
+        world_zone_id: 2,
+        map_id: 426,
+        phase_id: 1,
+        synced_to_group: true,
+        ..Default::default()
+    };
+    let leader =
+        GroupMember { identity: id(40), flags: member_flags::ADMIN, member: character.clone(), group_index: 1 };
+    let member = GroupMember {
+        identity: id(41),
+        flags: member_flags::CAN_MARK | member_flags::DISCONNECTED | member_flags::TANK,
+        member: plain("B"),
+        group_index: 2,
+    };
+    let group = Group {
+        group_id: 0x1122334455667788,
+        flags: group_flags::OPEN_WORLD | group_flags::JOIN_REQUEST_OPEN,
+        max_group_size: 5,
+        loot_rule: loot_rule::NEED_BEFORE_GREED,
+        loot_rule_threshold: loot_rule::ROUND_ROBIN,
+        loot_threshold: loot_threshold::GOOD,
+        loot_rule_harvest: harvest_rule::FIRST_TAGGER,
+        members: vec![leader, member.clone()],
+        leader: id(40),
+        realm_id: 1,
+        markers: vec![
+            MarkerInfo { marker: marker::BOMB, unit_id: 0x1234 },
+            MarkerInfo { marker: marker::UFO, unit_id: 7 },
+        ],
+    };
+    check(
+        e,
+        "invite_result",
+        ServerGroupInviteResult { group_id: 9, name: "Étoile".into(), result: invite_result::PVP_FLAG_RESTRICTION },
+    );
+    check(
+        e,
+        "invite_received",
+        ServerGroupInviteReceived {
+            group_id: 9,
+            leader_index: 0,
+            inviter_index: 1,
+            members: vec![character, plain("B")],
+        },
+    );
+    check(e, "join", ServerGroupJoin { target: id(41), group });
+    check(
+        e,
+        "join_empty",
+        ServerGroupJoin { target: id(40), group: Group { group_id: 9, leader: id(40), ..Default::default() } },
+    );
+    check(e, "leave", ServerGroupLeave { group_id: 9, reason: remove_reason::DISBAND });
+    check(e, "member_add", ServerGroupMemberAdd { group_id: 9, unknown0: 3, added: member });
+    check(e, "remove", ServerGroupRemove { group_id: 9, unk0: 4, target: id(41), reason: remove_reason::KICKED });
+    check(e, "promote", ServerGroupPromote { group_id: 9, leader_index: 2, new_leader: id(41) });
+    check(
+        e,
+        "member_flags_changed",
+        ServerGroupMemberFlagsChanged {
+            group_id: 9,
+            member_index: 5,
+            target: id(41),
+            flags: member_flags::ADMIN | member_flags::READY,
+            from_promotion: true,
+        },
+    );
+    check(
+        e,
+        "flags_changed",
+        ServerGroupFlagsChanged { group_id: 9, unk0: 6, flags: group_flags::RAID | group_flags::REFERRALS_CLOSED },
+    );
+    check(
+        e,
+        "max_size_change",
+        ServerGroupMaxSizeChange { group_id: 9, flags: group_flags::OPEN_WORLD | group_flags::RAID, max_size: 20 },
+    );
+    check(
+        e,
+        "loot_rules_change",
+        ServerGroupLootRulesChange {
+            group_id: 9,
+            unknown_dword: 8,
+            under_threshold: loot_rule::ROUND_ROBIN,
+            threshold_and_over: loot_rule::MASTER,
+            threshold: 7,
+            harvest: harvest_rule::FIRST_TAGGER,
+        },
+    );
+    check(
+        e,
+        "action_result",
+        ServerGroupActionResult { group_id: 9, target: id(41), result: action_result::MARKING_NOT_PERMITTED },
+    );
+    check(
+        e,
+        "request_join_response",
+        ServerGroupRequestJoinResponse {
+            group_id: 9,
+            member: GroupMember { identity: id(42), member: plain("C"), ..Default::default() },
+        },
+    );
+    check(
+        e,
+        "request_join_result",
+        ServerGroupRequestJoinResult {
+            group_id: 9,
+            name: "Chef".into(),
+            result: invite_result::LEADER_OFFLINE,
+            is_join: true,
+        },
+    );
+    check(e, "referral", ServerGroupReferral { group_id: 9, invitee: id(42), invitee_name: "C".into() });
+    check(e, "send_ready_check", ServerGroupSendReadyCheck { group_id: 9, invoker: id(40), message: "Prêts ?".into() });
+    check(e, "mark_unit", ServerGroupMarkUnit { group_id: 9, marker: 7, unit_id: 0x1234 });
+    check(
+        e,
+        "member_stat_update",
+        ServerGroupMemberStatUpdate {
+            group_id: 9,
+            target: id(41),
+            level: 50,
+            effective_level: 49,
+            unk1: 0x1FFFF,
+            group_member_id: 7,
+            stats: Default::default(),
+            health: PackedF32(1234.0),
+            health_max: PackedF32(2000.0),
+            shield: PackedF32(0.5),
+            shield_max: PackedF32(300.0),
+            interrupt_armor: PackedF32(1.0),
+            interrupt_armor_max: PackedF32(2.0),
+            absorption: PackedF32(3.0),
+            absorption_max: PackedF32(4.0),
+            mana: PackedF32(100.0),
+            mana_max: PackedF32(1000.0),
+            healing_absorb: PackedF32(5.0),
+            healing_absorb_max: PackedF32(6.0),
+            phase_flags1: 1,
+            phase_flags2: 3,
+            path: 2,
+        },
+    );
+    check(
+        e,
+        "position_update",
+        ServerGroupPositionUpdate {
+            group_id: 9,
+            world_id: 870,
+            updates: GroupPositions(vec![
+                GroupPosition { identity: id(40), position: [1.5, -2.25, 3.0], world_zone_id: 0x4ABC, flags: 2 },
+                GroupPosition { identity: id(41), position: [-100.0, 0.0, 4096.5], world_zone_id: 2, flags: 0 },
+            ]),
+        },
+    );
+    check(
+        e,
+        "update_player_realm",
+        ServerGroupUpdatePlayerRealm {
+            group_id: 9,
+            target: id(41),
+            realm_id: 1,
+            zone_id: 0x4ABC,
+            map_id: 870,
+            phase_id: 1,
+            synced_to_group: true,
+        },
+    );
+    check(e, "entity_group_association", ServerEntityGroupAssociation { unit_id: 0x1234, group_id: 9 });
+}

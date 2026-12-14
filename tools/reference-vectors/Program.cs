@@ -1694,6 +1694,166 @@ string StsReply(uint statusCode, string status, StsWritable message, uint sequen
     };
 }
 
+// ---------------------------------------------------------------- world server: groups (phase 5 step 3)
+{
+    T ReadClient<T>(byte[] data) where T : IReadable, new()
+    {
+        var message = new T();
+        using var reader = new GamePacketReader(new MemoryStream(data));
+        message.Read(reader);
+        return message;
+    }
+    W.Shared.Identity Id(ulong id) => new() { RealmId = 1, Id = id };
+
+    byte[] invite = Bits(w => { w.WriteStringWide("Étoile"); w.WriteStringWide(""); });
+    var inviteRead = ReadClient<W.ClientGroupInvite>(invite);
+    if (inviteRead.Name != "Étoile" || inviteRead.RealmName != "")
+        throw new Exception("ClientGroupInvite");
+    byte[] inviteResponse = Bits(w => { w.Write(0x1122334455667788ul); w.Write(true); w.Write(7u); });
+    var inviteResponseRead = ReadClient<W.ClientGroupInviteResponse>(inviteResponse);
+    if (inviteResponseRead.GroupId != 0x1122334455667788ul || !inviteResponseRead.Response || inviteResponseRead.Unk1 != 7u)
+        throw new Exception("ClientGroupInviteResponse");
+    byte[] requestJoin = Bits(w => { w.WriteStringWide("Chef"); w.WriteStringWide("StarCore"); });
+    var requestJoinRead = ReadClient<W.ClientGroupRequestJoin>(requestJoin);
+    if (requestJoinRead.Name != "Chef" || requestJoinRead.RealmName != "StarCore")
+        throw new Exception("ClientGroupRequestJoin");
+    byte[] requestJoinResponse = Bits(w => { w.Write(9ul); w.Write(true); w.WriteStringWide("Étoile"); });
+    var requestJoinResponseRead = ReadClient<W.ClientGroupRequestJoinResponse>(requestJoinResponse);
+    if (requestJoinResponseRead.GroupId != 9ul || !requestJoinResponseRead.AcceptedRequest || requestJoinResponseRead.InviteeName != "Étoile")
+        throw new Exception("ClientGroupRequestJoinResponse");
+    byte[] kick = Bits(w => { w.Write(9ul); w.Write(1u, 14u); w.Write(41ul); });
+    var kickRead = ReadClient<W.ClientGroupKick>(kick);
+    if (kickRead.GroupId != 9ul || kickRead.TargetedPlayer.Id != 41ul || kickRead.TargetedPlayer.RealmId != 1)
+        throw new Exception("ClientGroupKick");
+    byte[] leave = Bits(w => { w.Write(9ul); w.Write(true); });
+    var leaveRead = ReadClient<W.ClientGroupLeave>(leave);
+    if (leaveRead.GroupId != 9ul || !leaveRead.ShouldDisband)
+        throw new Exception("ClientGroupLeave");
+    byte[] promote = Bits(w => { w.Write(9ul); w.Write(1u, 14u); w.Write(42ul); });
+    var promoteRead = ReadClient<W.ClientGroupPromote>(promote);
+    if (promoteRead.GroupId != 9ul || promoteRead.TargetedPlayer.Id != 42ul)
+        throw new Exception("ClientGroupPromote");
+    byte[] flagsChanged = Bits(w => { w.Write(9ul); w.Write(0x23u, 32u); });
+    var flagsChangedRead = ReadClient<W.ClientGroupFlagsChanged>(flagsChanged);
+    if (flagsChangedRead.GroupId != 9ul || flagsChangedRead.NewFlags != (GS.Group.GroupFlags.OpenWorld | GS.Group.GroupFlags.Raid | GS.Group.GroupFlags.JoinRequestClosed))
+        throw new Exception("ClientGroupFlagsChanged");
+    byte[] setRole = Bits(w => { w.Write(9ul); w.Write(1u, 14u); w.Write(41ul); w.Write(0x2000u, 32u); w.Write(0x40u, 32u); });
+    var setRoleRead = ReadClient<W.ClientGroupSetRole>(setRole);
+    if (setRoleRead.GroupId != 9ul || setRoleRead.TargetedPlayer.Id != 41ul || setRoleRead.CurrentFlags != GS.Group.GroupMemberInfoFlags.CanMark
+        || setRoleRead.ChangedFlag != GS.Group.GroupMemberInfoFlags.Healer)
+        throw new Exception("ClientGroupSetRole");
+    byte[] lootRules = Bits(w => { w.Write(9ul); w.Write(0u, 3u); w.Write(3u, 3u); w.Write(4u, 4u); w.Write(0u, 2u); });
+    var lootRulesRead = ReadClient<W.ClientGroupLootRulesChange>(lootRules);
+    if (lootRulesRead.GroupId != 9ul || lootRulesRead.LootRulesUnderThreshold != GS.Group.LootRule.FreeForAll
+        || lootRulesRead.LootRulesThresholdAndOver != GS.Group.LootRule.Master || lootRulesRead.Threshold != GS.Group.LootThreshold.Excellent
+        || lootRulesRead.HarvestingRule != GS.Group.HarvestLootRule.RoundRobin)
+        throw new Exception("ClientGroupLootRulesChange");
+    byte[] mark = Bits(w => { w.Write(5u, 32u); w.Write(0x1234u); });
+    var markRead = ReadClient<W.ClientGroupMark>(mark);
+    if (markRead.Marker != GS.Group.GroupMarker.Pig || markRead.UnitId != 0x1234u)
+        throw new Exception("ClientGroupMark");
+    byte[] readyCheck = Bits(w => { w.Write(9ul); w.WriteStringWide("Prêts ?"); });
+    var readyCheckRead = ReadClient<W.ClientGroupSendReadyCheck>(readyCheck);
+    if (readyCheckRead.GroupId != 9ul || readyCheckRead.Message != "Prêts ?")
+        throw new Exception("ClientGroupSendReadyCheck");
+
+    // Every value set, those NexusForever never sets included, to check where each goes.
+    W.Shared.GroupCharacter Character() => new()
+    {
+        Name = "Étoile", Faction = GS.Reputation.Faction.Exile, Race = GS.Entity.Race.Mordesh, Class = GS.Entity.Class.Medic,
+        Sex = GS.Entity.Sex.Female, Level = 50, EffectiveLevel = 42, Path = GS.PlayerPath.Path.Explorer, Unknown4 = 0x1ABCD,
+        GroupMemberId = 0x1234, MentoringTarget = Id(43), Unknown10 = 10, Unknown11 = 11, Unknown12 = 12, Unknown13 = 13,
+        Unknown14 = 14, Unknown15 = 15, Unknown16 = 16, Unknown17 = 17, Unknown18 = 18, Unknown19 = 19, Unknown20 = 20,
+        Unknown21 = 21, Unknown22 = 22, Realm = 1, WorldZoneId = 0x4ABC, MapId = 870, PhaseId = 1, SyncedToGroup = true,
+        Unknown28 = 28, Unknown29 = 29,
+        UnknownStruct1List = [new W.Shared.GroupCharacter.UnknownStruct1 { Unknown30 = 0x7ABC, Unknown31 = 0xBEEF }]
+    };
+    // As NexusForever maps them (`ToNetworkGroupCharacter`): no mentoring target.
+    W.Shared.GroupCharacter Plain(string name) => new()
+    {
+        Name = name, Faction = GS.Reputation.Faction.Dominion, Race = GS.Entity.Race.Human, Class = GS.Entity.Class.Warrior,
+        Sex = GS.Entity.Sex.Male, Level = 3, Path = GS.PlayerPath.Path.Soldier, Realm = 1, WorldZoneId = 2, MapId = 426,
+        PhaseId = 1, SyncedToGroup = true
+    };
+    var leader = new W.Shared.GroupMember { MemberIdentity = Id(40), Flags = GS.Group.GroupMemberInfoFlags.GroupAdminFlags, Member = Character(), GroupIndex = 1 };
+    var member = new W.Shared.GroupMember
+    {
+        MemberIdentity = Id(41), Flags = GS.Group.GroupMemberInfoFlags.CanMark | GS.Group.GroupMemberInfoFlags.Disconnected | GS.Group.GroupMemberInfoFlags.Tank,
+        Member = Plain("B"), GroupIndex = 2
+    };
+    var group = new W.Shared.Group
+    {
+        GroupId = 0x1122334455667788, Flags = GS.Group.GroupFlags.OpenWorld | GS.Group.GroupFlags.JoinRequestOpen, MaxGroupSize = 5,
+        LootRule = GS.Group.LootRule.NeedBeforeGreed, LootRuleThreshold = GS.Group.LootRule.RoundRobin, LootThreshold = GS.Group.LootThreshold.Good,
+        LootRuleHarvest = GS.Group.HarvestLootRule.FirstTagger, MemberInfos = [leader, member], LeaderIdentity = Id(40), RealmId = 1,
+        MarkerInfo = new W.Shared.GroupMarkerInfo
+        {
+            Markers = [new W.Shared.MarkerInfo { Marker = GS.Group.GroupMarker.Bomb, UnitId = 0x1234 }, new W.Shared.MarkerInfo { Marker = GS.Group.GroupMarker.UFO, UnitId = 7 }]
+        }
+    };
+    var emptyGroup = new W.Shared.Group { GroupId = 9, LeaderIdentity = Id(40), MarkerInfo = new W.Shared.GroupMarkerInfo { Markers = [] } };
+    var positions = new W.ServerGroupPositionUpdate { GroupId = 9, WorldId = 870 };
+    positions.Updates.Add(new W.ServerGroupPositionUpdate.UnknownStruct0 { Identity = Id(40), Position = new WE.Position(new Vector3(1.5f, -2.25f, 3f)), WorldZoneId = 0x4ABC, Flags = 2 });
+    positions.Updates.Add(new W.ServerGroupPositionUpdate.UnknownStruct0 { Identity = Id(41), Position = new WE.Position(new Vector3(-100f, 0f, 4096.5f)), WorldZoneId = 2 });
+
+    root["world_group"] = new JsonObject
+    {
+        ["client_invite"] = Hex(invite),
+        ["client_invite_response"] = Hex(inviteResponse),
+        ["client_request_join"] = Hex(requestJoin),
+        ["client_request_join_response"] = Hex(requestJoinResponse),
+        ["client_kick"] = Hex(kick),
+        ["client_leave"] = Hex(leave),
+        ["client_promote"] = Hex(promote),
+        ["client_flags_changed"] = Hex(flagsChanged),
+        ["client_set_role"] = Hex(setRole),
+        ["client_loot_rules_change"] = Hex(lootRules),
+        ["client_mark"] = Hex(mark),
+        ["client_send_ready_check"] = Hex(readyCheck),
+        ["invite_result"] = Hex(Bits(new W.ServerGroupInviteResult { GroupId = 9, Name = "Étoile", Result = GS.Group.GroupInviteResult.PvpFlagRestriction }.Write)),
+        ["invite_received"] = Hex(Bits(new W.ServerGroupInviteReceived { GroupId = 9, LeaderIndex = 0, InviterIndex = 1, Members = [Character(), Plain("B")] }.Write)),
+        ["join"] = Hex(Bits(new W.ServerGroupJoin { TargetPlayer = Id(41), Group = group }.Write)),
+        ["join_empty"] = Hex(Bits(new W.ServerGroupJoin { TargetPlayer = Id(40), Group = emptyGroup }.Write)),
+        ["leave"] = Hex(Bits(new W.ServerGroupLeave { GroupId = 9, Reason = GS.Group.RemoveReason.Disband }.Write)),
+        ["member_add"] = Hex(Bits(new W.ServerGroupMemberAdd { GroupId = 9, Unknown0 = 3, AddedMember = member }.Write)),
+        ["remove"] = Hex(Bits(new W.ServerGroupRemove { GroupId = 9, Unk0 = 4, TargetPlayer = Id(41), Reason = GS.Group.RemoveReason.Kicked }.Write)),
+        ["promote"] = Hex(Bits(new W.ServerGroupPromote { GroupId = 9, LeaderIndex = 2, NewLeader = Id(41) }.Write)),
+        ["member_flags_changed"] = Hex(Bits(new W.ServerGroupMemberFlagsChanged
+        {
+            GroupId = 9, MemberIndex = 5, TargetedPlayer = Id(41), ChangedFlags = GS.Group.GroupMemberInfoFlags.GroupAdminFlags | GS.Group.GroupMemberInfoFlags.Ready, IsFromPromotion = true
+        }.Write)),
+        ["flags_changed"] = Hex(Bits(new W.ServerGroupFlagsChanged { GroupId = 9, Unk0 = 6, Flags = GS.Group.GroupFlags.Raid | GS.Group.GroupFlags.ReferralsClosed }.Write)),
+        ["max_size_change"] = Hex(Bits(new W.ServerGroupMaxSizeChange { GroupId = 9, NewFlags = GS.Group.GroupFlags.OpenWorld | GS.Group.GroupFlags.Raid, NewMaxSize = 20 }.Write)),
+        ["loot_rules_change"] = Hex(Bits(new W.ServerGroupLootRulesChange
+        {
+            GroupId = 9, UnknownDWord = 8, LootRulesUnderThreshold = GS.Group.LootRule.RoundRobin, LootRulesThresholdAndOver = GS.Group.LootRule.Master,
+            LootThreshold = GS.Group.LootThreshold.Artifact, HarvestLootRule = GS.Group.HarvestLootRule.FirstTagger
+        }.Write)),
+        ["action_result"] = Hex(Bits(new W.ServerGroupActionResult { GroupId = 9, Identity = Id(41), Result = GS.Group.GroupActionResult.MarkingNotPermitted }.Write)),
+        ["request_join_response"] = Hex(Bits(new W.ServerGroupRequestJoinResponse
+        {
+            GroupId = 9, MemberInfo = new W.Shared.GroupMember { MemberIdentity = Id(42), Member = Plain("C") }
+        }.Write)),
+        ["request_join_result"] = Hex(Bits(new W.ServerGroupRequestJoinResult { GroupId = 9, Name = "Chef", Result = GS.Group.GroupInviteResult.LeaderOffline, IsJoin = true }.Write)),
+        ["referral"] = Hex(Bits(new W.ServerGroupReferral { GroupId = 9, InviteeIdentity = Id(42), InviteeName = "C" }.Write)),
+        ["send_ready_check"] = Hex(Bits(new W.ServerGroupSendReadyCheck { GroupId = 9, Invoker = Id(40), Message = "Prêts ?" }.Write)),
+        ["mark_unit"] = Hex(Bits(new W.ServerGroupMarkUnit { GroupId = 9, Marker = GS.Group.GroupMarker.Toaster, UnitId = 0x1234 }.Write)),
+        ["member_stat_update"] = Hex(Bits(new W.ServerGroupMemberStatUpdate
+        {
+            GroupId = 9, TargetPlayer = Id(41), Level = 50, EffectiveLevel = 49, Unk1 = 0x1FFFF, GroupMemberId = 7,
+            Health = 1234f, HealthMax = 2000f, Shield = 0.5f, ShieldMax = 300f, InterruptArmor = 1f, InterruptArmorMax = 2f,
+            Absorption = 3f, AbsorptionMax = 4f, Mana = 100f, ManaMax = 1000f, HealingAbsorb = 5f, HealingAbsorbMax = 6f,
+            PhaseFlags1 = 1, PhaseFlags2 = 3, Path = GS.PlayerPath.Path.Scientist
+        }.Write)),
+        ["position_update"] = Hex(Bits(positions.Write)),
+        ["update_player_realm"] = Hex(Bits(new W.ServerGroupUpdatePlayerRealm
+        {
+            GroupId = 9, TargetPlayerIdentity = Id(41), RealmId = 1, ZoneId = 0x4ABC, MapId = 870, PhaseId = 1, IsSyncdToGroup = true
+        }.Write)),
+        ["entity_group_association"] = Hex(Bits(new W.ServerEntityGroupAssociation { UnitId = 0x1234, GroupId = 9 }.Write)),
+    };
+}
+
 // ---------------------------------------------------------------- password provider (account creation)
 {
     byte[] s = Pattern(16, 17, 3);
