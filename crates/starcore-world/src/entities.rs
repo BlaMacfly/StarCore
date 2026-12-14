@@ -11,9 +11,11 @@ use crate::player::{
     PROPERTY_BASE_HEALTH, PROPERTY_SHIELD_CAPACITY_MAX, all_properties, default_property, stat, stat_type,
 };
 use crate::players::Movement;
+use starcore_data::MapFile;
 use starcore_database::WorldEntity;
 use starcore_protocol::messages::entity::{
-    EntityModel, PropertyValue, ServerEntityCreate, StatData, StatValue, Tagged, WorldPlacement, entity_type,
+    EntityCommand, EntityModel, PropertyValue, ServerEntityCreate, StatData, StatValue, Tagged, WorldPlacement,
+    entity_type,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -44,6 +46,12 @@ pub struct Spawn {
 }
 
 impl Spawn {
+    /// An entity the server makes (a dead player's ghost): its `ServerEntityCreate`, properties included.
+    pub fn made(position: [f32; 3], rotation: [f32; 3], mut entity: ServerEntityCreate) -> Self {
+        let properties = std::mem::take(&mut entity.properties).into();
+        Self { id: 0, position, rotation, entity, properties }
+    }
+
     /// `WorldEntity.BuildCreatePacket`: standing at its place, with the commands each movement group starts with
     /// (none of these entities needs synchronising, so a loading viewer gets them too).
     pub fn create(&self, guid: u32, time: u32) -> ServerEntityCreate {
@@ -70,6 +78,14 @@ impl Spawn {
 
     pub fn properties(&self) -> &[PropertyValue] {
         &self.properties
+    }
+
+    /// The `Creature2` row of a creature or an object.
+    pub fn creature_id(&self) -> Option<u32> {
+        match self.entity.model {
+            EntityModel::Creature { creature_id, .. } | EntityModel::Object { creature_id, .. } => Some(creature_id),
+            _ => None,
+        }
     }
 
     /// `Faction1`, which decides whom it may attack.
@@ -255,37 +271,66 @@ fn set_stat(stats: &mut Vec<StatValue>, stat: u8, value: u32, data: u32) {
 /// A spawned entity.
 #[derive(Debug)]
 struct Spawned {
-    guid: u32,
     spawn: Spawn,
     /// Its time counts from here, as for players.
     created: Instant,
+    /// Where it stands now: its spawn place until it moves.
+    position: [f32; 3],
+    rotation: [f32; 3],
+    /// The movement commands it follows while the server moves it; none: standing, with the commands each movement
+    /// group starts with.
+    commands: Option<Vec<EntityCommand>>,
 }
 
-/// The spawned entities of a world, filed by position.
+/// The spawned entities of a world, filed by position, and the ground they stand on.
 #[derive(Debug, Default)]
 pub struct WorldEntities {
-    entities: Vec<Spawned>,
-    by_guid: HashMap<u32, usize>,
-    cells: HashMap<(i32, i32), Vec<usize>>,
+    entities: HashMap<u32, Spawned>,
+    cells: HashMap<(i32, i32), Vec<u32>>,
+    /// The world's base map, for the height of the ground; none: entities move in straight lines.
+    terrain: Option<Arc<MapFile>>,
 }
 
 fn cell(x: f32) -> i32 {
     (x / CELL_SIZE).floor() as i32
 }
 
+fn cell_of(position: [f32; 3]) -> (i32, i32) {
+    (cell(position[0]), cell(position[2]))
+}
+
 impl WorldEntities {
     /// Spawns these entities, each with the next guid.
     pub fn new(spawns: Vec<Spawn>, mut next_guid: impl FnMut() -> u32) -> Self {
-        let created = Instant::now();
         let mut world = Self::default();
         for spawn in spawns {
-            let index = world.entities.len();
-            let guid = next_guid();
-            world.by_guid.insert(guid, index);
-            world.cells.entry((cell(spawn.position[0]), cell(spawn.position[2]))).or_default().push(index);
-            world.entities.push(Spawned { guid, spawn, created });
+            world.add(next_guid(), spawn);
         }
         world
+    }
+
+    /// Spawns an entity with this guid at its spawn place.
+    pub fn add(&mut self, guid: u32, spawn: Spawn) {
+        let (position, rotation) = (spawn.position, spawn.rotation);
+        self.cells.entry(cell_of(position)).or_default().push(guid);
+        self.entities.insert(guid, Spawned { spawn, created: Instant::now(), position, rotation, commands: None });
+    }
+
+    /// Takes an entity out of the world.
+    pub fn remove(&mut self, guid: u32) -> Option<Spawn> {
+        let spawned = self.entities.remove(&guid)?;
+        self.unfile(guid, spawned.position);
+        Some(spawned.spawn)
+    }
+
+    fn unfile(&mut self, guid: u32, position: [f32; 3]) {
+        let key = cell_of(position);
+        if let Some(guids) = self.cells.get_mut(&key) {
+            guids.retain(|&g| g != guid);
+            if guids.is_empty() {
+                self.cells.remove(&key);
+            }
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -297,11 +342,48 @@ impl WorldEntities {
     }
 
     pub fn contains(&self, guid: u32) -> bool {
-        self.by_guid.contains_key(&guid)
+        self.entities.contains_key(&guid)
     }
 
     pub fn spawn(&self, guid: u32) -> Option<&Spawn> {
-        self.by_guid.get(&guid).map(|&i| &self.entities[i].spawn)
+        self.entities.get(&guid).map(|s| &s.spawn)
+    }
+
+    /// Where an entity stands now, and which way it faces.
+    pub fn place(&self, guid: u32) -> Option<([f32; 3], [f32; 3])> {
+        self.entities.get(&guid).map(|s| (s.position, s.rotation))
+    }
+
+    /// Moves an entity (`WorldEntity.Relocate`).
+    pub fn relocate(&mut self, guid: u32, position: [f32; 3], rotation: [f32; 3]) {
+        let Some(spawned) = self.entities.get_mut(&guid) else { return };
+        let old = std::mem::replace(&mut spawned.position, position);
+        spawned.rotation = rotation;
+        if cell_of(old) != cell_of(position) {
+            self.unfile(guid, old);
+            self.cells.entry(cell_of(position)).or_default().push(guid);
+        }
+    }
+
+    /// The movement commands an entity follows (none: it stands still).
+    pub fn set_commands(&mut self, guid: u32, commands: Option<Vec<EntityCommand>>) {
+        if let Some(spawned) = self.entities.get_mut(&guid) {
+            spawned.commands = commands;
+        }
+    }
+
+    /// Milliseconds since the entity spawned: the time of its movement commands.
+    pub fn time(&self, guid: u32) -> u32 {
+        self.entities.get(&guid).map_or(0, |s| u32::try_from(s.created.elapsed().as_millis()).unwrap_or(u32::MAX))
+    }
+
+    pub fn set_terrain(&mut self, terrain: Option<Arc<MapFile>>) {
+        self.terrain = terrain;
+    }
+
+    /// The height of the ground under a point, where the map has one.
+    pub fn ground(&self, position: [f32; 3]) -> Option<f32> {
+        self.terrain.as_ref()?.terrain_height(position)
     }
 
     /// The guids of the entities closer than `range` to `position` (NexusForever's `SearchCheckRange`).
@@ -310,12 +392,11 @@ impl WorldEntities {
         let mut found = HashSet::new();
         for cell_x in cell(x - range)..=cell(x + range) {
             for cell_z in cell(z - range)..=cell(z + range) {
-                for &i in self.cells.get(&(cell_x, cell_z)).into_iter().flatten() {
-                    let spawned = &self.entities[i];
-                    let squared: f32 =
-                        spawned.spawn.position.iter().zip(position).map(|(a, b)| (a - b) * (a - b)).sum();
+                for guid in self.cells.get(&(cell_x, cell_z)).into_iter().flatten() {
+                    let Some(spawned) = self.entities.get(guid) else { continue };
+                    let squared: f32 = spawned.position.iter().zip(position).map(|(a, b)| (a - b) * (a - b)).sum();
                     if squared < range * range {
-                        found.insert(spawned.guid);
+                        found.insert(*guid);
                     }
                 }
             }
@@ -323,16 +404,17 @@ impl WorldEntities {
         found
     }
 
-    /// The entities standing on the ground between `low` (included) and `high` (excluded), as (x, z).
-    pub fn within(&self, low: [f32; 2], high: [f32; 2]) -> Vec<(u32, &Spawn)> {
+    /// The entities standing on the ground between `low` (included) and `high` (excluded), as (x, z), with where
+    /// they stand.
+    pub fn within(&self, low: [f32; 2], high: [f32; 2]) -> Vec<(u32, &Spawn, [f32; 3])> {
         let mut found = Vec::new();
         for cell_x in cell(low[0])..=cell(high[0]) {
             for cell_z in cell(low[1])..=cell(high[1]) {
-                for &i in self.cells.get(&(cell_x, cell_z)).into_iter().flatten() {
-                    let spawned = &self.entities[i];
-                    let [x, _, z] = spawned.spawn.position;
+                for guid in self.cells.get(&(cell_x, cell_z)).into_iter().flatten() {
+                    let Some(spawned) = self.entities.get(guid) else { continue };
+                    let [x, _, z] = spawned.position;
                     if x >= low[0] && x < high[0] && z >= low[1] && z < high[1] {
-                        found.push((spawned.guid, &spawned.spawn));
+                        found.push((*guid, &spawned.spawn, spawned.position));
                     }
                 }
             }
@@ -340,11 +422,16 @@ impl WorldEntities {
         found
     }
 
-    /// The entity's `ServerEntityCreate`.
+    /// The entity's `ServerEntityCreate`: where it stands now, with the commands it follows.
     pub fn create(&self, guid: u32) -> Option<ServerEntityCreate> {
-        let spawned = &self.entities[*self.by_guid.get(&guid)?];
-        let time = u32::try_from(spawned.created.elapsed().as_millis()).unwrap_or(u32::MAX);
-        Some(spawned.spawn.create(guid, time))
+        let spawned = self.entities.get(&guid)?;
+        let mut create = spawned.spawn.create(guid, self.time(guid));
+        let commands = match &spawned.commands {
+            Some(commands) => commands.clone(),
+            None => Movement::new(spawned.position, spawned.rotation).commands(),
+        };
+        create.commands = commands;
+        Some(create)
     }
 }
 

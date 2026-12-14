@@ -19,12 +19,14 @@
 //! - [`session`], [`server`]: connections.
 
 pub mod account;
+pub mod ai;
 pub mod character_create;
 pub mod character_delete;
 pub mod character_list;
 pub mod combat;
 pub mod customisation;
 pub mod damage;
+pub mod death;
 pub mod entities;
 pub mod equipment;
 pub mod game;
@@ -42,6 +44,7 @@ pub mod session;
 pub mod spell;
 pub mod spell_data;
 pub mod telegraph;
+pub mod xp;
 
 pub use game_data::GameData;
 pub use server::{DEFAULT_PORT, serve};

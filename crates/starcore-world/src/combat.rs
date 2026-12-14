@@ -5,21 +5,24 @@
 //! entities. A player's combat state lives from its entry; a creature's from the first time combat touches it,
 //! with its own copy of its stats (health, shield, sheathed, stand state) which those who come to see it receive.
 //!
+//! The world owns the health and shield of players too: their connections read them before changing what depends on
+//! them (`Players::vitals`).
+//!
 //! Deliberate differences with NexusForever:
-//! - Players take no damage yet: creatures have no behaviour (NexusForever's either), and a player hit by a spell a
-//!   creature casts through a proxy would need death and resurrection, which come later.
-//! - Nothing rewards a kill yet (NexusForever counts quest objectives and distributes loot).
+//! - A kill gives experience to the players on the creature's threat list ([`crate::xp::kill_xp`]); NexusForever
+//!   counts quest objectives and distributes loot, which come later.
 //! - NexusForever never brings a dead creature back but reloads its grid ten minutes after the last player left;
-//!   StarCore brings a creature back ten minutes after its death, once no player sees it.
+//!   StarCore brings a creature back ten minutes after its death, once no player sees it, at its spawn place.
 
 use crate::damage::{Combatant, Damage};
-use crate::game_data::GameData;
+use crate::game_data::{CreatureRank, GameData};
 use crate::player::{packet, stat};
-use crate::players::{Packet, State};
+use crate::players::{Mail, Packet, State};
 use crate::spell_data::Disposition;
 use starcore_protocol::messages::combat::{
-    ServerEntityDeathState, ServerEntityStandState, ServerEntityTargetUnit, ServerEntityThreatListUpdate,
-    ServerEntityThreatUpdate, ServerUnitEnteredCombat, stand_state,
+    ServerEntityAggroSwitch, ServerEntityDeathState, ServerEntityStandState, ServerEntityTargetUnit,
+    ServerEntityThreatListUpdate, ServerEntityThreatUpdate, ServerPlayerHealthUpdate, ServerUnitEnteredCombat,
+    stand_state, update_health_mask,
 };
 use starcore_protocol::messages::entity::{
     PropertyValue, ServerEntityHealthUpdate, ServerEntityStatUpdateInteger, StatData, StatValue, entity_type,
@@ -91,8 +94,8 @@ pub struct Unit {
     pub charges: HashMap<u32, Charges>,
 }
 
-/// The stats combat owns on a player's entity, which its connection does not know of.
-const COMBAT_STATS: [u8; 2] = [stat::SHEATHED, STAT_STAND_STATE];
+/// The stats combat owns on a player's entity, which its connection does not set.
+const COMBAT_STATS: [u8; 4] = [stat::HEALTH, stat::SHIELD, stat::SHEATHED, STAT_STAND_STATE];
 
 /// A player's new entity keeps the stats combat set on the old one.
 pub(crate) fn keep_combat_stats(old: &[StatValue], new: &mut Vec<StatValue>) {
@@ -111,7 +114,7 @@ fn find_stat(stats: &[StatValue], id: u8) -> Option<u32> {
     })
 }
 
-fn put_stat(stats: &mut Vec<StatValue>, id: u8, value: StatData) {
+pub(crate) fn put_stat(stats: &mut Vec<StatValue>, id: u8, value: StatData) {
     match stats.iter_mut().find(|s| s.stat == id) {
         Some(existing) => existing.value = value,
         None => stats.push(StatValue { stat: id, value }),
@@ -143,11 +146,11 @@ impl State {
         if let Some(player) = self.players.get(&guid) {
             return Some((player.movement.position, player.movement.rotation[0]));
         }
-        let spawn = self.worlds.values().find_map(|world| world.spawn(guid))?;
-        Some((spawn.position, spawn.rotation[0]))
+        let (position, rotation) = self.worlds.values().find_map(|world| world.place(guid))?;
+        Some((position, rotation[0]))
     }
 
-    fn faction(&self, guid: u32) -> Option<u16> {
+    pub(crate) fn faction(&self, guid: u32) -> Option<u16> {
         if let Some(player) = self.players.get(&guid) {
             return Some(player.entity.faction1);
         }
@@ -188,7 +191,7 @@ impl State {
         self.units.get_mut(&guid)
     }
 
-    fn stat(&self, guid: u32, id: u8) -> Option<u32> {
+    pub(crate) fn stat(&self, guid: u32, id: u8) -> Option<u32> {
         find_stat(self.stats(guid)?, id)
     }
 
@@ -256,7 +259,7 @@ impl State {
     }
 
     /// The `Health` setter: clamped to the maximum, and shown to those who see the unit.
-    fn set_health(&mut self, guid: u32, health: u32) {
+    pub(crate) fn set_health(&mut self, guid: u32, health: u32) {
         let max = self.combatant(guid).map_or(0, |c| c.max_health());
         let health = health.min(max);
         self.put_stat(guid, stat::HEALTH, StatData::Integer(health));
@@ -265,7 +268,7 @@ impl State {
     }
 
     /// The `Shield` setter.
-    fn set_shield(&mut self, guid: u32, shield: u32) {
+    pub(crate) fn set_shield(&mut self, guid: u32, shield: u32) {
         let max = self.combatant(guid).map_or(0, |c| c.max_shield());
         self.set_integer_stat(guid, stat::SHIELD, shield.min(max));
     }
@@ -296,6 +299,14 @@ impl State {
         self.send_to_viewers(guid, packet(&message), false);
         if let Some(unit) = self.units.get_mut(&guid) {
             unit.target = target;
+        }
+        // `CreatureEntity.SetTarget`: "plays aggro sound at client".
+        if let Some(target) = target
+            && !self.is_player(guid)
+            && self.is_player(target)
+        {
+            let message = ServerEntityAggroSwitch { unit_id: guid, target_id: target };
+            self.send_to(target, &packet(&message).into());
         }
     }
 
@@ -382,7 +393,7 @@ impl State {
     }
 
     /// `ThreatManager.ClearThreatList`.
-    fn clear_threat(&mut self, owner: u32) {
+    pub(crate) fn clear_threat(&mut self, owner: u32) {
         let hostiles: Vec<u32> =
             self.units.get(&owner).map(|u| u.threat.iter().map(|&(h, _)| h).collect()).unwrap_or_default();
         for hated in hostiles {
@@ -406,10 +417,13 @@ impl State {
 
     // ---------------------------------------------------------------- damage and death
 
-    /// `UnitEntity.CanAttack` (players attack no players: no PvP yet).
+    /// `UnitEntity.CanAttack` (players attack no players: no PvP yet). A creature going home fights nobody.
     pub(crate) fn can_attack(&self, game: &GameData, attacker: u32, target: u32) -> bool {
         let (Some(kind), Some(target_kind)) = (self.kind(attacker), self.kind(target)) else { return false };
         if !self.is_alive(attacker) || !kind.is_valid_attack_target() || !target_kind.is_valid_attack_target() {
+            return false;
+        }
+        if self.is_evading(attacker) || self.is_evading(target) {
             return false;
         }
         if kind == UnitKind::Player && target_kind == UnitKind::Player {
@@ -420,35 +434,84 @@ impl State {
     }
 
     /// `UnitEntity.TakeDamage`.
-    pub(crate) fn take_damage(&mut self, attacker: u32, victim: u32, damage: &Damage) {
+    pub(crate) fn take_damage(&mut self, game: &GameData, attacker: u32, victim: u32, damage: &Damage) {
         if !self.is_alive(victim) || !self.is_alive(attacker) {
             return;
         }
         self.update_threat(victim, attacker, i64::from(damage.raw_damage));
         let shield = self.shield(victim).saturating_sub(damage.shield_absorb_amount);
         self.set_shield(victim, shield);
-        self.modify_health(victim, damage.adjusted_damage, false);
+        self.modify_health(game, victim, damage.adjusted_damage, false);
     }
 
-    /// `UnitEntity.ModifyHealth`.
-    fn modify_health(&mut self, guid: u32, amount: u32, heal: bool) {
+    /// `UnitEntity.ModifyHealth`, and `Player.ModifyHealth`: a player is told its health, and comes back to life
+    /// when healed while dead.
+    pub(crate) fn modify_health(&mut self, game: &GameData, guid: u32, amount: u32, heal: bool) {
         let health = i64::from(self.health(guid));
         let health = if heal { health + i64::from(amount) } else { health - i64::from(amount) };
         self.set_health(guid, health.clamp(0, i64::from(u32::MAX)) as u32);
-        if self.health(guid) == 0 {
-            self.on_death(guid);
+        let health = self.health(guid);
+        if health == 0 {
+            self.on_death(game, guid);
+        }
+        if self.is_player(guid) {
+            let message = ServerPlayerHealthUpdate { unit_id: guid, health, mask: update_health_mask::NONE };
+            self.send_to(guid, &packet(&message).into());
+            if health > 0 && self.units.get(&guid).is_some_and(|u| u.dead) {
+                self.on_resurrection(guid);
+            }
         }
     }
 
-    /// `UnitEntity.OnDeath`: everyone sees it die, its casts stop, and it forgets its enemies.
-    fn on_death(&mut self, guid: u32) {
+    /// `UnitEntity.OnDeath`: everyone sees it die, its casts stop, those who fought it are rewarded, and it forgets
+    /// its enemies. A creature stops where it is; a player leaves its ghost.
+    pub(crate) fn on_death(&mut self, game: &GameData, guid: u32) {
         let Some(unit) = self.unit_mut(guid) else { return };
         unit.dead = true;
         unit.died = Some(Instant::now());
         let message = ServerEntityDeathState { unit_id: guid, dead: true, reason: 0, rez_health: 0 };
         self.send_to_viewers(guid, packet(&message), true);
         self.cancel_casts(guid, cast_result::CASTER_CANNOT_BE_DEAD);
-        self.clear_threat(guid);
+        if self.is_player(guid) {
+            self.clear_threat(guid);
+            self.player_died(guid);
+        } else {
+            self.reward_killers(game, guid);
+            self.clear_threat(guid);
+            self.creature_died(guid);
+        }
+    }
+
+    /// `UnitEntity.GenerateRewards` and `RewardKiller`: the players on a creature's threat list that it sees share
+    /// the experience of the kill.
+    fn reward_killers(&mut self, game: &GameData, guid: u32) {
+        let killers: Vec<u32> =
+            self.units.get(&guid).map(|u| u.threat.iter().map(|&(hated, _)| hated).collect()).unwrap_or_default();
+        let killers: Vec<u32> = killers.into_iter().filter(|&k| self.is_player(k) && self.sees(guid, k)).collect();
+        if killers.is_empty() {
+            return;
+        }
+        let creature_level = self.stat(guid, stat::LEVEL).unwrap_or(1);
+        let rank = self.creature_rank(game, guid);
+        for killer in &killers {
+            let level = self.stat(*killer, stat::LEVEL).unwrap_or(1);
+            let xp = crate::xp::kill_xp(game, level, creature_level, rank, killers.len());
+            if xp > 0
+                && let Some(player) = self.players.get(killer)
+            {
+                player.mail(Mail::KillXp { xp, creature: guid });
+            }
+        }
+    }
+
+    /// How strong a creature is meant to be (`Creature2.creature2DifficultyId`).
+    fn creature_rank(&self, game: &GameData, guid: u32) -> CreatureRank {
+        let creature = self.worlds.values().find_map(|world| world.spawn(guid)).and_then(|s| s.creature_id());
+        creature
+            .and_then(|id| game.creatures.get(&id))
+            .and_then(|entry| game.creature_ranks.get(&entry.difficulty))
+            .copied()
+            .unwrap_or_default()
     }
 
     // ---------------------------------------------------------------- visibility and the passing of time
@@ -481,10 +544,15 @@ impl State {
         }
     }
 
-    /// `UnitEntity.HandleStatUpdate`, for the creatures combat touched: health comes back by a 200th of the maximum,
-    /// shields by their regeneration rate.
-    pub(crate) fn regenerate(&mut self) {
-        let mut guids: Vec<u32> = self.units.iter().filter(|(_, u)| u.stats.is_some()).map(|(&g, _)| g).collect();
+    /// `UnitEntity.HandleStatUpdate`, for the players and the creatures combat touched: health comes back by a 200th
+    /// of the maximum, shields by their regeneration rate.
+    pub(crate) fn regenerate(&mut self, game: &GameData) {
+        let mut guids: Vec<u32> = self
+            .units
+            .iter()
+            .filter(|&(guid, u)| u.stats.is_some() || self.players.contains_key(guid))
+            .map(|(&g, _)| g)
+            .collect();
         guids.sort_unstable();
         for guid in guids {
             if !self.is_alive(guid) {
@@ -495,7 +563,7 @@ impl State {
             let (shield, max_shield) = (unit.shield(), unit.max_shield());
             let shield_regen = unit.property(PROPERTY_SHIELD_REGEN_PCT);
             if health < max_health {
-                self.modify_health(guid, (max_health as f32 / 200.0) as u32, true);
+                self.modify_health(game, guid, (max_health as f32 / 200.0) as u32, true);
             }
             if shield < max_shield {
                 let gain = (max_shield as f32 * shield_regen * REGEN_INTERVAL.as_secs_f32()) as u32;
@@ -504,7 +572,7 @@ impl State {
         }
     }
 
-    /// Dead creatures nobody sees come back as they spawned, once their time is up.
+    /// Dead creatures nobody sees come back as they spawned, where they spawned, once their time is up.
     pub(crate) fn respawn(&mut self, now: Instant) {
         let due: Vec<u32> = self
             .units
@@ -515,6 +583,7 @@ impl State {
         for guid in due {
             if !self.is_player(guid) && self.viewers(guid).is_empty() {
                 self.units.remove(&guid);
+                self.send_home(guid);
             }
         }
     }

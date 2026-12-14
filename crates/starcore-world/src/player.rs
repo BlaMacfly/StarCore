@@ -136,6 +136,12 @@ pub struct PlayerState {
     pub spells: Vec<(u32, u8)>,
     /// The ability book as items, one per spell, with new item ids (NexusForever's `Inventory.SpellCreate`).
     pub ability_items: Vec<Item>,
+    /// `XpManager.TotalXp`.
+    pub total_xp: u32,
+    /// `XpManager.RestBonusXp`: none until [`crate::xp::rest_xp_at_login`] sets it.
+    pub rest_bonus_xp: u32,
+    /// The `property_base` rows of every player and of the class, which set the base properties at each level.
+    base_rows: Vec<BaseProperty>,
 }
 
 impl PlayerState {
@@ -154,17 +160,15 @@ impl PlayerState {
         let level =
             stats.iter().find(|s| s.stat == stat::LEVEL).map_or(u32::from(details.level), |s| s.value as u32).max(1);
         let class = u32::from(details.character.class);
-        let mut properties = default_properties(game, level);
-        let inventory = Inventory::load(game, &details.character.items);
         // `Player.SetBaseCharacterProperties`: the rows for every player, then those of the class.
-        for row in base_properties
+        let base_rows: Vec<BaseProperty> = base_properties
             .iter()
             .filter(|p| p.kind == 0)
             .chain(base_properties.iter().filter(|p| p.kind == 1 && p.subtype == class))
-        {
-            let value = if row.mod_type == 3 { row.value * level as f32 } else { row.value };
-            set_base_property(&mut properties, row.property as u8, value);
-        }
+            .copied()
+            .collect();
+        let properties = level_properties(game, level, &base_rows);
+        let inventory = Inventory::load(game, &details.character.items);
 
         let spells = known_spells(game, &details, level);
         let ability_items = spells
@@ -178,6 +182,7 @@ impl PlayerState {
                 ..Default::default()
             })
             .collect();
+        let total_xp = details.character.total_xp;
         let mut player = Self {
             details,
             level,
@@ -188,6 +193,9 @@ impl PlayerState {
             item_properties: HashMap::new(),
             spells,
             ability_items,
+            total_xp,
+            rest_bonus_xp: 0,
+            base_rows,
         };
         // `Inventory`'s constructor: the equipped items, by id, add their properties and looks.
         let equipped: Vec<(u32, u32)> =
@@ -224,6 +232,24 @@ impl PlayerState {
     pub(crate) fn set_stat_value(&mut self, stat: u8, value: f32) {
         if let Some(existing) = self.stats.iter_mut().find(|s| s.stat == stat) {
             existing.value = value;
+        }
+    }
+
+    /// Health and shield as the world has them now: combat changes them there.
+    pub fn set_vitals(&mut self, (health, shield): (u32, u32)) {
+        self.set_stat_value(stat::HEALTH, health as f32);
+        self.set_stat_value(stat::SHIELD, shield as f32);
+    }
+
+    /// `Player.Level`'s setter: the `Level` stat, then every property of the new level
+    /// (`CalculateDefaultProperties` and `SetBaseCharacterProperties`), with what the equipped items add.
+    pub(crate) fn change_level(&mut self, game: &GameData, level: u32) {
+        self.level = level;
+        set_stat(&mut self.stats, stat::LEVEL, 0, level as f32);
+        self.properties = level_properties(game, level, &self.base_rows);
+        let added: Vec<u8> = self.item_properties.keys().copied().collect();
+        for property in added {
+            self.recalculate(game, property);
         }
     }
 
@@ -388,11 +414,27 @@ fn default_properties(game: &GameData, level: u32) -> Vec<PropertyValue> {
         .collect()
 }
 
-/// The saved spells, then `SpellManager.GrantSpells`: the class's spells up to the level (those with a prerequisite
-/// left out), then its innate abilities and attacks, each at tier 1 unless already known.
+/// A player's base properties at a level: the defaults, then the `property_base` rows.
+fn level_properties(game: &GameData, level: u32, rows: &[BaseProperty]) -> Vec<PropertyValue> {
+    let mut properties = default_properties(game, level);
+    for row in rows {
+        let value = if row.mod_type == 3 { row.value * level as f32 } else { row.value };
+        set_base_property(&mut properties, row.property as u8, value);
+    }
+    properties
+}
+
+/// The saved spells, then `SpellManager.GrantSpells`.
 fn known_spells(game: &GameData, details: &CharacterDetails, level: u32) -> Vec<(u32, u8)> {
-    let class = u32::from(details.character.class);
     let mut spells = details.character.spells.clone();
+    grant_spells(game, u32::from(details.character.class), level, &mut spells);
+    spells
+}
+
+/// `SpellManager.GrantSpells`: the class's spells up to the level (those with a prerequisite left out), then its
+/// innate abilities and attacks, each at tier 1 unless already known. Returns how many were added.
+pub(crate) fn grant_spells(game: &GameData, class: u32, level: u32, spells: &mut Vec<(u32, u8)>) -> usize {
+    let before = spells.len();
     let mut grant = |spell4_id: u32| {
         if let Some(&base) = game.spell_bases.get(&spell4_id)
             && !spells.iter().any(|&(known, _)| known == base)
@@ -409,7 +451,7 @@ fn known_spells(game: &GameData, details: &CharacterDetails, level: u32) -> Vec<
     for &spell in game.classes.get(&class).map(|c| c.spells.as_slice()).unwrap_or_default() {
         grant(spell);
     }
-    spells
+    spells.len() - before
 }
 
 /// `ActionSet.CalculateTierCost`: tiers 5 and 9 cost 5 points, the others 1 (tier 1 is free).
@@ -501,8 +543,8 @@ pub fn entry_messages(
     out.push(packet(&ServerPlayerCreate {
         inventory,
         money,
-        xp: character.total_xp,
-        rest_bonus_xp: details.rest_bonus_xp,
+        xp: player.total_xp,
+        rest_bonus_xp: player.rest_bonus_xp,
         item_proficiencies: game.classes.get(&u32::from(character.class)).map_or(0, |c| c.starting_item_proficiencies),
         spec_index: details.active_spec,
         faction: PlayerFaction { faction_id: character.faction_id, reputations: Vec::new() },

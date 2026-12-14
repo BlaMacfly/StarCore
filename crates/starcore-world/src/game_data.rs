@@ -126,6 +126,14 @@ pub struct UnitProperty {
     pub value_per_point: f32,
 }
 
+/// How strong a creature is meant to be (`Creature2Difficulty`): its rank, from -3 (the weakest) to 2, and the size
+/// of the group it is meant for (0 for one player).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CreatureRank {
+    pub rank: i32,
+    pub group: u32,
+}
+
 /// The rows of `Creature2ArcheType`, `Creature2Difficulty` and `Creature2Tier` a `Creature2` row points to: their
 /// `unitPropertyMultiplier`s scale a creature's properties.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -169,6 +177,10 @@ pub struct GameData {
     pub creation: HashMap<u32, CreationEntry>,
     /// `XpPerLevel` as (level, minXpForLevel), in file order.
     pub xp_per_level: Vec<(u32, u32)>,
+    /// `XpPerLevel.baseQuestXpPerLevel` by level.
+    pub base_quest_xp: HashMap<u32, u32>,
+    /// `LevelDifferentialAttribute` as (levelDifferentialValue, questXpMultiplier), by difference.
+    pub level_differentials: Vec<(i32, f32)>,
     /// The spells a class knows at level 1, as `Spell4Base` ids in `SpellLevel` order (spells missing from
     /// `Spell4` left out, as NexusForever does).
     pub level_one_spells: HashMap<u32, Vec<u32>>,
@@ -196,6 +208,8 @@ pub struct GameData {
     pub creature_archetypes: HashMap<u32, Vec<f32>>,
     /// `Creature2Difficulty.unitPropertyMultiplier000` to `199` by id.
     pub creature_difficulties: HashMap<u32, Vec<f32>>,
+    /// `Creature2Difficulty` rank and group size by id.
+    pub creature_ranks: HashMap<u32, CreatureRank>,
     /// `Creature2Tier.unitPropertyMultiplier000` to `199` by id.
     pub creature_tiers: HashMap<u32, Vec<f32>>,
     /// `Emotes` by id: the `StandState` the emote puts its performer in, when it changes it (`ChangesStandState`).
@@ -377,8 +391,15 @@ impl GameData {
             .collect();
 
         let table = open("XpPerLevel")?;
-        let min_xp = table.column("minXpForLevel")?;
+        let (min_xp, quest_xp) = (table.column("minXpForLevel")?, table.column("baseQuestXpPerLevel")?);
         data.xp_per_level = table.rows().map(|row| (row.id(), row.get(min_xp))).collect();
+        data.base_quest_xp = table.rows().map(|row| (row.id(), row.get(quest_xp))).collect();
+
+        let table = open("LevelDifferentialAttribute")?;
+        let (difference, multiplier) =
+            (table.column::<u32>("levelDifferentialValue")?, table.column::<f32>("questXpMultiplier")?);
+        data.level_differentials = table.rows().map(|row| (row.get(difference) as i32, row.get(multiplier))).collect();
+        data.level_differentials.sort_by_key(|&(difference, _)| difference);
 
         let table = open("SpellLevel")?;
         let (class, level) = (table.column("classId")?, table.column("characterLevel")?);
@@ -489,6 +510,12 @@ impl GameData {
         };
         data.creature_archetypes = multipliers("Creature2ArcheType")?;
         data.creature_difficulties = multipliers("Creature2Difficulty")?;
+        let table = open("Creature2Difficulty")?;
+        let (rank, group) = (table.column::<u32>("rankValue")?, table.column::<u32>("groupValue")?);
+        data.creature_ranks = table
+            .rows()
+            .map(|row| (row.id(), CreatureRank { rank: row.get(rank) as i32, group: row.get(group) }))
+            .collect();
         data.creature_tiers = multipliers("Creature2Tier")?;
 
         let table = open("Emotes")?;
@@ -542,6 +569,11 @@ impl GameData {
     /// minimum is at least that amount (so an amount between two minimums gives the higher level).
     pub fn level_for_xp(&self, xp: u32) -> Option<u32> {
         self.xp_per_level.iter().find(|&&(_, min)| min >= xp).map(|&(level, _)| level)
+    }
+
+    /// `XpPerLevel.minXpForLevel` of a level.
+    pub fn min_xp(&self, level: u32) -> Option<u32> {
+        self.xp_per_level.iter().find(|&&(l, _)| l == level).map(|&(_, min)| min)
     }
 
     /// The display id of an item, like NexusForever's `ItemInfo.GetDisplayId`: its own, or for level-scaled items

@@ -16,7 +16,7 @@ use crate::game::{self, InGame};
 use crate::game_data::GameData;
 use crate::maps::Maps;
 use crate::player::DEFAULT_DAY_LENGTH;
-use crate::players::{Packet, Players};
+use crate::players::{Mail, Players};
 use crate::realm_list::realm_list;
 use chrono::{Local, Utc};
 use futures::future::BoxFuture;
@@ -170,6 +170,8 @@ impl<A: AuthStore, C: CharacterStore> World<A, C> {
             tracing::debug!(world = world_id, entity = id, ?reason, "world entity not spawned");
         }
         let count = self.players.add_world(world_id, spawns);
+        // The ground creatures run on.
+        self.players.set_terrain(world_id, self.maps.map(&self.game, world_id).await);
         tracing::info!(
             world = world_id,
             entities = count,
@@ -245,8 +247,8 @@ pub struct Session {
     pub account: Option<WorldAccount>,
     /// The character in the game, if any.
     pub game: Option<InGame>,
-    /// Given to the players' registry, for the other connections to reach this one.
-    pub outbox: mpsc::UnboundedSender<Packet>,
+    /// Given to the players' registry, for the world to reach this connection.
+    pub outbox: mpsc::UnboundedSender<Mail>,
 }
 
 /// Runs a connection until the client leaves, stays idle too long or `shutdown` is cancelled. A character still in
@@ -279,7 +281,7 @@ where
 async fn serve<S, A, C>(
     connection: &mut Connection<S>,
     session: &mut Session,
-    inbox: &mut mpsc::UnboundedReceiver<Packet>,
+    inbox: &mut mpsc::UnboundedReceiver<Mail>,
     world: &World<A, C>,
     shutdown: &CancellationToken,
 ) -> Result<(), SessionError>
@@ -291,8 +293,11 @@ where
     loop {
         let next = tokio::select! {
             () = shutdown.cancelled() => return Ok(()),
-            Some(packet) = inbox.recv() => {
-                connection.send_packet(&packet).await?;
+            Some(mail) = inbox.recv() => {
+                match mail {
+                    Mail::Packet(packet) => connection.send_packet(&packet).await?,
+                    Mail::KillXp { xp, creature } => game::kill_xp(connection, session, world, xp, creature).await?,
+                }
                 continue;
             }
             next = tokio::time::timeout(world.config.idle_timeout, connection.framed.next()) => next,

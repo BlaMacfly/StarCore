@@ -29,6 +29,8 @@ use std::time::{Duration, Instant};
 /// `SpellEffectTargetFlags`.
 pub mod target_flags {
     pub const CASTER: u8 = 1;
+    /// The primary target.
+    pub const TARGET: u8 = 2;
     pub const TELEGRAPH: u8 = 4;
 }
 
@@ -47,6 +49,8 @@ pub(crate) struct Spell {
     pub user_initiated: bool,
     /// The player's ability it was cast from (`CharacterSpell`), by `Spell4Base` id: it spends its charges.
     pub ability: Option<u32>,
+    /// `PrimaryTargetId` (0: none). Players cast without one, as with NexusForever; creatures attack with one.
+    pub primary_target: u32,
     pub execute_at: Instant,
     pub telegraphs: Vec<Telegraph>,
 }
@@ -60,6 +64,7 @@ pub(crate) struct CastRequest {
     pub root: Option<u32>,
     pub user_initiated: bool,
     pub ability: Option<u32>,
+    pub primary_target: u32,
 }
 
 /// An effect applied to a target (`SpellTargetEffectInfo`).
@@ -138,7 +143,15 @@ impl State {
             tracing::warn!(caster, spell = base, tier, "ability without a spell");
             return;
         };
-        let request = CastRequest { caster, entry, parent: 0, root: None, user_initiated: true, ability: Some(base) };
+        let request = CastRequest {
+            caster,
+            entry,
+            parent: 0,
+            root: None,
+            user_initiated: true,
+            ability: Some(base),
+            primary_target: 0,
+        };
         self.cast(game, request, now);
     }
 
@@ -174,6 +187,7 @@ impl State {
             root: request.root.unwrap_or(entry.id),
             user_initiated: request.user_initiated,
             ability: request.ability,
+            primary_target: request.primary_target,
             execute_at: now + millis(entry.cast_time),
             telegraphs: Vec::new(),
         };
@@ -209,19 +223,26 @@ impl State {
         rows.iter().map(|&damage| Telegraph::new(damage, position, yaw, player)).collect()
     }
 
-    /// The caster's position, for the start and the end of its spells.
+    /// A unit's position, for the start and the end of spells.
     fn caster_position(&self, caster: u32) -> InitialPosition {
         let (position, yaw) = self.place(caster).unwrap_or_default();
         InitialPosition { unit_id: caster, target_flags: 3, position, yaw, pitch: 0.0 }
     }
 
-    fn telegraph_positions(spell: &Spell) -> Vec<TelegraphPosition> {
+    /// The primary target, if the caster sees it (`GetVisible`).
+    fn primary_target(&self, spell: &Spell) -> Option<u32> {
+        let target = spell.primary_target;
+        (target != 0 && self.sees(spell.caster, target) && self.kind(target).is_some_and(UnitKind::is_unit))
+            .then_some(target)
+    }
+
+    fn telegraph_positions(spell: &Spell, attached: u32) -> Vec<TelegraphPosition> {
         spell
             .telegraphs
             .iter()
             .map(|t| TelegraphPosition {
                 telegraph_id: t.damage.id as u16,
-                attached_unit_id: spell.caster,
+                attached_unit_id: attached,
                 target_flags: 3,
                 position: t.position,
                 yaw: t.yaw,
@@ -230,9 +251,12 @@ impl State {
             .collect()
     }
 
-    /// `Spell.SendSpellStart`.
+    /// `Spell.SendSpellStart`: the initial position is the primary target's when there is one (NexusForever throws
+    /// when it cannot see it; StarCore falls back on the caster).
     fn send_spell_start(&mut self, spell: &Spell) {
-        let initial = self.caster_position(spell.caster);
+        let (field_position, yaw) = self.place(spell.caster).unwrap_or_default();
+        let unit = self.primary_target(spell).unwrap_or(spell.caster);
+        let initial = self.caster_position(unit);
         let message = ServerSpellStart {
             server_unique_id: spell.casting_id,
             spell4_id: spell.entry.id,
@@ -240,10 +264,10 @@ impl State {
             parent_spell4_id: spell.parent,
             caster_id: spell.caster,
             primary_target_id: spell.caster,
-            field_position: initial.position,
-            yaw: initial.yaw,
+            field_position,
+            yaw,
             initial_position_data: vec![initial],
-            telegraph_position_data: Self::telegraph_positions(spell),
+            telegraph_position_data: Self::telegraph_positions(spell, unit),
             user_initiated_spell_cast: spell.user_initiated,
             ..Default::default()
         };
@@ -308,8 +332,11 @@ impl State {
             self.send_to(caster, &packet(&ServerSpellCooldownStart { cooldown }).into());
         }
 
-        // `SelectTargets`: the caster, then whoever stands in the telegraphs.
+        // `SelectTargets`: the caster, the primary target, then whoever stands in the telegraphs.
         let mut targets = vec![Target { guid: caster, flags: target_flags::CASTER, effects: Vec::new() }];
+        if let Some(guid) = self.primary_target(&spell) {
+            targets.push(Target { guid, flags: target_flags::TARGET, effects: Vec::new() });
+        }
         if player {
             spell.telegraphs = self.telegraphs(game, caster, &spell.entry);
         }
@@ -380,9 +407,9 @@ impl State {
             }
         }
         if let Some(world) = self.worlds.get(&world_id) {
-            for (guid, spawn) in world.within(low, high) {
+            for (guid, spawn, position) in world.within(low, high) {
                 if UnitKind::Entity(spawn.model().entity_type()).is_unit() {
-                    consider(guid, spawn.position);
+                    consider(guid, position);
                 }
             }
         }
@@ -403,8 +430,7 @@ impl State {
         let mut result = EffectResult { effect_id, effect, damage: None, dropped: false, logs: Vec::new() };
         match effect.effect_type {
             effect_type::DAMAGE => {
-                // Players take no damage yet.
-                if self.is_player(target) || !self.can_attack(game, target, spell.caster) {
+                if !self.can_attack(game, target, spell.caster) {
                     return result;
                 }
                 let mut rng = std::mem::replace(&mut self.rng, damage::Rng::seeded(0));
@@ -431,7 +457,7 @@ impl State {
                     }
                     Outcome::Hit(damage) => {
                         result.damage = Some(damage);
-                        self.take_damage(spell.caster, target, &damage);
+                        self.take_damage(game, spell.caster, target, &damage);
                     }
                 }
             }
@@ -444,6 +470,7 @@ impl State {
                         root: Some(spell.root),
                         user_initiated: false,
                         ability: None,
+                        primary_target: 0,
                     };
                     self.cast(game, request, now);
                 }
@@ -511,7 +538,7 @@ impl State {
             primary_destination: initial.position,
             target_info_data,
             initial_position_data: vec![initial],
-            telegraph_position_data: Self::telegraph_positions(spell),
+            telegraph_position_data: Self::telegraph_positions(spell, spell.caster),
             missile_info_data: Vec::new(),
             phase: -1,
         };
@@ -529,7 +556,7 @@ mod tests {
     use crate::entities::spawns;
     use crate::game_data::{CreatureEntry, UnitProperty};
     use crate::player::stat;
-    use crate::players::{Arrival, Movement, Packet, Players};
+    use crate::players::{Arrival, Mail, Movement, Players};
     use crate::spell_data::TelegraphDamage;
     use crate::telegraph::shape;
     use starcore_database::WorldEntity;
@@ -557,6 +584,7 @@ mod tests {
         game.creatures.insert(500, CreatureEntry { archetype: 1, difficulty: 1, tier: 1 });
         game.creature_archetypes.insert(1, vec![1.0; 200]);
         game.creature_difficulties.insert(1, vec![1.0; 200]);
+        game.base_quest_xp.insert(1, 100);
 
         let spells = &mut game.spells;
         let spell = |id, base| SpellEntry { id, base, tier: 1, ..Default::default() };
@@ -614,7 +642,7 @@ mod tests {
 
     /// A world with a creature next to the origin and one 50 away, and a player at the origin. Returns the guids
     /// of the player and of the two creatures.
-    fn setup(game: &GameData) -> (Players, u32, u32, u32, UnboundedReceiver<Packet>) {
+    fn setup(game: &GameData) -> (Players, u32, u32, u32, UnboundedReceiver<Mail>) {
         let players = Players::new();
         let (spawned, left_out) = spawns(game, &[creature(1, [3.0, 0.0, 0.0]), creature(2, [50.0, 0.0, 0.0])]);
         assert!(left_out.is_empty());
@@ -647,9 +675,12 @@ mod tests {
         (players, player, seen[0], seen[1], inbox)
     }
 
-    fn received(inbox: &mut UnboundedReceiver<Packet>) -> Vec<Opcode> {
+    fn received(inbox: &mut UnboundedReceiver<Mail>) -> Vec<Opcode> {
         std::iter::from_fn(|| inbox.try_recv().ok())
-            .map(|p| Opcode::from_u16(u16::from_le_bytes([p[0], p[1]])).unwrap())
+            .filter_map(|mail| match mail {
+                Mail::Packet(p) => Some(Opcode::from_u16(u16::from_le_bytes([p[0], p[1]])).unwrap()),
+                Mail::KillXp { .. } => None,
+            })
             .collect()
     }
 
@@ -688,7 +719,15 @@ mod tests {
         }
         assert_eq!(players.unit_status(near).unwrap(), (0, 0, false, true), "dead, out of combat");
         assert!(!players.unit_status(player).unwrap().2, "nobody left to fight");
-        let opcodes = received(&mut inbox);
+        let mails: Vec<Mail> = std::iter::from_fn(|| inbox.try_recv().ok()).collect();
+        assert!(mails.contains(&Mail::KillXp { xp: 50, creature: near }), "the killer gains experience");
+        let opcodes: Vec<Opcode> = mails
+            .iter()
+            .filter_map(|mail| match mail {
+                Mail::Packet(p) => Some(Opcode::from_u16(u16::from_le_bytes([p[0], p[1]])).unwrap()),
+                Mail::KillXp { .. } => None,
+            })
+            .collect();
         assert!(opcodes.contains(&Opcode::ServerEntityDeathState) && opcodes.ends_with(&[Opcode::ServerSpellGo]));
 
         // Hitting the corpse does nothing.
@@ -728,7 +767,9 @@ mod tests {
         players.tick(&game, start + Duration::from_millis(7000));
         assert_eq!(players.state().units[&player].charges[&11].count, 1);
         assert!(received(&mut inbox).contains(&Opcode::ServerSpellAbilityCharges));
-        assert!(players.unit_status(near).unwrap().0 < 1000 - 2 * 380);
+        // Two hits of 380 at least, less what two regenerations (a 200th of 1000 each) gave back.
+        let health = players.unit_status(near).unwrap().0;
+        assert!(health <= 1000 - 2 * 380 + 2 * 5, "{health}");
     }
 
     #[test]

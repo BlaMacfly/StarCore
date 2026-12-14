@@ -245,6 +245,114 @@ fn every_class_fights_with_its_level_one_abilities() {
     assert!(classes.values().all(|&(_, hits)| hits > 0), "abilities that hit, by class: {classes:?}");
 }
 
+#[test]
+#[ignore = "needs client data: set STARCORE_TEST_DATA and run with --include-ignored"]
+fn hostile_creatures_hit_players_and_kills_give_experience() {
+    use starcore_database::{CharacterDetails, StartLocation};
+    use starcore_protocol::messages::world::ClientCharacterCreate;
+    use starcore_world::ai::AUTO_ATTACK;
+    use starcore_world::character_create::{Ids, build, start_locations};
+    use starcore_world::entities::spawns;
+    use starcore_world::game_data::CreatureRank;
+    use starcore_world::player::PlayerState;
+    use starcore_world::players::{Arrival, Movement, Players};
+    use starcore_world::spell::player_unit;
+    use starcore_world::spell_data::{Disposition, effect_type};
+    use starcore_world::xp::{MAX_LEVEL, kill_xp};
+    use std::time::{Duration, Instant};
+
+    let game = GameData::load(&tbl_dir()).unwrap();
+    let attack = game.spells.spells.get(&AUTO_ATTACK).expect("the creatures' auto attack");
+    let effects = game.spells.effects.get(&attack.id).expect("its effects");
+    assert!(effects.iter().any(|e| e.effect_type == effect_type::DAMAGE && e.target_flags & 2 != 0), "{effects:?}");
+
+    // A level 1 character, and a level 1 creature of a faction hostile to it, 10 in front.
+    let rows = game
+        .creation
+        .values()
+        .map(|e| StartLocation {
+            race: e.race_id as u8,
+            faction: e.faction_id as u16,
+            creation_start: e.start as u8,
+            ..Default::default()
+        })
+        .collect();
+    let starts = start_locations(rows);
+    let ids = Ids::default();
+    let mut entries: Vec<_> = game.creation.iter().filter(|(_, e)| e.start == 4).collect();
+    entries.sort_unstable_by_key(|&(&id, _)| id);
+    let (&creation_id, entry) = entries[0];
+    let request = ClientCharacterCreate {
+        character_creation_id: creation_id,
+        name: "Jean Dupont".into(),
+        path: 1,
+        ..Default::default()
+    };
+    let character = build(&game, &starts, &ids, 1, &request, entry).unwrap();
+    let details = CharacterDetails { character, active_costume_index: -1, ..Default::default() };
+    let player = PlayerState::new(&game, &[], details, &ids);
+    let entity = player.entity(0, 1);
+    let faction = u32::from(entity.faction1);
+    let hostile = (1..10_000)
+        .find(|&f| game.spells.factions.disposition(f, faction) == Disposition::Hostile)
+        .expect("a faction hostile to players");
+    let mut creatures: Vec<u32> = game.creatures.keys().copied().collect();
+    creatures.sort_unstable();
+    let creature = WorldEntity {
+        id: 1,
+        entity_type: entity_type::NON_PLAYER,
+        creature: creatures[creatures.len() / 2],
+        world: 870,
+        position: [0.0, 0.0, -10.0],
+        faction1: hostile as u16,
+        stats: vec![(10, 1.0)],
+        ..Default::default()
+    };
+    let players = Players::new();
+    let (spawned, left_out) = spawns(&game, std::slice::from_ref(&creature));
+    assert!(left_out.is_empty());
+    players.add_world(870, spawned);
+    let (outbox, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+    let arrival = Arrival {
+        account_id: 1,
+        character_id: 1,
+        world_id: 870,
+        path: 1,
+        entity,
+        movement: Movement::new([0.0; 3], [0.0; 3]),
+        outbox,
+        unit: player_unit(&game, &player.spells),
+    };
+    let (guid, _) = players.enter(arrival);
+    let target = players.seen_entities(guid)[0];
+    let mut now = Instant::now();
+    players.tick(&game, now);
+    for _ in 0..40 {
+        now += Duration::from_millis(250);
+        players.tick(&game, now);
+    }
+    assert!(players.unit_status(target).unwrap().2, "the creature attacked");
+    // Each damage effect that reaches a player tells it its health, even when armour and shield leave nothing.
+    let mut hits = 0;
+    while let Ok(mail) = inbox.try_recv() {
+        if let starcore_world::players::Mail::Packet(packet) = mail
+            && u16::from_le_bytes([packet[0], packet[1]]) == starcore_protocol::Opcode::ServerPlayerHealthUpdate as u16
+        {
+            hits += 1;
+        }
+    }
+    assert!(hits >= 2, "the creature hit: {hits}");
+
+    // A creature of standard rank at the player's level: a share of a level, at every level.
+    let standard = CreatureRank { rank: 0, group: 0 };
+    for level in 1..MAX_LEVEL {
+        let span = game.min_xp(level + 1).unwrap() - game.min_xp(level).unwrap();
+        let xp = kill_xp(&game, level, level, standard, 1);
+        assert!(xp > 0 && (5..=100).contains(&(span / xp)), "level {level}: {} kills", span / xp.max(1));
+    }
+    assert!(game.creature_ranks.len() > 10 && game.level_differentials.len() == 9);
+}
+
 /// The packet a client would read: written, then read back as the client's test double does.
 fn sent_and_read(create: &ServerEntityCreate) -> ServerEntityCreate {
     let inner = inner_packet(create);

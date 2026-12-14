@@ -2,7 +2,8 @@
 //! chat, commands, inventory, logout), and leaving it, which saves where it is.
 //!
 //! StarCore saves a character when it leaves the game (logout, disconnection, server stop): position, rotation,
-//! world and zone, play time, items, `isOnline` and `lastOnline`. NexusForever also saves every few minutes.
+//! world and zone, play time, level, experience and rested experience, items, `isOnline` and `lastOnline`.
+//! NexusForever also saves every few minutes. Health is not saved: a character comes back alive.
 
 use crate::equipment::Outcome;
 use crate::game_data::GameData;
@@ -11,6 +12,7 @@ use crate::player::{PlayerState, entry_messages, packet};
 use crate::players::{Arrival, LOCAL_CHAT_RANGE, Movement};
 use crate::session::{Connection, Session, SessionError, World};
 use crate::spell::{charge_messages, player_unit};
+use crate::xp::{Gain, MAX_LEVEL, Progress, rest_xp_at_login};
 use chrono::Utc;
 use starcore_command::{Action, Context as CommandContext, Output};
 use starcore_database::rbac::permission;
@@ -25,7 +27,8 @@ use starcore_protocol::messages::combat::ClientEntitySelect;
 use starcore_protocol::messages::entity::ClientEntityCommand;
 use starcore_protocol::messages::item::{ClientItemDelete, ClientItemMove, ClientItemSplit, reason};
 use starcore_protocol::messages::player::{
-    ClientEnteredWorld, ClientLogoutRequest, ServerLogout, ServerLogoutUpdate, ServerPlayerEnteredWorld,
+    ClientEnteredWorld, ClientLogoutRequest, ClientResurrectAccept, ServerLogout, ServerLogoutUpdate,
+    ServerPlayerEnteredWorld, exp_reason,
 };
 use starcore_protocol::messages::spell::{ClientCastSpell, ClientCastSpellContinuous, ClientSpellStopCast};
 use starcore_protocol::messages::world::{CharacterSelectResult, ServerCharacterSelectFail};
@@ -101,7 +104,9 @@ where
     }
     world.load_world(world_id).await?;
     world.characters.set_online(character_id).await?;
-    let player = PlayerState::new(&world.game, &world.base_properties, details, &world.ids);
+    let (saved_rest, last_online) = (details.rest_bonus_xp, details.last_online);
+    let mut player = PlayerState::new(&world.game, &world.base_properties, details, &world.ids);
+    player.rest_bonus_xp = rest_xp_at_login(&world.game, player.level, world_id, saved_rest, last_online, Utc::now());
     let character = &player.details.character;
     let unit = player_unit(&world.game, &player.spells);
     // `CharacterSpell.InitialiseAbilityCharges`, as the spells load: before anything else.
@@ -128,7 +133,10 @@ where
     session.game = Some(InGame { guid, player, since: Instant::now(), logout: None });
     connection.send_packets(&messages.before_entities).await?;
     connection.send_packets(&own_entity).await?;
-    connection.send_packets(&messages.after_entities).await
+    connection.send_packets(&messages.after_entities).await?;
+    // `Player.OnAddToMap`: a character saved dead (by NexusForever) dies again, and leaves its ghost.
+    world.players.die_if_dead(&world.game, guid);
+    Ok(())
 }
 
 /// A packet from a client whose character is in the game.
@@ -145,6 +153,10 @@ where
 {
     let (Some(account), Some(in_game)) = (session.account.as_ref(), session.game.as_mut()) else { return Ok(()) };
     let guid = in_game.guid;
+    // Combat changes health and shields in the world.
+    if let Some(vitals) = world.players.vitals(guid) {
+        in_game.player.set_vitals(vitals);
+    }
     match packet.known_opcode() {
         Some(Opcode::ClientEnteredWorld) => {
             let (entered, _) = packet.decode::<ClientEnteredWorld>()?;
@@ -175,8 +187,9 @@ where
                     };
                     let mut output = commands.execute(context, line).await;
                     tracing::info!(account = account.id, command = %output.path, "command typed in the game");
+                    let signature = account.data.permissions.contains(&permission::SIGNATURE);
                     for action in std::mem::take(&mut output.actions) {
-                        command_action(connection, world, in_game, action, &mut output).await?;
+                        command_action(connection, world, in_game, signature, action, &mut output).await?;
                     }
                     for line in &output.lines {
                         let from = if line.error { "Error" } else { "" };
@@ -204,6 +217,10 @@ where
             let (stop, _) = packet.decode::<ClientSpellStopCast>()?;
             // The client only sends cancelled and interrupted; NexusForever cancels either way.
             world.players.cancel_cast(guid, stop.server_unique_id);
+        }
+        Some(Opcode::ClientResurrectAccept) => {
+            let (accept, _) = packet.decode::<ClientResurrectAccept>()?;
+            world.players.resurrect(&world.game, guid, accept.rez_type);
         }
         Some(Opcode::ClientEntitySelect) => {
             let (select, _) = packet.decode::<ClientEntitySelect>()?;
@@ -288,6 +305,7 @@ async fn command_action<S, A, C>(
     connection: &mut Connection<S>,
     world: &World<A, C>,
     in_game: &mut InGame,
+    signature: bool,
     action: Action,
     output: &mut Output,
 ) -> Result<(), SessionError>
@@ -309,8 +327,70 @@ where
             tracing::info!(character = in_game.player.details.character.id, item_id, quantity, "item added by command");
             deliver(connection, world, in_game, outcome).await
         }
-        Action::CharacterXp { .. } | Action::CharacterLevel { .. } => Ok(()),
+        Action::CharacterXp { amount } => {
+            if in_game.player.level >= MAX_LEVEL {
+                output.info(tr!(output.language, "character-max-level"));
+                return Ok(());
+            }
+            let gain = Gain { earned: amount, reason: exp_reason::CHEAT, signature, target: 0 };
+            let progress = in_game.player.grant_xp(&world.game, &world.ids, in_game.guid, gain);
+            tracing::info!(character = in_game.player.details.character.id, amount, "experience added by command");
+            advance(connection, world, in_game, progress).await
+        }
+        Action::CharacterLevel { level } => {
+            if level <= in_game.player.level || level > MAX_LEVEL {
+                output.info(tr!(output.language, "character-level-invalid"));
+                return Ok(());
+            }
+            let progress = in_game.player.set_level(&world.game, &world.ids, in_game.guid, level);
+            tracing::info!(character = in_game.player.details.character.id, level, "level set by command");
+            advance(connection, world, in_game, progress).await
+        }
     }
+}
+
+/// Experience for a creature the character helped kill (StarCore's own reward, see [`crate::xp::kill_xp`]).
+pub async fn kill_xp<S, A, C>(
+    connection: &mut Connection<S>,
+    session: &mut Session,
+    world: &World<A, C>,
+    xp: u32,
+    creature: u32,
+) -> Result<(), SessionError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    A: AuthStore,
+    C: CharacterStore,
+{
+    let (Some(account), Some(in_game)) = (session.account.as_ref(), session.game.as_mut()) else { return Ok(()) };
+    let signature = account.data.permissions.contains(&permission::SIGNATURE);
+    let gain = Gain { earned: xp, reason: exp_reason::KILL_CREATURE, signature, target: creature };
+    let progress = in_game.player.grant_xp(&world.game, &world.ids, in_game.guid, gain);
+    advance(connection, world, in_game, progress).await
+}
+
+/// Sends what gaining experience sends: to the client, then to those who see the player, who also get its new entity;
+/// the world learns the new spells.
+async fn advance<S, A, C>(
+    connection: &mut Connection<S>,
+    world: &World<A, C>,
+    in_game: &InGame,
+    progress: Progress,
+) -> Result<(), SessionError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    A: AuthStore,
+    C: CharacterStore,
+{
+    connection.send_packets(&progress.to_self).await?;
+    if !progress.spells.is_empty() {
+        world.players.learn_spells(&world.game, in_game.guid, &progress.spells);
+    }
+    if progress.levelled {
+        let entity = in_game.player.entity(0, world.config.realm_id);
+        world.players.update(in_game.guid, entity, progress.to_others);
+    }
+    Ok(())
 }
 
 /// Sends what an inventory operation sends: to the client, then to those who see the player, who also get its new
@@ -410,7 +490,8 @@ where
 {
     let Some((world_id, movement)) = world.players.leave(in_game.guid) else { return Ok(()) };
     let details = &in_game.player.details;
-    let mut save = logout_save(&world.game, &world.maps, details, world_id, &movement, in_game.since.elapsed()).await;
+    let mut save =
+        logout_save(&world.game, &world.maps, &in_game.player, world_id, &movement, in_game.since.elapsed()).await;
     save.items = in_game.player.inventory.changes();
     world.characters.save_logout(details.character.id, &save).await?;
     tracing::info!(
@@ -428,11 +509,12 @@ where
 async fn logout_save(
     game: &GameData,
     maps: &crate::maps::Maps,
-    details: &starcore_database::CharacterDetails,
+    player: &PlayerState,
     world_id: u16,
     movement: &Movement,
     played: Duration,
 ) -> LogoutSave {
+    let details = &player.details;
     // The zone under the character; where the map has none, the zone it had.
     let zone = maps
         .zone(game, world_id, movement.position)
@@ -451,8 +533,8 @@ async fn logout_save(
         time_played_level: details.time_played_level.saturating_add(played),
         last_online: Utc::now().naive_utc(),
         items: Default::default(),
-        level: u32::from(details.level),
-        total_xp: details.character.total_xp,
-        rest_bonus_xp: details.rest_bonus_xp,
+        level: player.level,
+        total_xp: player.total_xp,
+        rest_bonus_xp: player.rest_bonus_xp,
     }
 }
