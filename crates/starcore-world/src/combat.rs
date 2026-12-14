@@ -483,7 +483,7 @@ impl State {
     }
 
     /// `UnitEntity.GenerateRewards` and `RewardKiller`: the players on a creature's threat list that it sees share
-    /// the experience of the kill, and each gets loot (see [`crate::loot`]).
+    /// the experience of the kill and are told of it for their quests, and each gets loot (see [`crate::loot`]).
     fn reward_killers(&mut self, game: &GameData, guid: u32) {
         let killers: Vec<u32> =
             self.units.get(&guid).map(|u| u.threat.iter().map(|&(hated, _)| hated).collect()).unwrap_or_default();
@@ -493,13 +493,12 @@ impl State {
         }
         let creature_level = self.stat(guid, stat::LEVEL).unwrap_or(1);
         let rank = self.creature_rank(game, guid);
+        let creature_id = self.worlds.values().find_map(|world| world.spawn(guid)).and_then(|s| s.creature_id());
         for killer in &killers {
             let level = self.stat(*killer, stat::LEVEL).unwrap_or(1);
             let xp = crate::xp::kill_xp(game, level, creature_level, rank, killers.len());
-            if xp > 0
-                && let Some(player) = self.players.get(killer)
-            {
-                player.mail(Mail::KillXp { xp, creature: guid });
+            if let Some(player) = self.players.get(killer) {
+                player.mail(Mail::Kill { xp, creature: guid, creature_id: creature_id.unwrap_or(0) });
             }
         }
         self.drop_loot(game, guid, &killers);

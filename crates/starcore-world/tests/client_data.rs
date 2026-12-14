@@ -476,3 +476,143 @@ fn every_item_of_the_client_has_a_price_and_creatures_drop_equipment() {
         }
     }
 }
+
+/// The quest tables: every quest a level 1 character is given (the `quest add` command) and achieves (`quest
+/// achieve`); those offered (by a creature, a call or an item) are handed in, to a creature that receives them or
+/// through the communicator, with their rewards. Target groups lead to creatures, the creatures of collecting
+/// objectives leave their items, calls offer quests.
+#[test]
+#[ignore = "needs client data: set STARCORE_TEST_DATA and run with --include-ignored"]
+fn every_quest_of_the_client_is_taken_achieved_and_handed_in() {
+    use starcore_database::{CharacterDetails, StartLocation};
+    use starcore_protocol::messages::quest::quest_state;
+    use starcore_protocol::messages::world::ClientCharacterCreate;
+    use starcore_world::character_create::{Ids, build, start_locations};
+    use starcore_world::player::PlayerState;
+    use starcore_world::quest_data::objective_type;
+    use std::collections::HashSet;
+
+    let game = GameData::load(&tbl_dir()).unwrap();
+    let quests = &game.quests;
+
+    // Target groups lead to creatures.
+    let groups: HashSet<u32> = quests.creature_groups.values().flatten().copied().collect();
+    let group_kinds = [
+        objective_type::KILL_TARGET_GROUPS,
+        objective_type::ACTIVATE_TARGET_GROUP_CHECKLIST,
+        objective_type::KILL_TARGET_GROUP,
+        objective_type::TALK_TO_TARGET_GROUP,
+        objective_type::ACTIVATE_TARGET_GROUP,
+    ];
+    let group_objectives: Vec<u32> = quests
+        .entries
+        .values()
+        .flat_map(|q| &q.objectives)
+        .filter(|o| group_kinds.contains(&o.kind))
+        .map(|o| o.data)
+        .collect();
+    let resolved = group_objectives.iter().filter(|g| groups.contains(g)).count();
+    let virtual_items: usize = quests.virtual_drops.values().map(Vec::len).sum();
+    let calls = quests.communicator.iter().filter(|c| quests.entries.contains_key(&c.quest)).count();
+    eprintln!(
+        "{} quests, {} givers, {} receivers, {resolved} of {} target group objectives resolved, {} creatures leave \
+         {virtual_items} quest items, {calls} calls offer a quest",
+        quests.entries.len(),
+        quests.givers.len(),
+        quests.receivers.len(),
+        group_objectives.len(),
+        quests.virtual_drops.len(),
+    );
+    assert!(resolved * 100 / group_objectives.len() >= 90, "{resolved} of {} groups", group_objectives.len());
+    assert!(virtual_items > 100, "{virtual_items} quest items left by creatures");
+    assert!(calls > 1_000, "{calls} calls");
+
+    // A level 1 character.
+    let rows = game
+        .creation
+        .values()
+        .map(|e| StartLocation {
+            race: e.race_id as u8,
+            faction: e.faction_id as u16,
+            creation_start: e.start as u8,
+            ..Default::default()
+        })
+        .collect();
+    let starts = start_locations(rows);
+    let ids = Ids::default();
+    let mut entries: Vec<_> = game.creation.iter().filter(|(_, e)| e.start == 4).collect();
+    entries.sort_unstable_by_key(|&(&id, _)| id);
+    let (&creation_id, entry) = entries[0];
+    let request = ClientCharacterCreate {
+        character_creation_id: creation_id,
+        name: "Jean Dupont".into(),
+        path: 1,
+        ..Default::default()
+    };
+    let character = build(&game, &starts, &ids, 1, &request, entry).unwrap();
+    let details = CharacterDetails { character, active_costume_index: -1, ..Default::default() };
+    let player = PlayerState::new(&game, &[], details, &ids);
+
+    let now = chrono::Utc::now().naive_utc();
+    let mut quest_ids: Vec<u16> = quests.entries.keys().copied().collect();
+    quest_ids.sort_unstable();
+    // The quests the game offers: from a creature, a call or an item.
+    let offered: HashSet<u16> = quests
+        .givers
+        .keys()
+        .copied()
+        .chain(quests.communicator.iter().map(|c| c.quest))
+        .chain(quests.item_quests.values().copied())
+        .filter(|id| quests.entries.contains_key(id))
+        .collect();
+    let (mut handed_in, mut offered_handed_in, mut no_receiver, mut no_room) = (0, 0, 0, 0);
+    for id in quest_ids {
+        let quest = &quests.entries[&id];
+        let mut player = player.clone();
+        let taken = player.add_quest_by_command(&game, &ids, 1, id).unwrap();
+        if player.quests.state(id).is_none() {
+            // The items it gives do not fit.
+            assert!(!taken.outcome.to_self.is_empty(), "quest {id}: an error");
+            no_room += 1;
+            continue;
+        }
+        if player.quests.state(id) == Some(quest_state::ACCEPTED) {
+            player.achieve_quest(&game, id, None).unwrap();
+        }
+        assert_eq!(
+            player.quests.state(id),
+            Some(quest_state::ACHIEVED),
+            "quest {id}: {:?} {:?}",
+            quest.objectives.iter().map(|o| (o.kind, o.flags, o.count, o.data)).collect::<Vec<_>>(),
+            player.quests.quest(id).map(|q| q.progress.clone())
+        );
+        let receivers: HashSet<u32> = quests.receivers.get(&id).into_iter().flatten().copied().collect();
+        let communicator = receivers.is_empty();
+        if communicator && !quest.is_communicator_received() {
+            no_receiver += 1;
+            continue;
+        }
+        // The first reward to choose, if there is one.
+        let choice = quests.rewards.get(&id).into_iter().flatten().find(|r| r.flags != 0).map_or(0, |r| r.id as u16);
+        let request = (id, choice, communicator);
+        player.complete_quest(&game, &ids, 1, request, &receivers, false, now).unwrap();
+        match player.quests.state(id) {
+            Some(quest_state::COMPLETED) => {
+                handed_in += 1;
+                offered_handed_in += usize::from(offered.contains(&id));
+            }
+            state => {
+                assert_eq!(state, Some(quest_state::ACHIEVED), "quest {id}: no room for its rewards");
+                no_room += 1;
+            }
+        }
+    }
+    eprintln!(
+        "{handed_in} handed in ({offered_handed_in} of the {} offered), {no_receiver} with nobody to hand in to, \
+         {no_room} without room",
+        offered.len()
+    );
+    // Most quests nobody receives are offered by nobody either.
+    assert!(offered_handed_in * 100 / offered.len() >= 99, "{offered_handed_in} of {} offered", offered.len());
+    assert_eq!(no_room, 0, "a level 1 character has room for every quest's items and rewards");
+}

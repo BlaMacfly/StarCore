@@ -5,6 +5,7 @@
 use crate::customisation::Customisation;
 use crate::loot::Drops;
 use crate::names::NameFilter;
+use crate::quest_data::QuestData;
 use crate::spell_data::SpellData;
 use starcore_data::table::Column;
 use starcore_data::{DataError, GameTable};
@@ -250,6 +251,7 @@ pub struct GameData {
     pub customisation: Customisation,
     pub names: NameFilter,
     pub spells: SpellData,
+    pub quests: QuestData,
 }
 
 impl GameData {
@@ -609,6 +611,7 @@ impl GameData {
         data.customisation = Customisation::load(tbl_dir)?;
         data.names = NameFilter::load(tbl_dir)?;
         data.spells = SpellData::load(tbl_dir)?;
+        data.quests = QuestData::load(tbl_dir)?;
         data.drops = Drops::new(&data, &drop_candidates);
         Ok(data)
     }

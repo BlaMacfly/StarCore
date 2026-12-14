@@ -548,7 +548,7 @@ mod tests {
         std::iter::from_fn(|| inbox.try_recv().ok())
             .filter_map(|mail| match mail {
                 Mail::Packet(p) => Some(Opcode::from_u16(u16::from_le_bytes([p[0], p[1]])).unwrap()),
-                Mail::KillXp { .. } => None,
+                Mail::Kill { .. } => None,
             })
             .collect()
     }

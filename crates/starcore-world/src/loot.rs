@@ -18,7 +18,10 @@
 //! - The world database has no loot (its tables are empty), so NexusForever's creatures leave nothing. A creature
 //!   linked to no loot group leaves StarCore's own loot ([`Drops`]): credits by its level and rank, and from time to
 //!   time a piece of equipment of its level, average or good.
-//! - Loot that cannot be delivered yet (items of quests, account currencies) is not offered; NexusForever offers it.
+//! - Loot that cannot be delivered yet (account currencies) is not offered; NexusForever offers it.
+//! - The world database names no creature that leaves the virtual items of quests. A creature of the target group an
+//!   objective collecting a virtual item shows (`targetGroupIdRewardPane`) leaves one to each looter whose quests still
+//!   want it ([`crate::quest`]).
 //! - NexusForever tells a looter about a creature that left them nothing (an empty `ServerLootNotify`); StarCore does
 //!   not. A looter's loot goes when they leave the game.
 
@@ -344,11 +347,15 @@ impl State {
             }) else {
                 continue;
             };
-            let loot = if tables.has(creature_id) {
+            let mut loot = if tables.has(creature_id) {
                 tables.draw(creature_id, class, &mut self.rng)
             } else {
                 game.drops.draw(level, rank, &mut self.rng)
             };
+            let wanted = self.players.get(&looter).map(|p| p.virtual_wanted.as_slice()).unwrap_or_default();
+            let quest_items =
+                game.quests.virtual_drops.get(&creature_id).into_iter().flatten().filter(|v| wanted.contains(v));
+            loot.extend(quest_items.map(|&item| Loot { kind: loot_type::VIRTUAL_ITEM, static_id: item, count: 1 }));
             let drops: Vec<Drop> = loot
                 .into_iter()
                 .filter(|loot| deliverable(game, loot))
@@ -450,6 +457,7 @@ fn deliverable(game: &GameData, loot: &Loot) -> bool {
     match loot.kind {
         loot_type::CASH => game.currencies.contains_key(&loot.static_id),
         loot_type::STATIC_ITEM => game.items.contains_key(&loot.static_id),
+        loot_type::VIRTUAL_ITEM => true,
         _ => {
             tracing::debug!(kind = loot.kind, id = loot.static_id, "loot that cannot be delivered yet left out");
             false

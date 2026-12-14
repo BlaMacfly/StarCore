@@ -39,8 +39,9 @@ pub type Outbox = mpsc::UnboundedSender<Mail>;
 pub enum Mail {
     /// An inner packet to encrypt and send.
     Packet(Packet),
-    /// Experience for a creature the character helped kill, which its connection grants (`XpManager.GrantXp`).
-    KillXp { xp: u32, creature: u32 },
+    /// A creature the character helped kill (`UnitEntity.RewardKiller`): the experience its connection grants
+    /// (`XpManager.GrantXp`, none when 0), and the quest objectives of the creature (its `Creature2` id).
+    Kill { xp: u32, creature: u32, creature_id: u32 },
 }
 
 pub(crate) fn shared(message: Vec<u8>) -> Packet {
@@ -179,6 +180,8 @@ pub(crate) struct Present {
     pub control: Option<u32>,
     /// The ways it was shown to come back from death (`ResurrectionManager.resurrectionType`).
     pub rez_flags: u8,
+    /// The virtual items its quests want, which the creatures that drop them leave it (see [`crate::loot`]).
+    pub virtual_wanted: Vec<u32>,
 }
 
 impl Present {
@@ -474,6 +477,7 @@ impl Players {
             held: Some(Vec::new()),
             control: None,
             rez_flags: 0,
+            virtual_wanted: Vec::new(),
         };
         state.units.insert(guid, arrival.unit);
         let mut own: Vec<Packet> = vec![
@@ -587,6 +591,32 @@ impl Players {
     pub fn set_terrain(&self, world_id: u16, terrain: Option<Arc<MapFile>>) {
         if let Some(world) = self.state().worlds.get_mut(&world_id) {
             world.set_terrain(terrain);
+        }
+    }
+
+    /// The creature ids of the world entities a player sees (whom it may take quests from and hand them in to).
+    pub fn seen_creatures(&self, guid: u32) -> HashSet<u32> {
+        let state = self.state();
+        let Some(player) = state.players.get(&guid) else { return HashSet::new() };
+        let Some(world) = state.worlds.get(&player.world_id) else { return HashSet::new() };
+        player.seen_entities.iter().filter_map(|&entity| world.spawn(entity)?.creature_id()).collect()
+    }
+
+    /// A world entity the player sees: its creature id and quest checklist index (`GetVisible<IWorldEntity>`).
+    pub fn creature_in_sight(&self, guid: u32, unit: u32) -> Option<(u32, u8)> {
+        let state = self.state();
+        let player = state.players.get(&guid)?;
+        if !player.seen_entities.contains(&unit) {
+            return None;
+        }
+        let spawn = state.worlds.get(&player.world_id)?.spawn(unit)?;
+        Some((spawn.creature_id()?, spawn.checklist_index()))
+    }
+
+    /// The virtual items a player's quests want, for the loot of the creatures it kills.
+    pub fn set_virtual_wanted(&self, guid: u32, wanted: Vec<u32>) {
+        if let Some(player) = self.state().players.get_mut(&guid) {
+            player.virtual_wanted = wanted;
         }
     }
 
@@ -724,7 +754,7 @@ mod tests {
         std::iter::from_fn(|| inbox.try_recv().ok())
             .filter_map(|mail| match mail {
                 Mail::Packet(packet) => Some(opcode(&packet)),
-                Mail::KillXp { .. } => None,
+                Mail::Kill { .. } => None,
             })
             .collect()
     }

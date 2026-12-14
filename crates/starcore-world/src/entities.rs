@@ -87,6 +87,14 @@ impl Spawn {
         self.vendor.as_ref()
     }
 
+    /// The quest checklist index a creature model sends (that of a `SimpleEntity`; 0 for the others).
+    pub fn checklist_index(&self) -> u8 {
+        match self.entity.model {
+            EntityModel::Creature { quest_checklist_idx, .. } => quest_checklist_idx,
+            _ => 0,
+        }
+    }
+
     /// The `Creature2` row of a creature or an object.
     pub fn creature_id(&self) -> Option<u32> {
         match self.entity.model {

@@ -395,6 +395,77 @@ impl Inventory {
         in_stacks + free * max >= u64::from(count)
     }
 
+    /// Whether the inventory bag can take all these items at once, (item, count), as [`Self::create_item`] would
+    /// place them one after the other. Items the game does not know are left out, as they would not be created.
+    pub fn room_for_all(&self, game: &GameData, items: &[(u32, u32)]) -> bool {
+        let Some(bag) = self.bags.get(&location::INVENTORY) else { return items.is_empty() };
+        let mut free = u64::from(self.free_slots(location::INVENTORY));
+        let mut room_in_stacks: HashMap<u32, u64> = HashMap::new();
+        for &(item_id, count) in items {
+            let Some(entry) = game.items.get(&item_id) else { continue };
+            let mut count = u64::from(count);
+            if !game.is_stackable(item_id) {
+                if count > free {
+                    return false;
+                }
+                free -= count;
+                continue;
+            }
+            let max = u64::from(entry.max_stack_count.max(1));
+            let room = room_in_stacks.entry(item_id).or_insert_with(|| {
+                bag.items
+                    .values()
+                    .filter(|i| i.item_id == item_id)
+                    .map(|i| max.saturating_sub(i.stack_count.into()))
+                    .sum()
+            });
+            let stacked = count.min(*room);
+            *room -= stacked;
+            count -= stacked;
+            let slots = count.div_ceil(max);
+            if slots > free {
+                return false;
+            }
+            free -= slots;
+            *room += slots * max - count;
+        }
+        true
+    }
+
+    /// `Inventory.ItemDelete(itemId, count)`: takes `count` of an item from its stacks in the inventory bag, in slot
+    /// order (the items a quest gave, back when it is handed in).
+    pub fn take_items(&mut self, item_id: u32, mut count: u32, events: &mut Vec<Event>) {
+        let Some(bag) = self.bags.get_mut(&location::INVENTORY) else { return };
+        let stacks: Vec<(u32, u64, u32)> = bag
+            .items
+            .iter()
+            .filter(|(_, i)| i.item_id == item_id)
+            .map(|(&slot, i)| (slot, i.id, i.stack_count))
+            .collect();
+        for (slot, guid, stack) in stacks {
+            if count == 0 {
+                break;
+            }
+            if stack > count {
+                let left = stack - count;
+                if let Some(item) = bag.items.get_mut(&slot) {
+                    item.stack_count = left;
+                }
+                events.push(stack_message(guid, left));
+                count = 0;
+            } else {
+                bag.items.remove(&slot);
+                events.push(Event::Message(packet(&ServerItemDelete { item_guid: guid, reason: reason::LOOT })));
+                count -= stack;
+            }
+        }
+    }
+
+    /// The item at a location, if there is one.
+    pub fn item_at(&self, at: ItemLocation) -> Option<&NewItem> {
+        self.get(at).ok()
+    }
+
     /// `Inventory.GetInventorySlotsRemaining`.
     pub fn free_slots(&self, location: u16) -> u32 {
         self.bags

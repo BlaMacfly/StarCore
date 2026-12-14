@@ -2,7 +2,7 @@
 //! chat, commands, inventory, loot and vendors, logout), and leaving it, which saves where it is.
 //!
 //! StarCore saves a character when it leaves the game (logout, disconnection, server stop): position, rotation,
-//! world and zone, play time, level, experience and rested experience, items, currencies, `isOnline` and
+//! world and zone, play time, level, experience and rested experience, items, currencies, quests, `isOnline` and
 //! `lastOnline`.
 //! NexusForever also saves every few minutes. Health is not saved: a character comes back alive.
 
@@ -11,6 +11,7 @@ use crate::game_data::GameData;
 use crate::inventory::{Creation, location};
 use crate::player::{PlayerState, entry_messages, packet};
 use crate::players::{Arrival, LOCAL_CHAT_RANGE, Movement};
+use crate::questing::{self, QuestCommand};
 use crate::session::{Connection, Session, SessionError, World};
 use crate::spell::{charge_messages, player_unit};
 use crate::trade;
@@ -33,6 +34,10 @@ use starcore_protocol::messages::loot::ClientLootItem;
 use starcore_protocol::messages::player::{
     ClientEnteredWorld, ClientLogoutRequest, ClientResurrectAccept, ServerLogout, ServerLogoutUpdate,
     ServerPlayerEnteredWorld, exp_reason,
+};
+use starcore_protocol::messages::quest::{
+    ClientActivateUnit, ClientActivateUnitCast, ClientCommunicatorAction, ClientQuestAbandon, ClientQuestAccept,
+    ClientQuestComplete, ClientQuestRetry, ClientQuestSetIgnore, ClientQuestSetTracked,
 };
 use starcore_protocol::messages::spell::{ClientCastSpell, ClientCastSpellContinuous, ClientSpellStopCast};
 use starcore_protocol::messages::vendor::{
@@ -71,6 +76,8 @@ pub struct InGame {
     logout: Option<(Instant, Duration)>,
     /// The vendor it talked to last (`Player.SelectedVendorInfo`).
     pub vendor: Option<OpenVendor>,
+    /// The zone it last stood in while a quest wanted it to go somewhere.
+    pub quest_zone: Option<u32>,
 }
 
 /// A chat line of the system channel (`GlobalChatManager.SendMessage`, the command context's `SendText`).
@@ -141,7 +148,8 @@ where
         let at = messages.after_entities.len().saturating_sub(2);
         messages.after_entities.insert(at, motd);
     }
-    session.game = Some(InGame { guid, player, since: Instant::now(), logout: None, vendor: None });
+    world.players.set_virtual_wanted(guid, player.quests.virtual_items_wanted(&world.game.quests));
+    session.game = Some(InGame { guid, player, since: Instant::now(), logout: None, vendor: None, quest_zone: None });
     connection.send_packets(&messages.before_entities).await?;
     connection.send_packets(&own_entity).await?;
     connection.send_packets(&messages.after_entities).await?;
@@ -174,10 +182,52 @@ where
             // NexusForever then sends the commands of the entities that need synchronising: none so far.
             tracing::debug!(zone = entered.world_zone_id, "entered the world");
             connection.send(&ServerPlayerEnteredWorld).await?;
+            // StarCore: the communicator calls now due ring once the world is loaded.
+            let calls = in_game.player.communicator_calls(&world.game);
+            questing::send(connection, world, in_game, calls).await?;
         }
         Some(Opcode::ClientEntityCommand) => {
             let (command, _) = packet.decode::<ClientEntityCommand>()?;
             world.players.moved(guid, &command.commands.0);
+            questing::moved(connection, world, in_game).await?;
+        }
+        Some(Opcode::ClientQuestAccept) => {
+            let (request, _) = packet.decode::<ClientQuestAccept>()?;
+            questing::accept(connection, world, in_game, request).await?;
+        }
+        Some(Opcode::ClientQuestComplete) => {
+            let (request, _) = packet.decode::<ClientQuestComplete>()?;
+            let signature = account.data.permissions.contains(&permission::SIGNATURE);
+            questing::complete(connection, world, in_game, signature, request).await?;
+        }
+        Some(Opcode::ClientQuestAbandon) => {
+            let (request, _) = packet.decode::<ClientQuestAbandon>()?;
+            questing::abandon(connection, world, in_game, request).await?;
+        }
+        Some(Opcode::ClientQuestRetry) => {
+            let (request, _) = packet.decode::<ClientQuestRetry>()?;
+            questing::retry(connection, world, in_game, request).await?;
+        }
+        Some(Opcode::ClientQuestSetIgnore) => {
+            let (request, _) = packet.decode::<ClientQuestSetIgnore>()?;
+            questing::ignore(connection, world, in_game, request).await?;
+        }
+        Some(Opcode::ClientQuestSetTracked) => {
+            let (request, _) = packet.decode::<ClientQuestSetTracked>()?;
+            questing::track(in_game, request);
+        }
+        Some(Opcode::ClientCommunicatorAction) => {
+            let (action, _) = packet.decode::<ClientCommunicatorAction>()?;
+            // NexusForever has no handler for it.
+            tracing::debug!(quest = action.quest_id, engaged = action.engaged, "communicator action");
+        }
+        Some(Opcode::ClientActivateUnitCast) => {
+            let (request, _) = packet.decode::<ClientActivateUnitCast>()?;
+            questing::activate(connection, world, in_game, request.unit_id).await?;
+        }
+        Some(Opcode::ClientActivateUnit) => {
+            let (request, _) = packet.decode::<ClientActivateUnit>()?;
+            questing::activate(connection, world, in_game, request.unit_id).await?;
         }
         Some(Opcode::ClientChat) => {
             let (chat, _) = packet.decode::<ClientChat>()?;
@@ -393,22 +443,38 @@ where
             );
             deliver(connection, world, in_game, outcome).await
         }
-        Action::QuestList
-        | Action::QuestAdd { .. }
-        | Action::QuestAchieve { .. }
-        | Action::QuestAchieveObjective { .. }
-        | Action::QuestObjective { .. }
-        | Action::QuestKill { .. } => Ok(()),
+        Action::QuestList => questing::command(connection, world, in_game, QuestCommand::List, output).await,
+        Action::QuestAdd { quest_id } => {
+            questing::command(connection, world, in_game, QuestCommand::Add { quest_id }, output).await
+        }
+        Action::QuestAchieve { quest_id } => {
+            let command = QuestCommand::Achieve { quest_id, index: None };
+            questing::command(connection, world, in_game, command, output).await
+        }
+        Action::QuestAchieveObjective { quest_id, index } => {
+            let command = QuestCommand::Achieve { quest_id, index: Some(index) };
+            questing::command(connection, world, in_game, command, output).await
+        }
+        Action::QuestObjective { kind, data, progress } => {
+            let command = QuestCommand::Objective { kind, data, progress };
+            questing::command(connection, world, in_game, command, output).await
+        }
+        Action::QuestKill { creature_id, quantity } => {
+            let command = QuestCommand::Kill { creature_id, quantity };
+            questing::command(connection, world, in_game, command, output).await
+        }
     }
 }
 
-/// Experience for a creature the character helped kill (StarCore's own reward, see [`crate::xp::kill_xp`]).
-pub async fn kill_xp<S, A, C>(
+/// A creature the character helped kill: experience (StarCore's own reward, see [`crate::xp::kill_xp`]), then its
+/// quests' kill objectives.
+pub async fn killed<S, A, C>(
     connection: &mut Connection<S>,
     session: &mut Session,
     world: &World<A, C>,
     xp: u32,
     creature: u32,
+    creature_id: u32,
 ) -> Result<(), SessionError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -416,18 +482,39 @@ where
     C: CharacterStore,
 {
     let (Some(account), Some(in_game)) = (session.account.as_ref(), session.game.as_mut()) else { return Ok(()) };
-    let signature = account.data.permissions.contains(&permission::SIGNATURE);
-    let gain = Gain { earned: xp, reason: exp_reason::KILL_CREATURE, signature, target: creature };
-    let progress = in_game.player.grant_xp(&world.game, &world.ids, in_game.guid, gain);
-    advance(connection, world, in_game, progress).await
+    if xp > 0 {
+        let signature = account.data.permissions.contains(&permission::SIGNATURE);
+        let gain = Gain { earned: xp, reason: exp_reason::KILL_CREATURE, signature, target: creature };
+        let progress = in_game.player.grant_xp(&world.game, &world.ids, in_game.guid, gain);
+        advance(connection, world, in_game, progress).await?;
+    }
+    if creature_id != 0 {
+        questing::killed(connection, world, in_game, creature_id, 1).await?;
+    }
+    Ok(())
+}
+
+/// Quests under way whose time is up fail.
+pub async fn quest_timers<S, A, C>(
+    connection: &mut Connection<S>,
+    session: &mut Session,
+    world: &World<A, C>,
+) -> Result<(), SessionError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    A: AuthStore,
+    C: CharacterStore,
+{
+    let Some(in_game) = session.game.as_mut() else { return Ok(()) };
+    questing::timers(connection, world, in_game).await
 }
 
 /// Sends what gaining experience sends: to the client, then to those who see the player, who also get its new entity;
-/// the world learns the new spells.
-async fn advance<S, A, C>(
+/// the world learns the new spells. A new level may bring communicator calls.
+pub(crate) async fn advance<S, A, C>(
     connection: &mut Connection<S>,
     world: &World<A, C>,
-    in_game: &InGame,
+    in_game: &mut InGame,
     progress: Progress,
 ) -> Result<(), SessionError>
 where
@@ -442,6 +529,8 @@ where
     if progress.levelled {
         let entity = in_game.player.entity(0, world.config.realm_id);
         world.players.update(in_game.guid, entity, progress.to_others);
+        let calls = in_game.player.communicator_calls(&world.game);
+        questing::send(connection, world, in_game, calls).await?;
     }
     Ok(())
 }
@@ -546,6 +635,7 @@ where
     let mut save =
         logout_save(&world.game, &world.maps, &in_game.player, world_id, &movement, in_game.since.elapsed()).await;
     save.items = in_game.player.inventory.changes();
+    save.quests = in_game.player.quests.changes(Instant::now());
     world.characters.save_logout(details.character.id, &save).await?;
     tracing::info!(
         character = details.character.id,
@@ -554,6 +644,8 @@ where
         items_created = save.items.created.len(),
         items_changed = save.items.changed.len(),
         items_deleted = save.items.deleted.len(),
+        quests_saved = save.quests.saved.len(),
+        quests_deleted = save.quests.deleted.len(),
         "left the world"
     );
     Ok(())

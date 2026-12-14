@@ -299,12 +299,21 @@ where
     C: CharacterStore,
 {
     loop {
+        // The next time a quest under way runs out of time.
+        let deadline = session.game.as_ref().and_then(|g| g.player.quests.next_deadline());
+        let timer = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline.unwrap_or_else(Instant::now)));
         let next = tokio::select! {
             () = shutdown.cancelled() => return Ok(()),
+            () = timer, if deadline.is_some() => {
+                game::quest_timers(connection, session, world).await?;
+                continue;
+            }
             Some(mail) = inbox.recv() => {
                 match mail {
                     Mail::Packet(packet) => connection.send_packet(&packet).await?,
-                    Mail::KillXp { xp, creature } => game::kill_xp(connection, session, world, xp, creature).await?,
+                    Mail::Kill { xp, creature, creature_id } => {
+                        game::killed(connection, session, world, xp, creature, creature_id).await?
+                    }
                 }
                 continue;
             }

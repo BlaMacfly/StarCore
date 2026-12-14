@@ -18,6 +18,8 @@
 //! - [`currency`]: a character's currencies; [`prices`]: what items cost and sell for; [`loot`]: what creatures
 //!   leave; [`vendor`]: vendor lists, purchases, sales and buybacks; [`trade`]: loot and vendors as a connection
 //!   handles them;
+//! - [`quest_data`]: the quest tables; [`quest`]: a character's quests; [`questing`]: quests as a connection handles
+//!   them;
 //! - [`game`]: a character in the world: entry, movement, chat, commands, inventory, spells, logout and save;
 //! - [`session`], [`server`]: connections.
 
@@ -44,6 +46,9 @@ pub mod net_dictionary;
 pub mod player;
 pub mod players;
 pub mod prices;
+pub mod quest;
+pub mod quest_data;
+pub mod questing;
 pub mod realm_list;
 pub mod server;
 pub mod session;

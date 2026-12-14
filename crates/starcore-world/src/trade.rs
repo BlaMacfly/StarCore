@@ -3,23 +3,27 @@
 //! back. The world keeps the loot and the buyback lists ([`crate::loot`], [`crate::vendor`]); the character's
 //! inventory and currencies are its connection's.
 
+use crate::equipment::Outcome;
 use crate::game::{InGame, deliver};
 use crate::game_data::GameData;
 use crate::inventory::{Creation, location};
 use crate::loot::Loot;
 use crate::player::PlayerState;
+use crate::quest_data::objective_type;
 use crate::session::{Connection, SessionError, World};
 use crate::vendor::{OpenVendor, buyback_updated, vendor_list};
 use starcore_database::{AuthStore, CharacterStore};
 use starcore_protocol::messages::item::{ServerItemError, error, reason};
 use starcore_protocol::messages::loot::{ClientLootItem, loot_type};
+use starcore_protocol::messages::quest::ServerDialogStart;
 use starcore_protocol::messages::vendor::{
     ClientBuybackItemFromVendor, ClientEntityInteract, ClientVendorPurchase, ClientVendorSell, interaction,
 };
 use std::cell::Cell;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-/// `ClientEntityInteract`: talking to a vendor opens its list (other interactions are not handled yet).
+/// `ClientEntityInteract`: what quests ask of the entity moves on, talking to a quest giver opens its dialog, talking
+/// to a vendor opens its list (other interactions are not handled yet).
 pub(crate) async fn interact<S, A, C>(
     connection: &mut Connection<S>,
     world: &World<A, C>,
@@ -31,6 +35,13 @@ where
     A: AuthStore,
     C: CharacterStore,
 {
+    if let Some((creature_id, _)) = world.players.creature_in_sight(in_game.guid, request.unit_id) {
+        let messages = in_game.player.quest_interact(&world.game, creature_id);
+        crate::questing::send(connection, world, in_game, messages).await?;
+    }
+    if request.interaction == interaction::TALK_TO {
+        return connection.send(&ServerDialogStart { dialog_unit_id: request.unit_id, unused: false }).await;
+    }
     if request.interaction != interaction::VENDOR {
         tracing::debug!(unit = request.unit_id, interaction = request.interaction, "interaction not handled");
         return Ok(());
@@ -170,6 +181,13 @@ where
     let Some(loot) = taken.loot else { return Ok(full.get()) };
     connection.send_packets(&taken.before).await?;
     let outcome = match loot.kind {
+        loot_type::VIRTUAL_ITEM => {
+            // `LootInstanceItem.DeliverLoot`: what a quest collects goes to its objectives.
+            let messages =
+                in_game.player.quest_event(&world.game, objective_type::VIRTUAL_COLLECT, loot.static_id, loot.count);
+            crate::questing::send(connection, world, in_game, messages).await?;
+            Outcome::default()
+        }
         loot_type::CASH => {
             let currency = u8::try_from(loot.static_id).unwrap_or_default();
             in_game.player.add_currency(&world.game, currency, u64::from(loot.count), true)

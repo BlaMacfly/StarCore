@@ -679,7 +679,7 @@ mod tests {
         std::iter::from_fn(|| inbox.try_recv().ok())
             .filter_map(|mail| match mail {
                 Mail::Packet(p) => Some(Opcode::from_u16(u16::from_le_bytes([p[0], p[1]])).unwrap()),
-                Mail::KillXp { .. } => None,
+                Mail::Kill { .. } => None,
             })
             .collect()
     }
@@ -720,12 +720,15 @@ mod tests {
         assert_eq!(players.unit_status(near).unwrap(), (0, 0, false, true), "dead, out of combat");
         assert!(!players.unit_status(player).unwrap().2, "nobody left to fight");
         let mails: Vec<Mail> = std::iter::from_fn(|| inbox.try_recv().ok()).collect();
-        assert!(mails.contains(&Mail::KillXp { xp: 50, creature: near }), "the killer gains experience");
+        assert!(
+            mails.iter().any(|mail| matches!(mail, Mail::Kill { xp: 50, creature, .. } if *creature == near)),
+            "the killer gains experience"
+        );
         let opcodes: Vec<Opcode> = mails
             .iter()
             .filter_map(|mail| match mail {
                 Mail::Packet(p) => Some(Opcode::from_u16(u16::from_le_bytes([p[0], p[1]])).unwrap()),
-                Mail::KillXp { .. } => None,
+                Mail::Kill { .. } => None,
             })
             .collect();
         assert!(opcodes.contains(&Opcode::ServerEntityDeathState) && opcodes.ends_with(&[Opcode::ServerSpellGo]));

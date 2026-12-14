@@ -12,6 +12,7 @@ use crate::game_data::GameData;
 use crate::inventory::{Inventory, network_item};
 use crate::items::item_properties;
 use crate::net_dictionary::NetDictionary;
+use crate::quest::QuestLog;
 use chrono::{DateTime, Utc};
 use starcore_database::{BaseProperty, CharacterDetails};
 use starcore_protocol::ServerMessage;
@@ -26,7 +27,7 @@ use starcore_protocol::messages::player::{
     ServerCostumeItemList, ServerCostumeList, ServerDatacubeUpdateList, ServerGuildInit, ServerHousingBasics,
     ServerHousingNeighbours, ServerInstanceSettings, ServerItemAdd, ServerMailAvailable, ServerMatchingQueueStatus,
     ServerPathInitialise, ServerPetCustomisationList, ServerPhaseVisibilityWorldLocation, ServerPlayerCreate,
-    ServerPremiumRewards, ServerQuestInit, ServerResurrectionState, ServerStanceChanged, ServerTimeOfDay, ServerTitles,
+    ServerPremiumRewards, ServerResurrectionState, ServerStanceChanged, ServerTimeOfDay, ServerTitles,
 };
 use starcore_protocol::messages::vendor::{BuybackItem, ServerBuybackItems};
 use starcore_protocol::messages::world::{AccountCurrency, ItemVisual};
@@ -147,6 +148,8 @@ pub struct PlayerState {
     pub wallet: Wallet,
     /// The `property_base` rows of every player and of the class, which set the base properties at each level.
     base_rows: Vec<BaseProperty>,
+    /// `QuestManager`.
+    pub quests: QuestLog,
 }
 
 impl PlayerState {
@@ -189,6 +192,7 @@ impl PlayerState {
             .collect();
         let total_xp = details.character.total_xp;
         let wallet = Wallet::new(&details.currencies);
+        let quests = QuestLog::load(&game.quests, &details.quests, std::time::Instant::now());
         let mut player = Self {
             details,
             level,
@@ -203,6 +207,7 @@ impl PlayerState {
             rest_bonus_xp: 0,
             wallet,
             base_rows,
+            quests,
         };
         // `Inventory`'s constructor: the equipped items, by id, add their properties and looks.
         let equipped: Vec<(u32, u32)> =
@@ -621,7 +626,7 @@ pub fn entry_messages(
             ..Default::default()
         }));
     }
-    out.push(packet(&ServerQuestInit::default()));
+    out.push(packet(&player.quests.init(now.naive_utc(), std::time::Instant::now())));
     out.push(packet(&ServerAchievementInit::default()));
     let properties = account
         .reward_properties(game)
