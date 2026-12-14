@@ -273,8 +273,10 @@ impl Drops {
     /// quality, where there is none).
     fn equipment(&self, level: usize, rng: &mut crate::damage::Rng) -> Option<u32> {
         let lowest = level.saturating_sub(EQUIPMENT_LEVELS as usize).max(1);
+        // No equipment at all (game data without items): nothing to draw from.
+        let levels = self.items.get(lowest..=level).unwrap_or_default();
         let pool = |quality: usize| -> Vec<u32> {
-            self.items[lowest..=level].iter().flat_map(|qualities| qualities[quality].iter().copied()).collect()
+            levels.iter().flat_map(|qualities| qualities[quality].iter().copied()).collect()
         };
         let preferred = if rng.range(0, 3) == 0 { 1 } else { 0 };
         let pool = Some(pool(preferred)).filter(|p| !p.is_empty()).unwrap_or_else(|| pool(1 - preferred));
@@ -566,5 +568,13 @@ mod tests {
         let loot = drops.draw(3, CreatureRank { rank: 2, group: 5 }, &mut rng);
         assert_eq!(loot.len(), 2);
         assert_eq!(loot[1].static_id, 1, "level 3 has only one piece");
+    }
+
+    #[test]
+    fn no_equipment_no_drop() {
+        // Game data without items: a creature that would drop equipment leaves nothing.
+        let drops = Drops::default();
+        let loot = drops.draw(3, CreatureRank { rank: 2, group: 5 }, &mut Rng::seeded(1));
+        assert!(loot.is_empty(), "{loot:?}");
     }
 }
