@@ -22,6 +22,18 @@ pub enum Action {
     CharacterLevel { level: u32 },
     /// `currency character add`: `CurrencyManager.CurrencyAddAmount`, as loot.
     CurrencyAdd { currency: u32, amount: u32 },
+    /// `quest list`: the quests under way.
+    QuestList,
+    /// `quest add`: `QuestManager.QuestAdd`, without the checks of a quest taken in the game.
+    QuestAdd { quest_id: u32 },
+    /// `quest achieve`: every objective of a quest under way done.
+    QuestAchieve { quest_id: u32 },
+    /// `quest achieveobjective`: one objective of a quest under way done, by its place in the quest.
+    QuestAchieveObjective { quest_id: u32, index: u32 },
+    /// `quest objective`: `QuestManager.ObjectiveUpdate`, the objectives of a type and data moved on by `progress`.
+    QuestObjective { kind: u32, data: u32, progress: u32 },
+    /// `quest kill`: the kill objectives of a creature moved on, as if it had been killed `quantity` times.
+    QuestKill { creature_id: u32, quantity: u32 },
 }
 
 /// The output of one command line, in one language.

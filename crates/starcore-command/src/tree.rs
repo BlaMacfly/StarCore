@@ -49,6 +49,12 @@ pub(crate) enum CommandId {
     CharacterLevel,
     CurrencyCharacterAdd,
     CurrencyCharacterList,
+    QuestList,
+    QuestAdd,
+    QuestAchieve,
+    QuestAchieveObjective,
+    QuestObjective,
+    QuestKill,
 }
 
 #[derive(Debug)]
@@ -237,6 +243,81 @@ pub(crate) static ROOT: &[Node] = &[
                 ],
             ),
         }]),
+    },
+    Node {
+        names: &["quest"],
+        permission: permission::QUEST,
+        help: "cmd-quest",
+        player_target: true,
+        kind: Kind::Category(&[
+            Node {
+                names: &["list"],
+                permission: permission::QUEST_LIST,
+                help: "cmd-quest-list",
+                player_target: false,
+                kind: Kind::Command(CommandId::QuestList, &[]),
+            },
+            Node {
+                names: &["add"],
+                permission: permission::QUEST_ADD,
+                help: "cmd-quest-add",
+                player_target: false,
+                kind: Kind::Command(
+                    CommandId::QuestAdd,
+                    &[param("questId", "cmd-quest-add-id", ParamKind::Unsigned, false)],
+                ),
+            },
+            Node {
+                names: &["achieve"],
+                permission: permission::QUEST_ACHIEVE,
+                help: "cmd-quest-achieve",
+                player_target: false,
+                kind: Kind::Command(
+                    CommandId::QuestAchieve,
+                    &[param("questId", "cmd-quest-achieve-id", ParamKind::Unsigned, false)],
+                ),
+            },
+            Node {
+                names: &["achieveobjective"],
+                permission: permission::QUEST_ACHIEVE_OBJECTIVE,
+                help: "cmd-quest-achieveobjective",
+                player_target: false,
+                kind: Kind::Command(
+                    CommandId::QuestAchieveObjective,
+                    &[
+                        param("questId", "cmd-quest-achieveobjective-id", ParamKind::Unsigned, false),
+                        param("index", "cmd-quest-achieveobjective-index", ParamKind::Unsigned, false),
+                    ],
+                ),
+            },
+            Node {
+                names: &["objective"],
+                permission: permission::QUEST_OBJECTIVE,
+                help: "cmd-quest-objective",
+                player_target: false,
+                kind: Kind::Command(
+                    CommandId::QuestObjective,
+                    &[
+                        param("type", "cmd-quest-objective-type", ParamKind::Unsigned, false),
+                        param("data", "cmd-quest-objective-data", ParamKind::Unsigned, false),
+                        param("progress", "cmd-quest-objective-progress", ParamKind::Unsigned, true),
+                    ],
+                ),
+            },
+            Node {
+                names: &["kill"],
+                permission: permission::QUEST_KILL,
+                help: "cmd-quest-kill",
+                player_target: false,
+                kind: Kind::Command(
+                    CommandId::QuestKill,
+                    &[
+                        param("creatureId", "cmd-quest-kill-id", ParamKind::Unsigned, false),
+                        param("quantity", "cmd-quest-kill-quantity", ParamKind::Unsigned, true),
+                    ],
+                ),
+            },
+        ]),
     },
     Node {
         names: &["realm"],

@@ -160,6 +160,41 @@ impl<A: AuthStore> Commands<A> {
                 };
                 output.actions.push(Action::CurrencyAdd { currency, amount });
             }
+            CommandId::QuestList => output.actions.push(Action::QuestList),
+            CommandId::QuestAdd => {
+                let Some(Value::Unsigned(quest_id)) = values.next() else { return Err("no quest".into()) };
+                output.actions.push(Action::QuestAdd { quest_id });
+            }
+            CommandId::QuestAchieve => {
+                let Some(Value::Unsigned(quest_id)) = values.next() else { return Err("no quest".into()) };
+                output.actions.push(Action::QuestAchieve { quest_id });
+            }
+            CommandId::QuestAchieveObjective => {
+                let (Some(Value::Unsigned(quest_id)), Some(Value::Unsigned(index))) = (values.next(), values.next())
+                else {
+                    return Err("no quest or index".into());
+                };
+                output.actions.push(Action::QuestAchieveObjective { quest_id, index });
+            }
+            CommandId::QuestObjective => {
+                let (Some(Value::Unsigned(kind)), Some(Value::Unsigned(data))) = (values.next(), values.next()) else {
+                    return Err("no type or data".into());
+                };
+                // NexusForever's default: one.
+                let progress = match values.next() {
+                    Some(Value::Unsigned(progress)) => progress,
+                    _ => 1,
+                };
+                output.actions.push(Action::QuestObjective { kind, data, progress });
+            }
+            CommandId::QuestKill => {
+                let Some(Value::Unsigned(creature_id)) = values.next() else { return Err("no creature".into()) };
+                let quantity = match values.next() {
+                    Some(Value::Unsigned(quantity)) => quantity,
+                    _ => 1,
+                };
+                output.actions.push(Action::QuestKill { creature_id, quantity });
+            }
             CommandId::CurrencyCharacterList => {
                 for (id, name) in self.currencies.iter() {
                     output.info(tr!(language, "currency-entry", id = id.to_string(), name = name.as_str()));
@@ -274,6 +309,7 @@ mod tests {
                 "Category: currency - A collection of commands to modify account and character currency.",
                 "Category: help, h, ? - Display help information for supplied category or command.",
                 "Category: item - A collection of commands to manage items for a character.",
+                "Category: quest - A collection of commands to manage quests for a character.",
                 "Category: realm - A collection of commands to manage the realm.",
             ]
         );
@@ -452,6 +488,47 @@ mod tests {
             )
             .await;
         assert_eq!(french.lines[1].text, "ID 15 : War Coin");
+    }
+
+    #[tokio::test]
+    async fn quest_commands_go_to_the_player_who_typed_them() {
+        let (commands, _) = commands();
+        let all = all();
+        let in_game = |line: &'static str| {
+            let commands = commands.clone();
+            let all = all.clone();
+            async move {
+                commands.execute(Context { permissions: &all, language: Language::English, player: true }, line).await
+            }
+        };
+        let cases = [
+            ("quest list", Action::QuestList),
+            ("quest add 5123", Action::QuestAdd { quest_id: 5123 }),
+            ("quest achieve 5123", Action::QuestAchieve { quest_id: 5123 }),
+            ("quest achieveobjective 5123 2", Action::QuestAchieveObjective { quest_id: 5123, index: 2 }),
+            ("quest objective 2 1234", Action::QuestObjective { kind: 2, data: 1234, progress: 1 }),
+            ("quest objective 17 99 3", Action::QuestObjective { kind: 17, data: 99, progress: 3 }),
+            ("quest kill 1234", Action::QuestKill { creature_id: 1234, quantity: 1 }),
+            ("quest kill 1234 5", Action::QuestKill { creature_id: 1234, quantity: 5 }),
+        ];
+        for (line, action) in cases {
+            assert_eq!(in_game(line).await.actions, [action], "{line}");
+        }
+        for line in ["quest add", "quest achieveobjective 5123", "quest objective 2", "quest kill many"] {
+            let output = in_game(line).await;
+            assert!(output.actions.is_empty(), "{line}");
+            assert_eq!(output.lines[0].text, INVALID[2..], "{line}");
+        }
+        assert_eq!(lines(&commands, &all, "quest list").await, ["! Invalid target for this command!"]);
+        let only_list: BTreeSet<u32> = [permission::QUEST, permission::QUEST_LIST].into();
+        assert_eq!(
+            lines(&commands, &only_list, "quest").await,
+            [
+                "Showing help for: quest",
+                "quest - A collection of commands to manage quests for a character.",
+                "Command: list - List all active quests.",
+            ]
+        );
     }
 
     #[tokio::test]

@@ -393,6 +393,12 @@ where
             );
             deliver(connection, world, in_game, outcome).await
         }
+        Action::QuestList
+        | Action::QuestAdd { .. }
+        | Action::QuestAchieve { .. }
+        | Action::QuestAchieveObjective { .. }
+        | Action::QuestObjective { .. }
+        | Action::QuestKill { .. } => Ok(()),
     }
 }
 
