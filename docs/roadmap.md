@@ -543,8 +543,39 @@ second); removing and setting a note by name work (NexusForever has no handler f
 (NexusForever: "invalid display name"); the friendship database's character row is refreshed at each login and its
 zone written at logout.
 
-Not yet: groups, guilds and the like (their channels answer that the character is not in one), mail, other realms
-(whispers, channels and friends stay within this realm), the auto-response message.
+Status (2026-12-14), step 3 done — groups:
+
+- `starcore-protocol`: the group messages (invites and requests to join by name, their answers and results, referrals
+  to the leader, joining and leaving, kicks, promotion, member flags and roles, group flags and size, loot rules, ready
+  checks, markers, the members' vitals, positions and zones, `ServerEntityGroupAssociation`), checked against
+  NexusForever (new reference vectors).
+- `starcore-database`: `GroupStore` on NexusForever's group database (`nexus_forever_group`: `character` and its
+  stats and properties, `group`, `group_member`, `group_marker`); `[database.group]` in `starcore.toml`, by default on
+  the character database's server; `starcore check` reports it.
+- `starcore-world`: NexusForever's group server folded in (`groups`, with `grouping` between it and the world).
+  Invites (by the leader, or referred to it by a member who may not invite), requests to join, 30 seconds to answer;
+  groups of 5, raids of 20; leaving, disbanding, kicks, promotion (and a new leader when the leader leaves), member
+  roles and rights, ready checks, markers, loot rules; the members' vitals every 2 seconds and positions every 5, their
+  zone as they move, disconnected members kept and given their group back at their return; each member's entity names
+  its group. The group's chat channel (party, instance), with chat bubbles, kept in the chat database as NexusForever
+  does. In memory, read at startup, written behind in order by one task.
+- Tests: invites, refusals and expiry, requests and referrals, leaders, kicks, flags, roles, ready checks, markers,
+  loot rules, departures and returns, vitals and positions, the database's rows and a restart (unit); the group's chat
+  channel (unit); over TCP, two players group, speak in the party channel, share a kill, hand the lead over, disband,
+  group again, and the second leaves the game and finds its group again; the group database on MariaDB.
+
+Deliberate differences: the members of a group that see a creature die share the experience, quest credit and loot of
+those who fought it (NexusForever shares nothing; loot rules are kept and shown, without rolls); only characters in the
+game can be invited or asked; "ignore stranger invites" makes the invitee decline invites from characters who are
+neither friends nor of an account friend; a character may not ask to join a group of the other faction; groups of one
+left without a member are disbanded, also at startup; the leader is told the disband result; a raid assistant may
+change the other members' flags (NexusForever checks the flag on the member changed); the open world flag stays; every
+member is marked disconnected at startup; groups of matches are left untouched. Also fixed: the realm and custom
+channels are announced at login and their lines carry the channel's id, as the client's `ChatChannel` table says; lines
+of channels with chat bubbles carry the speaker's unit for those who see it.
+
+Not yet: guilds and the like (their channels answer that the character is not in one), mail, other realms (whispers,
+channels, friends and groups stay within this realm), the auto-response message, loot rolls, matches and instances.
 
 ### Phase 6 — Content
 
