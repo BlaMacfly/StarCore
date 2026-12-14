@@ -1,6 +1,6 @@
 //! The whole login down to the character screen, over TCP on ephemeral ports: STS, Auth, then the world server;
 //! then character creation and deletion, two players meeting in the game, the creatures of the world database, a
-//! player's items, and a fight.
+//! player's items, a fight, creatures fighting back, death and resurrection, experience and levels.
 
 use starcore_auth::AuthConfig;
 use starcore_command::{Commands, Shutdown};
@@ -14,18 +14,22 @@ use starcore_protocol::Opcode;
 use starcore_protocol::message::{Packet, ServerMessageRead};
 use starcore_protocol::messages::auth::ServerRealmInfo;
 use starcore_protocol::messages::chat::{Channel, ClientChat, ServerChat, ServerChatAccept, ServerChatResult};
-use starcore_protocol::messages::combat::{ClientEntitySelect, ServerEntityDeathState, ServerUnitEnteredCombat};
+use starcore_protocol::messages::combat::{
+    ClientEntitySelect, ServerEntityAggroSwitch, ServerEntityDeathState, ServerPlayerHealthUpdate,
+    ServerUnitEnteredCombat,
+};
 use starcore_protocol::messages::entity::{
     ClientCommands, ClientEntityCommand, EntityCommand, EntityModel, PackedVector3, ServerEntityCommand,
-    ServerEntityCreate, ServerEntityDestroy, ServerEntityPropertiesUpdate, ServerEntityVisualUpdate,
-    ServerSetUnitPathType, entity_type,
+    ServerEntityCreate, ServerEntityDestroy, ServerEntityPropertiesUpdate, ServerEntityStatUpdateInteger,
+    ServerEntityVisualUpdate, ServerMovementControl, ServerSetUnitPathType, entity_type,
 };
 use starcore_protocol::messages::item::{
     ClientItemDelete, ClientItemMove, ClientItemSplit, ServerItemDelete, ServerItemStackCountUpdate, ServerItemSwap,
 };
 use starcore_protocol::messages::player::{
-    ClientEnteredWorld, ClientLogoutConfirm, ClientLogoutRequest, ItemLocation, ServerChangeWorld, ServerItemAdd,
-    ServerLogout, ServerLogoutUpdate, ServerPlayerCreate, ServerPlayerEnteredWorld,
+    ClientEnteredWorld, ClientLogoutConfirm, ClientLogoutRequest, ClientResurrectAccept, ItemLocation,
+    ServerChangeWorld, ServerExperienceGained, ServerItemAdd, ServerLogout, ServerLogoutUpdate, ServerPlayerCreate,
+    ServerPlayerEnteredWorld, ServerResurrectionShow, exp_reason, resurrection_type,
 };
 use starcore_protocol::messages::spell::{ClientCastSpell, ServerSpellGo, ServerSpellStart};
 use starcore_protocol::messages::world::{
@@ -38,7 +42,7 @@ use starcore_world::game::channel;
 use starcore_world::game_data::{CreationEntry, CreatureEntry, GameFormula, ItemEntry, SlotModifiers, UnitProperty};
 use starcore_world::names::NameFilter;
 use starcore_world::session::World;
-use starcore_world::spell_data::{SpellEffect, SpellEntry, TelegraphDamage, effect_type};
+use starcore_world::spell_data::{Factions, SpellEffect, SpellEntry, TelegraphDamage, effect_type};
 use starcore_world::telegraph::shape;
 use starcore_world::{GameData, WorldConfig};
 use std::collections::HashMap;
@@ -220,6 +224,8 @@ fn game_data() -> GameData {
         names: NameFilter::new(&[("darn".into(), 0)]),
         world_assets: HashMap::from([(3460, "Map\\NewPlayerExperience".into())]),
         creatures: HashMap::from([(900, CreatureEntry::default())]),
+        // `BaseHealth`: a character without health would die as it enters.
+        unit_properties: HashMap::from([(7, UnitProperty { default_value: 200.0, ..Default::default() })]),
         ..Default::default()
     }
 }
@@ -695,7 +701,9 @@ async fn items_are_created_worn_split_destroyed_and_saved() {
         assert_eq!(looks.unit_id, first_guid);
         assert_eq!(looks.item_visuals.iter().map(|v| (v.slot, v.display_id)).collect::<Vec<_>>(), [(1, 322), (20, 77)]);
         let properties: ServerEntityPropertiesUpdate = client.expect().await.unwrap();
-        assert_eq!((properties.properties[0].property, properties.properties[0].value), (7, 50.0));
+        assert_eq!((properties.properties[0].property, properties.properties[0].value), (7, 250.0), "50 more");
+        // Health comes back up to the new maximum from now on.
+        client.skip(&[Opcode::ServerPlayerHealthUpdate, Opcode::ServerEntityHealthUpdate]);
     }
 
     // 5 potions split off the full stack, and the other stack of 5 destroyed.
@@ -829,4 +837,192 @@ async fn a_player_fights_a_creature_until_it_dies() {
         .collect();
     let out_of_combat = |unit_id| ServerUnitEnteredCombat { unit_id, in_combat: false };
     assert_eq!(left, [out_of_combat(creature), out_of_combat(player)], "nobody left to fight");
+}
+
+/// [`fight_game_data`], with the creatures' auto attack hitting their target for `damage`, creatures of faction 281
+/// hostile to the players' 167, and three levels.
+fn creature_fight_game_data(damage: u32) -> GameData {
+    let mut game = fight_game_data();
+    game.spells.spells.insert(5649, SpellEntry { id: 5649, base: 4947, tier: 1, ..Default::default() });
+    game.spells.effects.insert(
+        5649,
+        vec![SpellEffect {
+            id: 9000,
+            target_flags: 2,
+            effect_type: effect_type::DAMAGE,
+            damage_type: 1,
+            data_bits: [1.0f32.to_bits(), damage, 0, 0],
+            ..Default::default()
+        }],
+    );
+    game.spells.factions = Factions::new([(281, 0), (167, 0)].into(), &[(281, 167, 0)], &[281, 167]);
+    game.xp_per_level = vec![(1, 0), (2, 100), (3, 300)];
+    game.base_quest_xp = HashMap::from([(1, 400)]);
+    game.level_differentials = (-4..=4).map(|d| (d, 1.0)).collect();
+    game
+}
+
+fn creature_at(position: [f32; 3], faction: u16) -> WorldEntity {
+    WorldEntity {
+        id: 20,
+        entity_type: entity_type::NON_PLAYER,
+        creature: 900,
+        world: 3460,
+        position,
+        faction1: faction,
+        faction2: faction,
+        stats: vec![(10, 1.0)],
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn hostile_creatures_kill_players_who_wake_up() {
+    let servers = Servers::start_with(creature_fight_game_data(100_000)).await;
+    let start = [29.1, -853.8, -560.1];
+    servers.world_entities.add_entity(creature_at([start[0] + 8.0, start[1], start[2]], 281));
+    let mut client = servers.world_client().await;
+    assert_eq!(client.create_character(&create(1, "Étoile Filante")).await.unwrap().character_id, 1);
+    let entry = client.enter_world(1).await.unwrap();
+    let seen: Vec<u32> = entry
+        .iter()
+        .filter(|p| p.opcode == Opcode::ServerEntityCreate as u16)
+        .map(|p| p.decode_server::<ServerEntityCreate>().unwrap().guid)
+        .collect();
+    let (player, creature) = (seen[0], seen[1]);
+    client.send(&ClientEnteredWorld { world_zone_id: 0 }).await.unwrap();
+
+    // Eight metres away, the creature attacks: it runs to the player and kills it at the first hit.
+    let packets = client.receive_until(Opcode::ServerResurrectionShow).await.unwrap();
+    let aggro: ServerEntityAggroSwitch = find(&packets);
+    assert_eq!((aggro.unit_id, aggro.target_id), (creature, player));
+    let run: ServerEntityCommand = find(&packets);
+    assert!(run.server_controlled && run.guid == creature);
+    assert!(matches!(run.commands[1], EntityCommand::SetPositionPath(_)), "{:?}", run.commands);
+    let attack: ServerSpellStart = find(&packets);
+    assert_eq!((attack.spell4_id, attack.caster_id), (5649, creature));
+    let death: ServerEntityDeathState = find(&packets);
+    assert_eq!((death.unit_id, death.dead), (player, true));
+    let ghost = packets
+        .iter()
+        .filter(|p| p.opcode == Opcode::ServerEntityCreate as u16)
+        .map(|p| p.decode_server::<ServerEntityCreate>().unwrap())
+        .find(|e| matches!(e.model, EntityModel::Ghost(_)))
+        .expect("the ghost");
+    let EntityModel::Ghost(model) = &ghost.model else { unreachable!() };
+    assert_eq!(model.name, "Étoile Filante");
+    let control: ServerMovementControl = find(&packets);
+    assert_eq!(control.unit_id, ghost.guid, "the client moves the ghost");
+    let show: ServerResurrectionShow = find(&packets);
+    assert_eq!((show.ghost_id, show.dead, show.show_rez_flags), (ghost.guid, true, 65));
+
+    // The ghost walks; then the player wakes up where it fell, with half its health.
+    let walk = ClientEntityCommand {
+        time: 2000,
+        commands: ClientCommands(vec![EntityCommand::SetPosition {
+            position: [start[0] - 5.0, start[1], start[2]],
+            blend: true,
+        }]),
+    };
+    client.send(&walk).await.unwrap();
+    client
+        .send(&ClientResurrectAccept {
+            unit_id: player,
+            unknown1: 0,
+            rez_type: u32::from(resurrection_type::WAKE_HERE),
+        })
+        .await
+        .unwrap();
+    let packets = client.receive_until(Opcode::ServerMovementControl).await.unwrap();
+    // The last health it was told of, as it died, was 0.
+    let health: ServerPlayerHealthUpdate = packets
+        .iter()
+        .rev()
+        .find(|p| p.opcode == Opcode::ServerPlayerHealthUpdate as u16)
+        .unwrap()
+        .decode_server()
+        .unwrap();
+    assert_eq!((health.unit_id, health.health), (player, 500));
+    let alive: ServerEntityDeathState = find(&packets);
+    assert_eq!((alive.unit_id, alive.dead, alive.rez_health), (player, false, 500));
+    let gone: ServerEntityDestroy = find(&packets);
+    assert_eq!(gone.guid, ghost.guid);
+    let control: ServerMovementControl = find(&packets);
+    assert_eq!(control.unit_id, player, "the client moves the body again");
+}
+
+#[tokio::test]
+async fn kills_give_experience_and_levels() {
+    let servers = Servers::start_with(creature_fight_game_data(1)).await;
+    servers.store.add_account_role(servers.account_id, role::ADMINISTRATOR);
+    let start = [29.1, -853.8, -560.1];
+    // A creature of no faction: it fights back but does not attack first.
+    servers.world_entities.add_entity(creature_at([start[0] + 4.0, start[1], start[2]], 171));
+    let mut client = servers.world_client().await;
+    assert_eq!(client.create_character(&create(1, "Étoile Filante")).await.unwrap().character_id, 1);
+    let entry = client.enter_world(1).await.unwrap();
+    let seen: Vec<u32> = entry
+        .iter()
+        .filter(|p| p.opcode == Opcode::ServerEntityCreate as u16)
+        .map(|p| p.decode_server::<ServerEntityCreate>().unwrap().guid)
+        .collect();
+    let (player, creature) = (seen[0], seen[1]);
+    client.send(&ClientEnteredWorld { world_zone_id: 0 }).await.unwrap();
+    client.expect::<ServerPlayerEnteredWorld>().await.unwrap();
+
+    // Three hits kill it: 400 quest experience at its level, half of it for a kill, a quarter more for the
+    // administrator's signature account: level 2.
+    let cast = ClientCastSpell {
+        client_spell_cast_unique_id: 1,
+        bag_index: 0,
+        target_unit_id: creature,
+        button_pressed: true,
+    };
+    let mut packets = Vec::new();
+    for id in 1..=3 {
+        client.send(&ClientCastSpell { client_spell_cast_unique_id: id, ..cast }).await.unwrap();
+        packets.extend(client.receive_until(Opcode::ServerSpellGo).await.unwrap());
+    }
+    // The reward comes as the creature dies, before it forgets who fought it.
+    let death: ServerEntityDeathState = find(&packets);
+    assert_eq!((death.unit_id, death.dead), (creature, true));
+    let after_death =
+        opcodes(&packets).into_iter().skip_while(|&o| o != Opcode::ServerEntityDeathState).collect::<Vec<_>>();
+    assert_eq!(
+        after_death[..5],
+        [
+            Opcode::ServerEntityDeathState,
+            Opcode::ServerExperienceGained,
+            Opcode::ServerEntityStatUpdateInteger,
+            Opcode::ServerEntityPropertiesUpdate,
+            Opcode::ServerEntityThreatUpdate,
+        ]
+    );
+    let gained: ServerExperienceGained = find(&packets);
+    assert_eq!(
+        (gained.total_xp_gained, gained.signature_xp_amount, gained.rest_xp_amount, gained.reason, gained.unit_target),
+        (250, 50, 0, exp_reason::KILL_CREATURE, creature)
+    );
+    let level = packets
+        .iter()
+        .filter(|p| p.opcode == Opcode::ServerEntityStatUpdateInteger as u16)
+        .map(|p| p.decode_server::<ServerEntityStatUpdateInteger>().unwrap())
+        .find(|s| s.stat == 10)
+        .expect("the level");
+    assert_eq!((level.unit_id, level.value), (player, 2));
+
+    // `!character xp`: 150 more, and its signature bonus, level 3; `!character level` refuses to go down.
+    client.send(&say("!character xp 150", 1)).await.unwrap();
+    let packets = client.receive_until(Opcode::ServerEntityPropertiesUpdate).await.unwrap();
+    let gained: ServerExperienceGained = find(&packets);
+    assert_eq!((gained.total_xp_gained, gained.reason), (187, exp_reason::CHEAT));
+    client.send(&say("!character level 2", 2)).await.unwrap();
+    let refused = client.receive_until(Opcode::ServerChat).await.unwrap();
+    let refused: ServerChat = find(&refused);
+    assert_eq!(refused.text, "Level must be greater than your current level and less than max level.");
+
+    // Saved on leaving.
+    drop(client);
+    let save = saved(&servers.characters, 1).await;
+    assert_eq!((save.level, save.total_xp, save.rest_bonus_xp), (3, 437, 0));
 }

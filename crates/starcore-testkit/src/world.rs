@@ -25,6 +25,8 @@ pub struct WorldClient {
     framed: Framed<TcpStream, FrameCodec>,
     crypt: PacketCrypt,
     hello: ServerHello,
+    /// Opcodes the client reads past, such as regeneration's health updates, which come on the world's clock.
+    skipped: Vec<u16>,
 }
 
 impl WorldClient {
@@ -36,6 +38,7 @@ impl WorldClient {
             framed: Framed::new(stream, FrameCodec::default()),
             crypt: PacketCrypt::for_build(CLIENT_BUILD, AUTH_MESSAGE),
             hello: ServerHello::default(),
+            skipped: Vec::new(),
         };
         client.hello = client.expect().await?;
         Ok(client)
@@ -43,6 +46,11 @@ impl WorldClient {
 
     pub fn server_hello(&self) -> &ServerHello {
         &self.hello
+    }
+
+    /// From now on, reads past the messages with these opcodes.
+    pub fn skip(&mut self, opcodes: &[Opcode]) {
+        self.skipped.extend(opcodes.iter().map(|&o| o as u16));
     }
 
     /// Presents the session key; from then on both sides encrypt with a key derived from it.
@@ -157,13 +165,18 @@ impl WorldClient {
         }
     }
 
-    /// The next packet the server sends.
+    /// The next packet the server sends, but those [`Self::skip`] names.
     pub async fn next_packet(&mut self) -> Result<Packet, ClientError> {
-        let frame = tokio::time::timeout(REPLY_TIMEOUT, self.framed.next())
-            .await
-            .map_err(|_| ClientError::Timeout)?
-            .ok_or(ClientError::Closed)?
-            .map_err(ClientError::protocol)?;
-        unwrap_server_frame(&frame, &self.crypt).map_err(ClientError::protocol)
+        loop {
+            let frame = tokio::time::timeout(REPLY_TIMEOUT, self.framed.next())
+                .await
+                .map_err(|_| ClientError::Timeout)?
+                .ok_or(ClientError::Closed)?
+                .map_err(ClientError::protocol)?;
+            let packet = unwrap_server_frame(&frame, &self.crypt).map_err(ClientError::protocol)?;
+            if !self.skipped.contains(&packet.opcode) {
+                return Ok(packet);
+            }
+        }
     }
 }
