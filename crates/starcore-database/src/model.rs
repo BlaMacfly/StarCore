@@ -512,3 +512,164 @@ pub enum ChatWrite {
         password: Option<String>,
     },
 }
+
+/// A character as the friendship database keys it (`characterId`, `realmId`): the same pair as the chat database's.
+pub type FriendCharacter = ChatCharacter;
+
+/// An `account` row of the friendship database (`nexus_forever_friendship`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FriendAccountRow {
+    pub account_id: u32,
+    pub email: Option<String>,
+    /// The display name its account friends see (else the email).
+    pub nickname: Option<String>,
+    /// The public note its account friends see.
+    pub status: Option<String>,
+    /// `AccountPresenceState`.
+    pub presence: u8,
+    /// Refuses account friend requests.
+    pub block_requests: bool,
+    pub invites_suspended: bool,
+    /// The character in the game, if any.
+    pub active_character: Option<FriendCharacter>,
+    /// UTC; none while online.
+    pub last_online: Option<NaiveDateTime>,
+}
+
+/// A `character` row of the friendship database, with its `Level` stat (`character_stat`, stat 10).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FriendCharacterRow {
+    pub character: FriendCharacter,
+    pub realm_name: Option<String>,
+    pub name: Option<String>,
+    pub account_id: u32,
+    pub race: u8,
+    pub class: u8,
+    pub path: u8,
+    pub faction: u32,
+    pub world_zone_id: u16,
+    pub world_id: u32,
+    /// UTC; none while online.
+    pub last_online: Option<NaiveDateTime>,
+    pub level: Option<f32>,
+}
+
+/// A `friendship` row: `inviter` has `friend` as a friend, rival or ignored character.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FriendshipRow {
+    pub id: u64,
+    pub inviter: FriendCharacter,
+    pub friend: FriendCharacter,
+    pub note: Option<String>,
+    /// `FriendshipType`.
+    pub friendship_type: i32,
+}
+
+/// A `friendship_invite` row: `inviter` asked `invitee` to be friends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FriendInviteRow {
+    pub id: u64,
+    pub invitee: FriendCharacter,
+    pub inviter: FriendCharacter,
+    pub seen: bool,
+    pub note: Option<String>,
+    /// UTC.
+    pub expiration: NaiveDateTime,
+}
+
+/// A `friendship_account` row: one direction of an account friendship (NexusForever stores both).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountFriendshipRow {
+    pub id: u64,
+    pub inviter: u32,
+    pub invitee: u32,
+    /// The inviter's private note on the invitee.
+    pub note: Option<String>,
+}
+
+/// A `friendship_account_invite` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountInviteRow {
+    pub id: u64,
+    pub invitee: u32,
+    pub inviter: u32,
+    pub seen: bool,
+    pub note: Option<String>,
+    /// UTC.
+    pub expiration: NaiveDateTime,
+}
+
+/// Everything the friendship database holds, by id.
+///
+/// NexusForever also links each friendship and invite to its characters or accounts (`character_friend`,
+/// `character_friend_inverse`, `character_friend_invite`, `character_friend_invite_pending` and the `account_` ones);
+/// these links always follow the rows' own columns, so StarCore reads the rows and writes the links with them.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FriendRows {
+    pub accounts: Vec<FriendAccountRow>,
+    pub characters: Vec<FriendCharacterRow>,
+    pub friendships: Vec<FriendshipRow>,
+    pub invites: Vec<FriendInviteRow>,
+    pub account_friendships: Vec<AccountFriendshipRow>,
+    pub account_invites: Vec<AccountInviteRow>,
+}
+
+/// A change to the friendship database, written in the order the world makes them.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FriendWrite {
+    /// Inserts or updates an account.
+    Account(FriendAccountRow),
+    /// Inserts or updates a character (its account must exist) and its level.
+    Character(FriendCharacterRow),
+    /// A friendship and its links (both characters must exist).
+    AddFriendship(FriendshipRow),
+    SetFriendship {
+        id: u64,
+        note: Option<String>,
+        friendship_type: i32,
+    },
+    RemoveFriendship {
+        id: u64,
+    },
+    AddInvite(FriendInviteRow),
+    SeenInvite {
+        id: u64,
+    },
+    RemoveInvite {
+        id: u64,
+    },
+    AddAccountFriendship(AccountFriendshipRow),
+    SetAccountFriendshipNote {
+        id: u64,
+        note: Option<String>,
+    },
+    RemoveAccountFriendship {
+        id: u64,
+    },
+    AddAccountInvite(AccountInviteRow),
+    SeenAccountInvite {
+        id: u64,
+    },
+    RemoveAccountInvite {
+        id: u64,
+    },
+}
+
+/// A character of the character database, as the social systems see it (`CharacterStore::character_card`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CharacterCard {
+    pub id: u64,
+    pub account_id: u32,
+    pub name: String,
+    pub race: u8,
+    pub class: u8,
+    pub sex: u8,
+    pub path: u8,
+    pub faction_id: u16,
+    /// The `Level` stat when present, else `character.level`.
+    pub level: u8,
+    pub world_id: u16,
+    pub world_zone_id: u16,
+    /// UTC.
+    pub last_online: Option<NaiveDateTime>,
+}

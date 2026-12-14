@@ -7,8 +7,8 @@
 //! The login servers depend on the [`AuthStore`] trait rather than on MariaDB directly, so that they can be tested
 //! against [`MemoryAuthStore`]. [`AuthDatabase`] is the MariaDB implementation. The world server likewise uses
 //! [`CharacterStore`] ([`CharacterDatabase`] or [`MemoryCharacterStore`]) and [`WorldStore`] ([`WorldDatabase`] or
-//! [`MemoryWorldStore`]), which it only reads, and [`ChatStore`] ([`ChatDatabase`] or [`MemoryChatStore`]) for its chat
-//! channels.
+//! [`MemoryWorldStore`]), which it only reads, [`ChatStore`] ([`ChatDatabase`] or [`MemoryChatStore`]) for its chat
+//! channels and [`FriendStore`] ([`FriendDatabase`] or [`MemoryFriendStore`]) for its friends.
 
 mod config;
 mod memory;
@@ -18,14 +18,18 @@ pub mod rbac;
 pub mod schema;
 
 pub use config::DatabaseConfig;
-pub use memory::{MemoryAuthStore, MemoryCharacterStore, MemoryChatCharacter, MemoryChatStore, MemoryWorldStore};
-pub use model::{
-    Account, AccountData, AccountSummary, ActionShortcut, BaseProperty, CharacterDetails, CharacterPosition,
-    CharacterQuest, CharacterSummary, ChatChannelRow, ChatCharacter, ChatMemberRow, ChatWrite, DeletionBlockers,
-    EquippedItem, ExtraCost, ItemChanges, LogoutSave, LootGroup, LootItem, LootTables, NewCharacter, NewItem,
-    QuestChanges, Realm, RealmMessageRow, StartLocation, Suspension, Vendor, VendorCategory, VendorItem, WorldEntity,
+pub use memory::{
+    MemoryAuthStore, MemoryCharacterStore, MemoryChatCharacter, MemoryChatStore, MemoryFriendStore, MemoryWorldStore,
 };
-pub use mysql::{AuthDatabase, CharacterDatabase, ChatDatabase, WorldDatabase};
+pub use model::{
+    Account, AccountData, AccountFriendshipRow, AccountInviteRow, AccountSummary, ActionShortcut, BaseProperty,
+    CharacterCard, CharacterDetails, CharacterPosition, CharacterQuest, CharacterSummary, ChatChannelRow,
+    ChatCharacter, ChatMemberRow, ChatWrite, DeletionBlockers, EquippedItem, ExtraCost, FriendAccountRow,
+    FriendCharacter, FriendCharacterRow, FriendInviteRow, FriendRows, FriendWrite, FriendshipRow, ItemChanges,
+    LogoutSave, LootGroup, LootItem, LootTables, NewCharacter, NewItem, QuestChanges, Realm, RealmMessageRow,
+    StartLocation, Suspension, Vendor, VendorCategory, VendorItem, WorldEntity,
+};
+pub use mysql::{AuthDatabase, CharacterDatabase, ChatDatabase, FriendDatabase, WorldDatabase};
 
 use chrono::NaiveDateTime;
 use std::collections::BTreeSet;
@@ -137,6 +141,13 @@ pub trait CharacterStore: Clone + Send + Sync + 'static {
     /// Whether a character has this name, compared like the database does (deleted characters have none).
     fn name_exists(&self, name: &str) -> impl Future<Output = Result<bool, DbError>> + Send;
 
+    /// A character that is not deleted, by id (any account).
+    fn character_card(&self, character_id: u64) -> impl Future<Output = Result<Option<CharacterCard>, DbError>> + Send;
+
+    /// A character that is not deleted, by name, in any case (any account).
+    fn character_card_by_name(&self, name: &str)
+    -> impl Future<Output = Result<Option<CharacterCard>, DbError>> + Send;
+
     /// Writes a new character and all its rows, or nothing.
     fn create_character(&self, character: &NewCharacter) -> impl Future<Output = Result<(), DbError>> + Send;
 
@@ -188,4 +199,14 @@ pub trait ChatStore: Clone + Send + Sync + 'static {
 
     /// Writes one change.
     fn write(&self, write: &ChatWrite) -> impl Future<Output = Result<(), DbError>> + Send;
+}
+
+/// What the world server keeps of friendships in the friendship database (`nexus_forever_friendship`, owned by
+/// NexusForever's friendship server).
+pub trait FriendStore: Clone + Send + Sync + 'static {
+    /// Everything the database holds.
+    fn friend_rows(&self) -> impl Future<Output = Result<FriendRows, DbError>> + Send;
+
+    /// Writes one change.
+    fn write(&self, write: &FriendWrite) -> impl Future<Output = Result<(), DbError>> + Send;
 }

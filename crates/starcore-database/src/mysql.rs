@@ -7,9 +7,13 @@ use crate::model::{
     ExtraCost, LogoutSave, LootGroup, LootItem, LootTables, NewCharacter, NewItem, Realm, RealmMessageRow,
     StartLocation, Suspension, Vendor, VendorCategory, VendorItem, WorldEntity,
 };
+use crate::model::{
+    AccountFriendshipRow, AccountInviteRow, CharacterCard, FriendAccountRow, FriendCharacter, FriendCharacterRow,
+    FriendInviteRow, FriendRows, FriendWrite, FriendshipRow,
+};
 use crate::rbac::{RoleDefinition, effective_permissions};
 use crate::schema::{self, SchemaStatus};
-use crate::{AuthStore, CharacterStore, ChatStore, DatabaseConfig, DbError, WorldStore};
+use crate::{AuthStore, CharacterStore, ChatStore, DatabaseConfig, DbError, FriendStore, WorldStore};
 use chrono::NaiveDateTime;
 use sqlx::Connection;
 use sqlx::mysql::{MySqlConnection, MySqlPool, MySqlPoolOptions};
@@ -407,6 +411,49 @@ struct DetailsRow {
     last_online: Option<NaiveDateTime>,
 }
 
+type CardRow = (u64, u32, Option<String>, u8, u8, u8, u32, u16, u8, u16, u16, Option<NaiveDateTime>, Option<f32>);
+
+/// The query of a character card whose `character` row `c` matches the condition.
+macro_rules! card_query {
+    ($condition:literal) => {
+        concat!(
+            "SELECT c.id, c.accountId, c.name, c.race, c.class, c.sex, c.activePath, c.factionId, c.level, c.worldId, ",
+            "c.worldZoneId, c.lastOnline, s.value FROM `character` c ",
+            "LEFT JOIN character_stats s ON s.id = c.id AND s.stat = 10 WHERE ",
+            $condition,
+            " AND c.deleteTime IS NULL ORDER BY c.id LIMIT 1"
+        )
+    };
+}
+
+impl CharacterDatabase {
+    /// The character card of a [`card_query`], bound to `value`.
+    async fn card<T>(&self, query: &'static str, value: T) -> Result<Option<CharacterCard>, DbError>
+    where
+        T: for<'q> sqlx::Encode<'q, sqlx::MySql> + sqlx::Type<sqlx::MySql> + Send,
+    {
+        let row: Option<CardRow> = sqlx::query_as(query).bind(value).fetch_optional(&self.pool).await?;
+        Ok(row.map(
+            |(id, account_id, name, race, class, sex, path, faction_id, level, world_id, world_zone_id, last, stat)| {
+                CharacterCard {
+                    id,
+                    account_id,
+                    name: name.unwrap_or_default(),
+                    race,
+                    class,
+                    sex,
+                    path: path as u8,
+                    faction_id,
+                    level: stat.map_or(level, |value| value as u8),
+                    world_id,
+                    world_zone_id,
+                    last_online: last,
+                }
+            },
+        ))
+    }
+}
+
 impl CharacterStore for CharacterDatabase {
     async fn character_details(&self, account_id: u32, character_id: u64) -> Result<Option<CharacterDetails>, DbError> {
         let row: Option<DetailsRow> = sqlx::query_as(
@@ -664,6 +711,15 @@ impl CharacterStore for CharacterDatabase {
             .fetch_one(&self.pool)
             .await?;
         Ok(exists != 0)
+    }
+
+    async fn character_card(&self, character_id: u64) -> Result<Option<CharacterCard>, DbError> {
+        self.card(card_query!("c.id = ?"), character_id).await
+    }
+
+    async fn character_card_by_name(&self, name: &str) -> Result<Option<CharacterCard>, DbError> {
+        // The column's collation decides the case (StarHome's ignores it).
+        self.card(card_query!("c.name = ?"), name).await
     }
 
     async fn create_character(&self, c: &NewCharacter) -> Result<(), DbError> {
@@ -1375,6 +1431,406 @@ impl ChatStore for ChatDatabase {
                     .bind(chat_id)
                     .execute(&mut *tx)
                     .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+/// NexusForever's friendship database (`nexus_forever_friendship`) on MariaDB.
+#[derive(Debug, Clone)]
+pub struct FriendDatabase {
+    pool: MySqlPool,
+}
+
+impl FriendDatabase {
+    /// Opens a connection pool. Fails if the database cannot be reached.
+    pub async fn connect(config: &DatabaseConfig) -> Result<Self, DbError> {
+        Ok(Self { pool: open_pool(config).await? })
+    }
+
+    pub fn pool(&self) -> &MySqlPool {
+        &self.pool
+    }
+
+    /// Checks that the schema is NexusForever's friendship schema at the expected migration.
+    pub async fn check_schema(&self) -> Result<SchemaStatus, DbError> {
+        Ok(schema::check(&self.pool, schema::FRIENDSHIP_MIGRATION).await?)
+    }
+
+    /// How many friendships (friends, rivals and ignored characters) and account friendships there are.
+    pub async fn friendship_counts(&self) -> Result<(i64, i64), DbError> {
+        let characters = sqlx::query_scalar("SELECT COUNT(*) FROM friendship").fetch_one(&self.pool).await?;
+        let accounts = sqlx::query_scalar("SELECT COUNT(*) FROM friendship_account").fetch_one(&self.pool).await?;
+        Ok((characters, accounts))
+    }
+}
+
+type FriendAccountTuple = (
+    u32,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    i32,
+    bool,
+    bool,
+    Option<u64>,
+    Option<u16>,
+    Option<NaiveDateTime>,
+);
+type FriendCharacterTuple =
+    (u64, u16, Option<String>, Option<String>, u32, u8, u8, u8, u32, u16, u32, Option<NaiveDateTime>, Option<f32>);
+/// A `friendship` row: id, inviter (character, realm), friend (character, realm), note, type.
+type FriendshipTuple = (u64, u64, u16, u64, u16, Option<String>, i32);
+/// A `friendship_invite` row: id, invitee (character, realm), inviter (character, realm), seen, note, expiration.
+type FriendInviteTuple = (u64, u64, u16, u64, u16, bool, Option<String>, NaiveDateTime);
+
+fn friend_character(character_id: u64, realm_id: u16) -> FriendCharacter {
+    FriendCharacter { character_id, realm_id }
+}
+
+impl FriendStore for FriendDatabase {
+    async fn friend_rows(&self) -> Result<FriendRows, DbError> {
+        let accounts: Vec<FriendAccountTuple> = sqlx::query_as(
+            "SELECT accountId, email, nickname, status, presence, blockAccountFriendRequests, \
+             invitePrivilegesSuspended, activeCharacterId, activeRealmId, lastOnline FROM account ORDER BY accountId",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let characters: Vec<FriendCharacterTuple> = sqlx::query_as(
+            "SELECT c.characterId, c.realmId, c.realmName, c.name, c.AccountId, c.race, c.class, c.path, c.faction, \
+             c.worldZoneId, c.worldId, c.lastOnline, s.value FROM `character` c \
+             LEFT JOIN character_stat s ON s.characterId = c.characterId AND s.realmId = c.realmId AND s.stat = 10 \
+             ORDER BY c.realmId, c.characterId",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let friendships: Vec<FriendshipTuple> = sqlx::query_as(
+            "SELECT id, inviterCharacterId, inviterRealmId, friendCharacterId, friendRealmId, note, type \
+             FROM friendship ORDER BY id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let invites: Vec<FriendInviteTuple> = sqlx::query_as(
+            "SELECT id, inviteeCharacterId, inviteeRealmId, inviterCharacterId, inviterRealmId, seen, note, expiration \
+             FROM friendship_invite ORDER BY id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let account_friendships: Vec<(u64, u32, u32, Option<String>)> =
+            sqlx::query_as("SELECT id, inviterAccountId, inviteeAccountId, note FROM friendship_account ORDER BY id")
+                .fetch_all(&self.pool)
+                .await?;
+        let account_invites: Vec<(u64, u32, u32, bool, Option<String>, NaiveDateTime)> = sqlx::query_as(
+            "SELECT id, inviteeAccountId, inviterAccountId, seen, note, expiration FROM friendship_account_invite \
+             ORDER BY id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(FriendRows {
+            accounts: accounts
+                .into_iter()
+                .map(
+                    |(
+                        account_id,
+                        email,
+                        nickname,
+                        status,
+                        presence,
+                        block,
+                        suspended,
+                        active_id,
+                        active_realm,
+                        last,
+                    )| {
+                        FriendAccountRow {
+                            account_id,
+                            email,
+                            nickname,
+                            status,
+                            presence: presence as u8,
+                            block_requests: block,
+                            invites_suspended: suspended,
+                            active_character: active_id
+                                .zip(active_realm)
+                                .map(|(id, realm)| friend_character(id, realm)),
+                            last_online: last,
+                        }
+                    },
+                )
+                .collect(),
+            characters: characters
+                .into_iter()
+                .map(
+                    |(
+                        id,
+                        realm,
+                        realm_name,
+                        name,
+                        account_id,
+                        race,
+                        class,
+                        path,
+                        faction,
+                        zone,
+                        world,
+                        last,
+                        level,
+                    )| {
+                        FriendCharacterRow {
+                            character: friend_character(id, realm),
+                            realm_name,
+                            name,
+                            account_id,
+                            race,
+                            class,
+                            path,
+                            faction,
+                            world_zone_id: zone,
+                            world_id: world,
+                            last_online: last,
+                            level,
+                        }
+                    },
+                )
+                .collect(),
+            friendships: friendships
+                .into_iter()
+                .map(|(id, inviter, inviter_realm, friend, friend_realm, note, friendship_type)| FriendshipRow {
+                    id,
+                    inviter: friend_character(inviter, inviter_realm),
+                    friend: friend_character(friend, friend_realm),
+                    note,
+                    friendship_type,
+                })
+                .collect(),
+            invites: invites
+                .into_iter()
+                .map(|(id, invitee, invitee_realm, inviter, inviter_realm, seen, note, expiration)| FriendInviteRow {
+                    id,
+                    invitee: friend_character(invitee, invitee_realm),
+                    inviter: friend_character(inviter, inviter_realm),
+                    seen,
+                    note,
+                    expiration,
+                })
+                .collect(),
+            account_friendships: account_friendships
+                .into_iter()
+                .map(|(id, inviter, invitee, note)| AccountFriendshipRow { id, inviter, invitee, note })
+                .collect(),
+            account_invites: account_invites
+                .into_iter()
+                .map(|(id, invitee, inviter, seen, note, expiration)| AccountInviteRow {
+                    id,
+                    invitee,
+                    inviter,
+                    seen,
+                    note,
+                    expiration,
+                })
+                .collect(),
+        })
+    }
+
+    async fn write(&self, write: &FriendWrite) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
+        match write {
+            FriendWrite::Account(a) => {
+                // Not `ON DUPLICATE KEY UPDATE`: the email, nickname and active character are unique too, and a clash
+                // there would update another account instead of failing.
+                let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM account WHERE accountId = ?")
+                    .bind(a.account_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                let sql = if exists == 0 {
+                    "INSERT INTO account (email, nickname, status, presence, blockAccountFriendRequests, \
+                     invitePrivilegesSuspended, activeCharacterId, activeRealmId, lastOnline, accountId) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                } else {
+                    "UPDATE account SET email = ?, nickname = ?, status = ?, presence = ?, \
+                     blockAccountFriendRequests = ?, invitePrivilegesSuspended = ?, activeCharacterId = ?, \
+                     activeRealmId = ?, lastOnline = ? WHERE accountId = ?"
+                };
+                let active = a.active_character;
+                sqlx::query(sql)
+                    .bind(&a.email)
+                    .bind(&a.nickname)
+                    .bind(&a.status)
+                    .bind(i32::from(a.presence))
+                    .bind(a.block_requests)
+                    .bind(a.invites_suspended)
+                    .bind(active.map(|c| c.character_id))
+                    .bind(active.map(|c| c.realm_id))
+                    .bind(a.last_online)
+                    .bind(a.account_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            FriendWrite::Character(c) => {
+                sqlx::query(
+                    "INSERT INTO `character` (characterId, realmId, realmName, name, AccountId, race, class, path, \
+                     faction, worldZoneId, worldId, lastOnline) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                     ON DUPLICATE KEY UPDATE realmName = VALUES(realmName), name = VALUES(name), \
+                     AccountId = VALUES(AccountId), race = VALUES(race), class = VALUES(class), path = VALUES(path), \
+                     faction = VALUES(faction), worldZoneId = VALUES(worldZoneId), worldId = VALUES(worldId), \
+                     lastOnline = VALUES(lastOnline)",
+                )
+                .bind(c.character.character_id)
+                .bind(c.character.realm_id)
+                .bind(&c.realm_name)
+                .bind(&c.name)
+                .bind(c.account_id)
+                .bind(c.race)
+                .bind(c.class)
+                .bind(c.path)
+                .bind(c.faction)
+                .bind(c.world_zone_id)
+                .bind(c.world_id)
+                .bind(c.last_online)
+                .execute(&mut *tx)
+                .await?;
+                if let Some(level) = c.level {
+                    sqlx::query(
+                        "INSERT INTO character_stat (characterId, realmId, stat, value) VALUES (?, ?, 10, ?) \
+                         ON DUPLICATE KEY UPDATE value = VALUES(value)",
+                    )
+                    .bind(c.character.character_id)
+                    .bind(c.character.realm_id)
+                    .bind(level)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            }
+            FriendWrite::AddFriendship(f) => {
+                sqlx::query(
+                    "INSERT INTO friendship (id, inviterCharacterId, inviterRealmId, friendCharacterId, friendRealmId, \
+                     note, type) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(f.id)
+                .bind(f.inviter.character_id)
+                .bind(f.inviter.realm_id)
+                .bind(f.friend.character_id)
+                .bind(f.friend.realm_id)
+                .bind(&f.note)
+                .bind(f.friendship_type)
+                .execute(&mut *tx)
+                .await?;
+                for (sql, owner) in [
+                    ("INSERT INTO character_friend (characterId, realmId, friendId) VALUES (?, ?, ?)", f.inviter),
+                    (
+                        "INSERT INTO character_friend_inverse (characterId, realmId, friendId) VALUES (?, ?, ?)",
+                        f.friend,
+                    ),
+                ] {
+                    sqlx::query(sql).bind(owner.character_id).bind(owner.realm_id).bind(f.id).execute(&mut *tx).await?;
+                }
+            }
+            FriendWrite::SetFriendship { id, note, friendship_type } => {
+                sqlx::query("UPDATE friendship SET note = ?, type = ? WHERE id = ?")
+                    .bind(note)
+                    .bind(friendship_type)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            // The links go with the row (`ON DELETE CASCADE`).
+            FriendWrite::RemoveFriendship { id } => {
+                sqlx::query("DELETE FROM friendship WHERE id = ?").bind(id).execute(&mut *tx).await?;
+            }
+            FriendWrite::AddInvite(i) => {
+                sqlx::query(
+                    "INSERT INTO friendship_invite (id, inviteeCharacterId, inviteeRealmId, inviterCharacterId, \
+                     inviterRealmId, seen, note, expiration) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(i.id)
+                .bind(i.invitee.character_id)
+                .bind(i.invitee.realm_id)
+                .bind(i.inviter.character_id)
+                .bind(i.inviter.realm_id)
+                .bind(i.seen)
+                .bind(&i.note)
+                .bind(i.expiration)
+                .execute(&mut *tx)
+                .await?;
+                for (sql, owner) in [
+                    (
+                        "INSERT INTO character_friend_invite (characterId, realmId, friendInviteId) VALUES (?, ?, ?)",
+                        i.invitee,
+                    ),
+                    (
+                        "INSERT INTO character_friend_invite_pending (characterId, realmId, friendInviteId) VALUES (?, ?, ?)",
+                        i.inviter,
+                    ),
+                ] {
+                    sqlx::query(sql).bind(owner.character_id).bind(owner.realm_id).bind(i.id).execute(&mut *tx).await?;
+                }
+            }
+            FriendWrite::SeenInvite { id } => {
+                sqlx::query("UPDATE friendship_invite SET seen = 1 WHERE id = ?").bind(id).execute(&mut *tx).await?;
+            }
+            FriendWrite::RemoveInvite { id } => {
+                sqlx::query("DELETE FROM friendship_invite WHERE id = ?").bind(id).execute(&mut *tx).await?;
+            }
+            FriendWrite::AddAccountFriendship(f) => {
+                sqlx::query(
+                    "INSERT INTO friendship_account (id, inviterAccountId, inviteeAccountId, note) VALUES (?, ?, ?, ?)",
+                )
+                .bind(f.id)
+                .bind(f.inviter)
+                .bind(f.invitee)
+                .bind(&f.note)
+                .execute(&mut *tx)
+                .await?;
+                for (sql, owner) in [
+                    ("INSERT INTO account_friend (accountId, friendAccountId) VALUES (?, ?)", f.inviter),
+                    ("INSERT INTO account_friend_inverse (accountId, friendAccountId) VALUES (?, ?)", f.invitee),
+                ] {
+                    sqlx::query(sql).bind(owner).bind(f.id).execute(&mut *tx).await?;
+                }
+            }
+            FriendWrite::SetAccountFriendshipNote { id, note } => {
+                sqlx::query("UPDATE friendship_account SET note = ? WHERE id = ?")
+                    .bind(note)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            FriendWrite::RemoveAccountFriendship { id } => {
+                sqlx::query("DELETE FROM friendship_account WHERE id = ?").bind(id).execute(&mut *tx).await?;
+            }
+            FriendWrite::AddAccountInvite(i) => {
+                sqlx::query(
+                    "INSERT INTO friendship_account_invite (id, inviteeAccountId, inviterAccountId, seen, note, \
+                     expiration) VALUES (?, ?, ?, ?, ?, ?)",
+                )
+                .bind(i.id)
+                .bind(i.invitee)
+                .bind(i.inviter)
+                .bind(i.seen)
+                .bind(&i.note)
+                .bind(i.expiration)
+                .execute(&mut *tx)
+                .await?;
+                for (sql, owner) in [
+                    ("INSERT INTO account_friend_invite (accountId, friendAccountInviteId) VALUES (?, ?)", i.invitee),
+                    (
+                        "INSERT INTO account_friend_invite_pending (accountId, friendAccountInviteId) VALUES (?, ?)",
+                        i.inviter,
+                    ),
+                ] {
+                    sqlx::query(sql).bind(owner).bind(i.id).execute(&mut *tx).await?;
+                }
+            }
+            FriendWrite::SeenAccountInvite { id } => {
+                sqlx::query("UPDATE friendship_account_invite SET seen = 1 WHERE id = ?")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            FriendWrite::RemoveAccountInvite { id } => {
+                sqlx::query("DELETE FROM friendship_account_invite WHERE id = ?").bind(id).execute(&mut *tx).await?;
             }
         }
         tx.commit().await?;

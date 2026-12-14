@@ -12,11 +12,12 @@ use starcore_crypto::srp6::generate_salt_and_verifier;
 use starcore_database::rbac::{permission, role};
 use starcore_database::schema::SchemaStatus;
 use starcore_database::{
-    ActionShortcut, AuthDatabase, AuthStore, BaseProperty, CharacterDatabase, CharacterPosition, CharacterQuest,
-    CharacterStore, ChatChannelRow, ChatCharacter, ChatDatabase, ChatMemberRow, ChatStore, ChatWrite, DatabaseConfig,
-    DbError, DeletionBlockers, EquippedItem, ExtraCost, ItemChanges, LogoutSave, LootGroup, LootItem, LootTables,
-    NewCharacter, NewItem, QuestChanges, Realm, Vendor, VendorCategory, VendorItem, WorldDatabase, WorldEntity,
-    WorldStore,
+    AccountFriendshipRow, AccountInviteRow, ActionShortcut, AuthDatabase, AuthStore, BaseProperty, CharacterDatabase,
+    CharacterPosition, CharacterQuest, CharacterStore, ChatChannelRow, ChatCharacter, ChatDatabase, ChatMemberRow,
+    ChatStore, ChatWrite, DatabaseConfig, DbError, DeletionBlockers, EquippedItem, ExtraCost, FriendAccountRow,
+    FriendCharacterRow, FriendDatabase, FriendInviteRow, FriendRows, FriendStore, FriendWrite, FriendshipRow,
+    ItemChanges, LogoutSave, LootGroup, LootItem, LootTables, NewCharacter, NewItem, QuestChanges, Realm, Vendor,
+    VendorCategory, VendorItem, WorldDatabase, WorldEntity, WorldStore,
 };
 use starcore_protocol::messages::auth::LoginResult;
 use starcore_protocol::messages::world::AccountTier;
@@ -298,6 +299,10 @@ async fn world_database_and_character_list_on_mariadb() {
     assert_eq!(characters.character_count(id).await.unwrap(), 2);
     assert!(characters.name_exists("étoile").await.unwrap(), "the collation ignores case");
     assert!(!characters.name_exists("Nobody").await.unwrap());
+    let card = characters.character_card_by_name("étoile").await.unwrap().expect("found ignoring case");
+    assert_eq!(card.name.to_lowercase(), "étoile");
+    assert_eq!(characters.character_card(card.id).await.unwrap(), Some(card));
+    assert_eq!(characters.character_card_by_name("Nobody").await.unwrap(), None);
     let new = NewCharacter {
         id: 41,
         account_id: id,
@@ -512,6 +517,7 @@ async fn world_database_and_character_list_on_mariadb() {
             .unwrap();
     assert_eq!((name, original.as_deref()), (None, Some("Second")));
     assert!(!characters.name_exists("Second").await.unwrap(), "the name is free again");
+    assert_eq!(characters.character_card(10).await.unwrap(), None, "deleted");
     assert_eq!(characters.character_count(id).await.unwrap(), 2);
 
     auth.pool().close().await;
@@ -761,4 +767,126 @@ async fn chat_channels_on_mariadb() {
         sqlx::query_scalar("SELECT COUNT(*) FROM `character` WHERE isOnline = 1").fetch_one(chat.pool()).await.unwrap();
     assert_eq!(online, 0);
     chat.pool().close().await;
+}
+
+#[tokio::test]
+#[ignore = "needs MariaDB binaries: set STARCORE_TEST_MARIADB_BIN"]
+async fn friendships_on_mariadb() {
+    let server = start_server().await;
+    server.create_friendship_database("nexus_forever_friendship").unwrap();
+    let friends = FriendDatabase::connect(&config(&server, "nexus_forever_friendship")).await.unwrap();
+    assert_eq!(friends.check_schema().await.unwrap(), SchemaStatus::Expected);
+    assert_eq!(friends.friend_rows().await.unwrap(), FriendRows::default());
+
+    let at = |h| chrono::NaiveDate::from_ymd_opt(2026, 12, 14).unwrap().and_hms_micro_opt(h, 30, 0, 250).unwrap();
+    let account = |account_id, email: &str| FriendAccountRow {
+        account_id,
+        email: Some(email.into()),
+        nickname: None,
+        status: None,
+        presence: 0,
+        block_requests: false,
+        invites_suspended: false,
+        active_character: None,
+        last_online: Some(at(8)),
+    };
+    let (a, b) = (ChatCharacter { character_id: 7, realm_id: 1 }, ChatCharacter { character_id: 9, realm_id: 1 });
+    let character = |character, account_id, name: &str| FriendCharacterRow {
+        character,
+        realm_name: Some("StarCore".into()),
+        name: Some(name.into()),
+        account_id,
+        race: 16,
+        class: 4,
+        path: 3,
+        faction: 167,
+        world_zone_id: 0x1234,
+        world_id: 3460,
+        last_online: None,
+        level: Some(12.0),
+    };
+    let alice = FriendAccountRow { active_character: Some(a), last_online: None, ..account(1, "alice@starhome.local") };
+    let rival = FriendshipRow { id: 3, inviter: a, friend: b, note: Some("rivale".into()), friendship_type: 3 };
+    let invite = FriendInviteRow { id: 4, invitee: a, inviter: b, seen: false, note: None, expiration: at(9) };
+    let account_friend = AccountFriendshipRow { id: 5, inviter: 1, invitee: 2, note: None };
+    let account_invite = AccountInviteRow {
+        id: 6,
+        invitee: 2,
+        inviter: 1,
+        seen: false,
+        note: Some("coucou".into()),
+        expiration: at(10),
+    };
+    let writes = [
+        FriendWrite::Account(account(1, "alice@starhome.local")),
+        FriendWrite::Account(account(2, "bob@starhome.local")),
+        FriendWrite::Account(alice.clone()),
+        FriendWrite::Character(character(a, 1, "Étoile")),
+        FriendWrite::Character(character(b, 2, "Bavard")),
+        FriendWrite::AddFriendship(rival.clone()),
+        FriendWrite::SetFriendship { id: 3, note: Some("amie".into()), friendship_type: 4 },
+        FriendWrite::AddInvite(invite.clone()),
+        FriendWrite::SeenInvite { id: 4 },
+        FriendWrite::AddAccountFriendship(account_friend.clone()),
+        FriendWrite::SetAccountFriendshipNote { id: 5, note: Some("privée".into()) },
+        FriendWrite::AddAccountInvite(account_invite.clone()),
+        FriendWrite::SeenAccountInvite { id: 6 },
+    ];
+    for write in &writes {
+        friends.write(write).await.unwrap();
+    }
+    let rows = friends.friend_rows().await.unwrap();
+    assert_eq!(rows.accounts, [alice.clone(), account(2, "bob@starhome.local")]);
+    assert_eq!(rows.characters, [character(a, 1, "Étoile"), character(b, 2, "Bavard")]);
+    assert_eq!(rows.friendships, [FriendshipRow { note: Some("amie".into()), friendship_type: 4, ..rival }]);
+    assert_eq!(rows.invites, [FriendInviteRow { seen: true, ..invite }]);
+    assert_eq!(rows.account_friendships, [AccountFriendshipRow { note: Some("privée".into()), ..account_friend }]);
+    assert_eq!(rows.account_invites, [AccountInviteRow { seen: true, ..account_invite }]);
+    assert_eq!(friends.friendship_counts().await.unwrap(), (1, 1));
+    let pool = friends.pool().clone();
+    let links = || {
+        let pool = pool.clone();
+        async move {
+            let mut counts = Vec::new();
+            for sql in [
+                "SELECT COUNT(*) FROM character_friend WHERE characterId = 7 AND friendId = 3",
+                "SELECT COUNT(*) FROM character_friend_inverse WHERE characterId = 9 AND friendId = 3",
+                "SELECT COUNT(*) FROM character_friend_invite WHERE characterId = 7 AND friendInviteId = 4",
+                "SELECT COUNT(*) FROM character_friend_invite_pending WHERE characterId = 9 AND friendInviteId = 4",
+                "SELECT COUNT(*) FROM account_friend WHERE accountId = 1 AND friendAccountId = 5",
+                "SELECT COUNT(*) FROM account_friend_inverse WHERE accountId = 2 AND friendAccountId = 5",
+                "SELECT COUNT(*) FROM account_friend_invite WHERE accountId = 2 AND friendAccountInviteId = 6",
+                "SELECT COUNT(*) FROM account_friend_invite_pending WHERE accountId = 1 AND friendAccountInviteId = 6",
+            ] {
+                counts.push(sqlx::query_scalar::<_, i64>(sql).fetch_one(&pool).await.unwrap());
+            }
+            counts
+        }
+    };
+    assert_eq!(links().await, [1; 8], "each row is linked like NexusForever links it");
+
+    // Unique keys and foreign keys hold.
+    assert!(friends.write(&FriendWrite::Account(account(3, "alice@starhome.local"))).await.is_err(), "email");
+    let stranger = ChatCharacter { character_id: 99, realm_id: 1 };
+    let orphan = FriendshipRow { id: 8, inviter: a, friend: stranger, note: None, friendship_type: 0 };
+    assert!(friends.write(&FriendWrite::AddFriendship(orphan)).await.is_err(), "unknown character");
+    assert!(friends.write(&FriendWrite::Character(character(stranger, 42, "Nul"))).await.is_err(), "unknown account");
+
+    // The level stays in `character_stat`; removing rows takes their links with them.
+    friends
+        .write(&FriendWrite::Character(FriendCharacterRow { level: Some(13.0), ..character(a, 1, "Étoile") }))
+        .await
+        .unwrap();
+    for id in [3, 4] {
+        let write = if id == 3 { FriendWrite::RemoveFriendship { id } } else { FriendWrite::RemoveInvite { id } };
+        friends.write(&write).await.unwrap();
+    }
+    friends.write(&FriendWrite::RemoveAccountFriendship { id: 5 }).await.unwrap();
+    friends.write(&FriendWrite::RemoveAccountInvite { id: 6 }).await.unwrap();
+    assert_eq!(links().await, [0; 8]);
+    let rows = friends.friend_rows().await.unwrap();
+    assert_eq!(rows.characters[0].level, Some(13.0));
+    assert!(rows.friendships.is_empty() && rows.invites.is_empty());
+    assert!(rows.account_friendships.is_empty() && rows.account_invites.is_empty());
+    friends.pool().close().await;
 }

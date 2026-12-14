@@ -5,8 +5,9 @@ use crate::model::{
     ChatCharacter, ChatMemberRow, ChatWrite, DeletionBlockers, EquippedItem, LogoutSave, LootTables, NewCharacter,
     Realm, RealmMessageRow, StartLocation, Suspension, WorldEntity,
 };
+use crate::model::{CharacterCard, FriendAccountRow, FriendCharacter, FriendCharacterRow, FriendRows, FriendWrite};
 use crate::rbac::{self, RoleDefinition, effective_permissions, permission, role};
-use crate::{AuthStore, CharacterStore, ChatStore, DbError, WorldStore};
+use crate::{AuthStore, CharacterStore, ChatStore, DbError, FriendStore, WorldStore};
 use chrono::NaiveDateTime;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -376,6 +377,29 @@ fn summary(c: &NewCharacter) -> CharacterSummary {
     }
 }
 
+impl MemoryCharacterStore {
+    /// The first character that is not deleted and matches.
+    fn card(&self, matches: impl Fn(&CharacterSummary) -> bool) -> Option<CharacterCard> {
+        let state = self.state();
+        let (c, _) =
+            state.characters.iter().filter(|(c, deleted)| deleted.is_none() && matches(c)).min_by_key(|(c, _)| c.id)?;
+        Some(CharacterCard {
+            id: c.id,
+            account_id: c.account_id,
+            name: c.name.clone(),
+            race: c.race,
+            class: c.class,
+            sex: c.sex,
+            path: c.active_path as u8,
+            faction_id: c.faction_id,
+            level: c.level_stat.map_or(c.level, |value| value as u8),
+            world_id: c.world_id,
+            world_zone_id: c.world_zone_id,
+            last_online: c.last_online,
+        })
+    }
+}
+
 impl CharacterStore for MemoryCharacterStore {
     /// Characters written by `create_character` only, with the row defaults of NexusForever's schema.
     async fn character_details(&self, account_id: u32, character_id: u64) -> Result<Option<CharacterDetails>, DbError> {
@@ -431,6 +455,16 @@ impl CharacterStore for MemoryCharacterStore {
         // Like StarHome's case-insensitive collation.
         let name = name.to_lowercase();
         Ok(self.state().characters.iter().any(|(c, deleted)| deleted.is_none() && c.name.to_lowercase() == name))
+    }
+
+    async fn character_card(&self, character_id: u64) -> Result<Option<CharacterCard>, DbError> {
+        Ok(self.card(|c| c.id == character_id))
+    }
+
+    async fn character_card_by_name(&self, name: &str) -> Result<Option<CharacterCard>, DbError> {
+        // Like StarHome's case-insensitive collation.
+        let name = name.to_lowercase();
+        Ok(self.card(|c| c.name.to_lowercase() == name))
     }
 
     async fn create_character(&self, character: &NewCharacter) -> Result<(), DbError> {
@@ -663,6 +697,135 @@ impl ChatStore for MemoryChatStore {
                     tables.channels[at].password = password;
                 }
             }
+        }
+        Ok(())
+    }
+}
+
+/// The friendship database in memory, for tests: it applies the writes like the MariaDB one, foreign keys included.
+#[derive(Debug, Clone, Default)]
+pub struct MemoryFriendStore {
+    rows: Arc<Mutex<FriendRows>>,
+}
+
+impl MemoryFriendStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn rows(&self) -> MutexGuard<'_, FriendRows> {
+        self.rows.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Everything as stored.
+    pub fn snapshot(&self) -> FriendRows {
+        self.rows().clone()
+    }
+
+    /// Replaces everything, as if a previous run had written it.
+    pub fn set(&self, rows: FriendRows) {
+        *self.rows() = rows;
+    }
+}
+
+impl FriendStore for MemoryFriendStore {
+    async fn friend_rows(&self) -> Result<FriendRows, DbError> {
+        Ok(self.rows().clone())
+    }
+
+    async fn write(&self, write: &FriendWrite) -> Result<(), DbError> {
+        let mut rows = self.rows();
+        let integrity = |what: String| Err(DbError::Integrity(what));
+        let has_account = |rows: &FriendRows, id: u32| rows.accounts.iter().any(|a| a.account_id == id);
+        let has_character = |rows: &FriendRows, c: FriendCharacter| rows.characters.iter().any(|r| r.character == c);
+        match write.clone() {
+            FriendWrite::Account(account) => {
+                let duplicate = |other: &FriendAccountRow| {
+                    other.account_id != account.account_id
+                        && ((account.email.is_some() && other.email == account.email)
+                            || (account.nickname.is_some() && other.nickname == account.nickname)
+                            || (account.active_character.is_some()
+                                && other.active_character == account.active_character))
+                };
+                if rows.accounts.iter().any(duplicate) {
+                    return integrity(format!("account {} duplicates a unique key", account.account_id));
+                }
+                match rows.accounts.iter_mut().find(|a| a.account_id == account.account_id) {
+                    Some(row) => *row = account,
+                    None => rows.accounts.push(account),
+                }
+            }
+            FriendWrite::Character(character) => {
+                if !has_account(&rows, character.account_id) {
+                    return integrity(format!("character {:?} without its account", character.character));
+                }
+                match rows.characters.iter_mut().find(|c| c.character == character.character) {
+                    // The level stays when the write has none.
+                    Some(row) => *row = FriendCharacterRow { level: character.level.or(row.level), ..character },
+                    None => rows.characters.push(character),
+                }
+            }
+            FriendWrite::AddFriendship(friendship) => {
+                if !has_character(&rows, friendship.inviter) || !has_character(&rows, friendship.friend) {
+                    return integrity(format!("friendship {} without its characters", friendship.id));
+                }
+                if rows.friendships.iter().any(|f| f.id == friendship.id) {
+                    return integrity(format!("friendship {} already exists", friendship.id));
+                }
+                rows.friendships.push(friendship);
+            }
+            FriendWrite::SetFriendship { id, note, friendship_type } => {
+                if let Some(f) = rows.friendships.iter_mut().find(|f| f.id == id) {
+                    f.note = note;
+                    f.friendship_type = friendship_type;
+                }
+            }
+            FriendWrite::RemoveFriendship { id } => rows.friendships.retain(|f| f.id != id),
+            FriendWrite::AddInvite(invite) => {
+                if !has_character(&rows, invite.inviter) || !has_character(&rows, invite.invitee) {
+                    return integrity(format!("friend invite {} without its characters", invite.id));
+                }
+                if rows.invites.iter().any(|i| i.id == invite.id) {
+                    return integrity(format!("friend invite {} already exists", invite.id));
+                }
+                rows.invites.push(invite);
+            }
+            FriendWrite::SeenInvite { id } => {
+                if let Some(i) = rows.invites.iter_mut().find(|i| i.id == id) {
+                    i.seen = true;
+                }
+            }
+            FriendWrite::RemoveInvite { id } => rows.invites.retain(|i| i.id != id),
+            FriendWrite::AddAccountFriendship(friendship) => {
+                if !has_account(&rows, friendship.inviter) || !has_account(&rows, friendship.invitee) {
+                    return integrity(format!("account friendship {} without its accounts", friendship.id));
+                }
+                if rows.account_friendships.iter().any(|f| f.id == friendship.id) {
+                    return integrity(format!("account friendship {} already exists", friendship.id));
+                }
+                rows.account_friendships.push(friendship);
+            }
+            FriendWrite::SetAccountFriendshipNote { id, note } => {
+                if let Some(f) = rows.account_friendships.iter_mut().find(|f| f.id == id) {
+                    f.note = note;
+                }
+            }
+            FriendWrite::RemoveAccountFriendship { id } => rows.account_friendships.retain(|f| f.id != id),
+            FriendWrite::AddAccountInvite(invite) => {
+                if !has_account(&rows, invite.inviter) || !has_account(&rows, invite.invitee) {
+                    return integrity(format!("account invite {} without its accounts", invite.id));
+                }
+                if rows.account_invites.iter().any(|i| i.id == invite.id) {
+                    return integrity(format!("account invite {} already exists", invite.id));
+                }
+                rows.account_invites.push(invite);
+            }
+            FriendWrite::SeenAccountInvite { id } => {
+                if let Some(i) = rows.account_invites.iter_mut().find(|i| i.id == id) {
+                    i.seen = true;
+                }
+            }
+            FriendWrite::RemoveAccountInvite { id } => rows.account_invites.retain(|i| i.id != id),
         }
         Ok(())
     }
