@@ -7,8 +7,8 @@ use starcore_command::{Commands, Shutdown};
 use starcore_crypto::srp6::generate_salt_and_verifier;
 use starcore_database::rbac::{permission, role};
 use starcore_database::{
-    AuthStore, CharacterSummary, DeletionBlockers, LogoutSave, MemoryAuthStore, MemoryCharacterStore, MemoryWorldStore,
-    Realm, RealmMessageRow, StartLocation, Vendor, WorldEntity,
+    AuthStore, CharacterSummary, DeletionBlockers, LogoutSave, LootGroup, LootItem, LootTables, MemoryAuthStore,
+    MemoryCharacterStore, MemoryWorldStore, Realm, RealmMessageRow, StartLocation, Vendor, VendorItem, WorldEntity,
 };
 use starcore_protocol::Opcode;
 use starcore_protocol::message::{Packet, ServerMessageRead};
@@ -26,12 +26,20 @@ use starcore_protocol::messages::entity::{
 use starcore_protocol::messages::item::{
     ClientItemDelete, ClientItemMove, ClientItemSplit, ServerItemDelete, ServerItemStackCountUpdate, ServerItemSwap,
 };
+use starcore_protocol::messages::loot::{
+    ClientLootItem, ClientLootVacuum, ServerLootGrant, ServerLootNotify, ServerLootRemove, loot_type,
+};
 use starcore_protocol::messages::player::{
     ClientEnteredWorld, ClientLogoutConfirm, ClientLogoutRequest, ClientResurrectAccept, ItemLocation,
     ServerChangeWorld, ServerExperienceGained, ServerItemAdd, ServerLogout, ServerLogoutUpdate, ServerPlayerCreate,
     ServerPlayerEnteredWorld, ServerResurrectionShow, exp_reason, resurrection_type,
 };
 use starcore_protocol::messages::spell::{ClientCastSpell, ServerSpellGo, ServerSpellStart};
+use starcore_protocol::messages::vendor::{
+    ClientBuybackItemFromVendor, ClientEntityInteract, ClientVendorPurchase, ClientVendorSell,
+    ServerBuybackItemRemoved, ServerBuybackItemUpdated, ServerBuybackItems, ServerChannelUpdateLoot,
+    ServerCombatReward, ServerGenericError, ServerVendorItemsUpdated, generic_error, interaction,
+};
 use starcore_protocol::messages::world::{
     AccountTier, CharacterModifyResult, CharacterSelectResult, ClientCharacterCreate, Customisations, RealmStatus,
 };
@@ -39,7 +47,9 @@ use starcore_sts::StsConfig;
 use starcore_testkit::{AuthClient, AuthOutcome, StsClient, WorldClient};
 use starcore_world::customisation::{Customisation, CustomisationEntry};
 use starcore_world::game::channel;
-use starcore_world::game_data::{CreationEntry, CreatureEntry, GameFormula, ItemEntry, SlotModifiers, UnitProperty};
+use starcore_world::game_data::{
+    CreationEntry, CreatureEntry, CurrencyEntry, GameFormula, ItemEntry, SlotModifiers, UnitProperty,
+};
 use starcore_world::names::NameFilter;
 use starcore_world::session::World;
 use starcore_world::spell_data::{Factions, SpellEffect, SpellEntry, TelegraphDamage, effect_type};
@@ -77,6 +87,11 @@ impl Servers {
     }
 
     async fn start_with(game: GameData) -> Self {
+        Self::start_with_loot(game, LootTables::default()).await
+    }
+
+    /// With the loot of the world database, which the world reads as it starts.
+    async fn start_with_loot(game: GameData, loot: LootTables) -> Self {
         let store = MemoryAuthStore::new();
         let (salt, verifier) = generate_salt_and_verifier(EMAIL, PASSWORD).unwrap();
         let account_id = store.add_account(EMAIL, &salt, &verifier);
@@ -130,6 +145,7 @@ impl Servers {
         };
         let commands = Commands::new(store.clone(), role::PLAYER, Shutdown::new(shutdown.clone()));
         let world_entities = MemoryWorldStore::new();
+        world_entities.set_loot(loot);
         let world_state = World::new(store.clone(), characters.clone(), Arc::new(game), config)
             .await
             .unwrap()
@@ -607,7 +623,8 @@ async fn creatures_stand_in_the_world() {
         faction2: 171,
         ..Default::default()
     };
-    let vendor = WorldEntity { vendor: Some(Vendor::default()), emote: Some(0), ..entity(10, entity_type::NON_PLAYER, 10.0) };
+    let vendor =
+        WorldEntity { vendor: Some(Vendor::default()), emote: Some(0), ..entity(10, entity_type::NON_PLAYER, 10.0) };
     servers.world_entities.add_entity(vendor);
     servers.world_entities.add_entity(entity(11, entity_type::DOOR, -20.0));
     servers.world_entities.add_entity(entity(12, entity_type::TAXI, 5.0));
@@ -1027,4 +1044,200 @@ async fn kills_give_experience_and_levels() {
     drop(client);
     let save = saved(&servers.characters, 1).await;
     assert_eq!((save.level, save.total_xp, save.rest_bonus_xp), (3, 437, 0));
+}
+
+/// The opcodes of loot, vendors, items and currencies among packets: combat and regeneration may come in between.
+fn trade_opcodes(packets: &[Packet]) -> Vec<Opcode> {
+    use Opcode::*;
+    let trade = [
+        ServerLootGrant,
+        ServerLootRemove,
+        ServerChannelUpdateLoot,
+        ServerCombatReward,
+        ServerItemAdd,
+        ServerItemDelete,
+        ServerItemStackCountUpdate,
+        ServerBuybackItemUpdated,
+        ServerBuybackItemRemoved,
+        ServerGenericError,
+        ServerVendorItemsUpdated,
+    ];
+    opcodes(packets).into_iter().filter(|o| trade.contains(o)).collect()
+}
+
+/// What a client received until a message, the packets it already has included.
+async fn until(client: &mut WorldClient, mut packets: Vec<Packet>, opcode: Opcode) -> Vec<Packet> {
+    if !packets.iter().any(|p| p.opcode == opcode as u16) {
+        packets.extend(client.receive_until(opcode).await.unwrap());
+    }
+    packets
+}
+
+#[tokio::test]
+async fn creatures_leave_loot_that_vendors_buy_back() {
+    let mut game = creature_fight_game_data(1);
+    game.currencies = HashMap::from([(1, CurrencyEntry::default())]);
+    // Potions: 30 credits at vendors, which pay 5 for one.
+    let potion = ItemEntry { buy_price: [(1, 30), (0, 0)], sell_price: [(1, 5), (0, 0)], ..game.items[&200] };
+    game.items.insert(200, potion);
+    let always = |item_type, static_id, count| LootItem {
+        group_id: 1,
+        item_type,
+        static_id,
+        probability: 100.0,
+        min_count: count,
+        max_count: count,
+    };
+    let loot = LootTables {
+        groups: vec![LootGroup {
+            id: 1,
+            parent_id: None,
+            probability: 100.0,
+            min_count: 0,
+            max_count: 0,
+            condition_type: 0,
+            condition: 0,
+        }],
+        items: vec![always(loot_type::STATIC_ITEM as u8, 200, 3), always(loot_type::CASH as u8, 1, 40)],
+        creatures: vec![(900, 1)],
+    };
+    let servers = Servers::start_with_loot(game, loot).await;
+    servers.store.add_account_role(servers.account_id, role::ADMINISTRATOR);
+    let start = [29.1, -853.8, -560.1];
+    servers.world_entities.add_entity(creature_at([start[0] + 4.0, start[1], start[2]], 171));
+    // A vendor of potions, out of reach of the player's spell.
+    let potions = VendorItem { index: 0, item_id: 200, ..Default::default() };
+    servers.world_entities.add_entity(WorldEntity {
+        id: 21,
+        vendor: Some(Vendor { items: vec![potions], ..Vendor::default() }),
+        ..creature_at([start[0], start[1], start[2] + 30.0], 171)
+    });
+    let mut client = servers.world_client().await;
+    assert_eq!(client.create_character(&create(1, "Étoile Filante")).await.unwrap().character_id, 1);
+    let entry = client.enter_world(1).await.unwrap();
+    let seen: Vec<ServerEntityCreate> = entry
+        .iter()
+        .filter(|p| p.opcode == Opcode::ServerEntityCreate as u16)
+        .map(|p| p.decode_server().unwrap())
+        .collect();
+    let vendor = seen[1..].iter().find(|e| e.create_flags != 0).expect("the vendor").guid;
+    let creature = seen[1..].iter().find(|e| e.create_flags == 0).expect("the creature").guid;
+    client.send(&ClientEnteredWorld { world_zone_id: 0 }).await.unwrap();
+    client.expect::<ServerPlayerEnteredWorld>().await.unwrap();
+
+    // Three hits kill the creature, which leaves the loot of its group.
+    let cast = ClientCastSpell {
+        client_spell_cast_unique_id: 1,
+        bag_index: 0,
+        target_unit_id: creature,
+        button_pressed: true,
+    };
+    let mut packets = Vec::new();
+    for id in 1..=3 {
+        client.send(&ClientCastSpell { client_spell_cast_unique_id: id, ..cast }).await.unwrap();
+        packets.extend(client.receive_until(Opcode::ServerSpellGo).await.unwrap());
+    }
+    let packets = until(&mut client, packets, Opcode::ServerLootNotify).await;
+    let notify: ServerLootNotify = find(&packets);
+    assert_eq!((notify.owner_unit_id, notify.explosion), (creature, false));
+    let loot: Vec<(u32, u32, u32, bool)> =
+        notify.loot_items.iter().map(|i| (i.loot_type, i.static_id, i.amount, i.can_loot)).collect();
+    assert_eq!(loot, [(loot_type::STATIC_ITEM, 200, 3, true), (loot_type::CASH, 1, 40, true)]);
+    let (potions_id, credits_id) = (notify.loot_items[0].loot_unit_id, notify.loot_items[1].loot_unit_id);
+
+    // The potions, then the rest at once.
+    client.send(&ClientLootItem { owner_unit_id: creature, loot_unit_id: potions_id, request: false }).await.unwrap();
+    let packets = client.receive_until(Opcode::ServerItemAdd).await.unwrap();
+    assert_eq!(trade_opcodes(&packets), [Opcode::ServerLootGrant, Opcode::ServerItemAdd]);
+    let grant: ServerLootGrant = find(&packets);
+    assert_eq!(
+        (grant.owner_unit_id, grant.loot_item.loot_unit_id, grant.loot_item.static_id),
+        (creature, potions_id, 200)
+    );
+    let added: ServerItemAdd = find(&packets);
+    assert_eq!((added.item.item.item2_id, added.item.item.stack_count), (200, 3));
+    let potions_at = added.item.item.location;
+    client.send(&ClientLootItem { owner_unit_id: creature, loot_unit_id: potions_id, request: false }).await.unwrap();
+    client.send(&ClientLootVacuum).await.unwrap();
+    let packets = client.receive_until(Opcode::ServerLootRemove).await.unwrap();
+    assert_eq!(
+        trade_opcodes(&packets),
+        [
+            Opcode::ServerLootGrant,
+            Opcode::ServerChannelUpdateLoot,
+            Opcode::ServerCombatReward,
+            Opcode::ServerLootRemove
+        ],
+        "the potions are taken already"
+    );
+    assert_eq!(find::<ServerLootGrant>(&packets).loot_item.loot_unit_id, credits_id);
+    let gained: ServerChannelUpdateLoot = find(&packets);
+    assert_eq!((gained.currency_id, gained.amount), (1, 40));
+    let credits: ServerCombatReward = find(&packets);
+    assert_eq!((credits.stat, credits.new_value), (0, 40));
+    assert_eq!(find::<ServerLootRemove>(&packets).owner_unit_id, creature);
+
+    // The vendor's list; the potions sold, then bought back.
+    client.send(&ClientEntityInteract { unit_id: vendor, interaction: interaction::VENDOR }).await.unwrap();
+    let list: ServerVendorItemsUpdated = find(&client.receive_until(Opcode::ServerVendorItemsUpdated).await.unwrap());
+    assert_eq!(list.vendor_unit_id, vendor);
+    assert_eq!(list.vendor_items.iter().map(|i| (i.stock_unique_id, i.static_db_id)).collect::<Vec<_>>(), [(0, 200)]);
+    client.send(&ClientVendorSell { item_location: potions_at, quantity: 3 }).await.unwrap();
+    let packets = client.receive_until(Opcode::ServerBuybackItemUpdated).await.unwrap();
+    assert_eq!(
+        trade_opcodes(&packets),
+        [Opcode::ServerCombatReward, Opcode::ServerItemDelete, Opcode::ServerBuybackItemUpdated]
+    );
+    assert_eq!(find::<ServerCombatReward>(&packets).new_value, 55);
+    let buyback = find::<ServerBuybackItemUpdated>(&packets).buyback_item;
+    assert_eq!(
+        (buyback.unique_id, buyback.item2_id, buyback.quantity, buyback.currency_type_id, buyback.currency_amount),
+        (0, 200, 3, [1, 0], [15, 0])
+    );
+    client.send(&ClientBuybackItemFromVendor { unique_id: 0 }).await.unwrap();
+    let packets = client.receive_until(Opcode::ServerBuybackItemRemoved).await.unwrap();
+    assert_eq!(
+        trade_opcodes(&packets),
+        [Opcode::ServerCombatReward, Opcode::ServerItemAdd, Opcode::ServerBuybackItemRemoved]
+    );
+    assert_eq!(find::<ServerCombatReward>(&packets).new_value, 40);
+    assert_eq!(find::<ServerItemAdd>(&packets).item.item.stack_count, 3);
+    assert_eq!(find::<ServerBuybackItemRemoved>(&packets).unique_id, 0);
+
+    // A potion bought joins the stack; a second one cannot be paid.
+    client.send(&ClientVendorPurchase { stock_unique_id: 0, purchase_quantity: 1 }).await.unwrap();
+    let packets = client.receive_until(Opcode::ServerItemStackCountUpdate).await.unwrap();
+    assert_eq!(find::<ServerCombatReward>(&packets).new_value, 10);
+    assert_eq!(find::<ServerItemStackCountUpdate>(&packets).stack_count, 4);
+    client.send(&ClientVendorPurchase { stock_unique_id: 0, purchase_quantity: 1 }).await.unwrap();
+    let refused: ServerGenericError = find(&client.receive_until(Opcode::ServerGenericError).await.unwrap());
+    assert_eq!(refused.error, generic_error::VENDOR_NOT_ENOUGH_CASH);
+
+    // `!currency character add`, then the potions sold once more, to be bought back after a new login.
+    client.send(&say("!currency character add 1 100", 1)).await.unwrap();
+    let packets = client.receive_until(Opcode::ServerCombatReward).await.unwrap();
+    assert_eq!(find::<ServerCombatReward>(&packets).new_value, 110);
+    client.send(&ClientVendorSell { item_location: potions_at, quantity: 1 }).await.unwrap();
+    let packets = client.receive_until(Opcode::ServerBuybackItemUpdated).await.unwrap();
+    assert_eq!(find::<ServerCombatReward>(&packets).new_value, 115);
+    assert_eq!(find::<ServerItemStackCountUpdate>(&packets).stack_count, 3, "part of the stack");
+    drop(client);
+    let save = saved(&servers.characters, 1).await;
+    assert_eq!(save.currencies, [(1, 115)]);
+    let potions: Vec<u32> = save.items.created.iter().filter(|i| i.item_id == 200).map(|i| i.stack_count).collect();
+    assert_eq!(potions, [3]);
+
+    let mut client = servers.world_client().await;
+    let entry = client.enter_world(1).await.unwrap();
+    let create: ServerPlayerCreate = find(&entry);
+    assert_eq!(create.money[0], 115);
+    let buybacks: ServerBuybackItems = find(&entry);
+    assert_eq!(
+        buybacks.buyback_items.iter().map(|b| (b.unique_id, b.item2_id, b.quantity)).collect::<Vec<_>>(),
+        [(0, 200, 1)],
+        "the list counts from 0 again once empty"
+    );
+    let order = opcodes(&entry);
+    let at = order.iter().position(|&o| o == Opcode::ServerBuybackItems).unwrap();
+    assert_eq!(order[at - 1], Opcode::ServerPathInitialise);
 }
