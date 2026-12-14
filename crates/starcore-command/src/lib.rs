@@ -136,6 +136,14 @@ impl<A: AuthStore> Commands<A> {
                 let (quantity, charges) = (unsigned(1), unsigned(1));
                 output.actions.push(Action::ItemAdd { item_id, quantity, charges });
             }
+            CommandId::CharacterXp => {
+                let Some(Value::Unsigned(amount)) = values.next() else { return Err("no amount".into()) };
+                output.actions.push(Action::CharacterXp { amount });
+            }
+            CommandId::CharacterLevel => {
+                let Some(Value::Unsigned(level)) = values.next() else { return Err("no level".into()) };
+                output.actions.push(Action::CharacterLevel { level });
+            }
             CommandId::RealmShutdownCancel => {
                 if self.shutdown.cancel() {
                     tracing::info!("scheduled shutdown cancelled by command");
@@ -241,6 +249,7 @@ mod tests {
                 "-----------------------------------------------",
                 "Showing help for: help",
                 "Category: acc, account - A collection of commands to modify game accounts.",
+                "Category: character - A collection of commands to manage a character.",
                 "Category: help, h, ? - Display help information for supplied category or command.",
                 "Category: item - A collection of commands to manage items for a character.",
                 "Category: realm - A collection of commands to manage the realm.",
@@ -348,6 +357,42 @@ mod tests {
             .await;
         assert!(output.actions.is_empty());
         assert_eq!(output.lines[0].text, UNKNOWN[2..]);
+    }
+
+    #[tokio::test]
+    async fn experience_and_levels_go_to_the_player_who_typed_the_command() {
+        let (commands, _) = commands();
+        let all = all();
+        let in_game = |line: &'static str| {
+            let commands = commands.clone();
+            let all = all.clone();
+            async move {
+                commands.execute(Context { permissions: &all, language: Language::English, player: true }, line).await
+            }
+        };
+        let output = in_game("character xp 1500").await;
+        assert_eq!(
+            (output.actions.as_slice(), output.path.as_str()),
+            ([Action::CharacterXp { amount: 1500 }].as_slice(), "character xp")
+        );
+        assert_eq!(in_game("character level 20").await.actions, [Action::CharacterLevel { level: 20 }]);
+        for line in ["character xp", "character level", "character level -2", "character xp many"] {
+            let output = in_game(line).await;
+            assert!(output.actions.is_empty(), "{line}");
+            assert_eq!(output.lines[0].text, INVALID[2..], "{line}");
+        }
+        assert_eq!(lines(&commands, &all, "character xp 10").await, ["! Invalid target for this command!"]);
+        assert_eq!(
+            lines(&commands, &all, "character").await,
+            [
+                "Showing help for: character",
+                "character - A collection of commands to manage a character.",
+                "Command: xp - Add XP to character.",
+                "Parameter: amount - Amount of XP to grant character.",
+                "Command: level - Add level to character",
+                "Parameter: level - Level to set character.",
+            ]
+        );
     }
 
     #[tokio::test]

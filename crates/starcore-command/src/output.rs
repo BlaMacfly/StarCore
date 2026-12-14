@@ -16,6 +16,10 @@ pub struct Line {
 pub enum Action {
     /// `item add`: `Inventory.ItemCreate` into the inventory, with the cheat reason.
     ItemAdd { item_id: u32, quantity: u32, charges: u32 },
+    /// `character xp`: `XpManager.GrantXp`, with the cheat reason.
+    CharacterXp { amount: u32 },
+    /// `character level`: `XpManager.SetLevel`.
+    CharacterLevel { level: u32 },
 }
 
 /// The output of one command line, in one language.

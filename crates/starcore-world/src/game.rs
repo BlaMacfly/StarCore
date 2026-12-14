@@ -309,6 +309,7 @@ where
             tracing::info!(character = in_game.player.details.character.id, item_id, quantity, "item added by command");
             deliver(connection, world, in_game, outcome).await
         }
+        Action::CharacterXp { .. } | Action::CharacterLevel { .. } => Ok(()),
     }
 }
 

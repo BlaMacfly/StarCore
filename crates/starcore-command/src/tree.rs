@@ -45,6 +45,8 @@ pub(crate) enum CommandId {
     RealmShutdownStart,
     RealmShutdownCancel,
     ItemAdd,
+    CharacterXp,
+    CharacterLevel,
 }
 
 #[derive(Debug)]
@@ -141,6 +143,34 @@ pub(crate) static ROOT: &[Node] = &[
                 kind: Kind::Command(
                     CommandId::AccountDelete,
                     &[param("email", "cmd-account-delete-email", ParamKind::Text, false)],
+                ),
+            },
+        ]),
+    },
+    Node {
+        names: &["character"],
+        permission: permission::CHARACTER,
+        help: "cmd-character",
+        player_target: true,
+        kind: Kind::Category(&[
+            Node {
+                names: &["xp"],
+                permission: permission::CHARACTER_XP,
+                help: "cmd-character-xp",
+                player_target: false,
+                kind: Kind::Command(
+                    CommandId::CharacterXp,
+                    &[param("amount", "cmd-character-xp-amount", ParamKind::Unsigned, false)],
+                ),
+            },
+            Node {
+                names: &["level"],
+                permission: permission::CHARACTER_LEVEL,
+                help: "cmd-character-level",
+                player_target: false,
+                kind: Kind::Command(
+                    CommandId::CharacterLevel,
+                    &[param("level", "cmd-character-level-level", ParamKind::Unsigned, false)],
                 ),
             },
         ]),
