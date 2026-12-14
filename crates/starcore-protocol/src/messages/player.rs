@@ -496,6 +496,72 @@ pub struct ServerResurrectionState {
     pub rez_type: u64,
 }
 
+/// `ResurrectionType` flags.
+pub mod resurrection_type {
+    pub const NONE: u8 = 0;
+    pub const WAKE_HERE: u8 = 1;
+    pub const HOLOCRYPT: u8 = 2;
+    pub const SPELL_CASTER_LOCATION: u8 = 4;
+    pub const EXIT_INSTANCE: u8 = 32;
+    pub const WAKE_HERE_SERVICE_TOKEN: u8 = 64;
+}
+
+/// A dead player is shown how it may come back (`ServerResurrectionShow`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Message)]
+#[message(server, opcode = ServerResurrectionShow)]
+pub struct ServerResurrectionShow {
+    /// The ghost the player controls.
+    pub ghost_id: u32,
+    pub rez_cost: u32,
+    pub time_until_rez_ms: u32,
+    pub dead: bool,
+    /// `ResurrectionType` flags.
+    #[field(bits = 8)]
+    pub show_rez_flags: u8,
+    pub has_caster_rez_request: bool,
+    pub time_until_wake_here_ms: u32,
+    pub time_until_force_rez_ms: u32,
+}
+
+/// The ways a dead player may come back changed (`ServerResurrectionUpdate`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Message)]
+#[message(server, opcode = ServerResurrectionUpdate)]
+pub struct ServerResurrectionUpdate {
+    #[field(bits = 8)]
+    pub show_rez_flags: u8,
+    pub has_caster_rez_request: bool,
+}
+
+/// A dead player chose how to come back (`ClientResurrectAccept`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Message)]
+#[message(client, opcode = ClientResurrectAccept)]
+pub struct ClientResurrectAccept {
+    pub unit_id: u32,
+    /// Seven bits of unknown purpose.
+    #[field(bits = 7)]
+    pub unknown1: u8,
+    /// `ResurrectionType`, 32 bits.
+    pub rez_type: u32,
+}
+
+/// `ExpReason` values StarCore sends.
+pub mod exp_reason {
+    pub const CHEAT: u32 = 1;
+    pub const KILL_CREATURE: u32 = 2;
+}
+
+/// Experience a player gained (`ServerExperienceGained`): the total counts the rest and signature bonuses.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Message)]
+#[message(server, opcode = ServerExperienceGained)]
+pub struct ServerExperienceGained {
+    pub total_xp_gained: u32,
+    pub rest_xp_amount: u32,
+    pub signature_xp_amount: u32,
+    /// `ExpReason`, 32 bits.
+    pub reason: u32,
+    pub unit_target: u32,
+}
+
 /// The active innate ability.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Message)]
 #[message(server, opcode = ServerStanceChanged)]

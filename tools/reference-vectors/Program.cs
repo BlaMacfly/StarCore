@@ -1180,6 +1180,65 @@ string StsReply(uint statusCode, string status, StsWritable message, uint sequen
     };
 }
 
+// ---------------------------------------------------------------- world server: creatures, experience and death
+{
+    T ReadClient<T>(byte[] data) where T : IReadable, new()
+    {
+        var message = new T();
+        using var reader = new GamePacketReader(new MemoryStream(data));
+        message.Read(reader);
+        return message;
+    }
+
+    byte[] clientAccept = Bits(w => { w.Write(4001u); w.Write((byte)0x55, 7u); w.Write(GS.Entity.ResurrectionType.WakeHere, 32u); });
+    var acceptRead = ReadClient<W.ClientResurrectAccept>(clientAccept);
+    if (acceptRead.UnitId != 4001u || acceptRead.Unknown1 != 0x55 || acceptRead.RezType != GS.Entity.ResurrectionType.WakeHere)
+        throw new Exception("ClientResurrectAccept");
+
+    root["world_creatures"] = new JsonObject
+    {
+        ["client_resurrect_accept"] = Hex(clientAccept),
+        ["experience_gained"] = Hex(Bits(new W.ServerExperienceGained
+        {
+            TotalXpGained = 150,
+            RestXpAmount = 50,
+            SignatureXpAmount = 0,
+            Reason = WStatic.ExpReason.KillCreature,
+            UnitTarget = 5002,
+        }.Write)),
+        ["spell_update"] = Hex(Bits(new W.Abilities.ServerSpellUpdate { Spell4BaseId = 0x2ABCD, TierIndex = 1, SpecIndex = 0, Activated = true }.Write)),
+        ["player_health_update"] = Hex(Bits(new W.ServerPlayerHealthUpdate { UnitId = 4001, Health = 367, Mask = W.Shared.UpdateHealthMask.FallDamage }.Write)),
+        ["entity_aggro_switch"] = Hex(Bits(new W.ServerEntityAggroSwitch { UnitId = 5002, TargetId = 4001 }.Write)),
+        ["resurrection_show"] = Hex(Bits(new W.ServerResurrectionShow
+        {
+            GhostId = 4003,
+            RezCost = 0,
+            TimeUntilRezMs = 0,
+            Dead = true,
+            ShowRezFlags = GS.Entity.ResurrectionType.WakeHere | GS.Entity.ResurrectionType.WakeHereServiceToken,
+            HasCasterRezRequest = false,
+            TimeUntilWakeHereMs = 1800000,
+            TimeUntilForceRezMs = 7,
+        }.Write)),
+        ["resurrection_update"] = Hex(Bits(new W.ServerResurrectionUpdate { ShowRezFlags = GS.Entity.ResurrectionType.None, HasCasterRezRequest = true }.Write)),
+        ["ghost_model"] = Hex(Bits(w =>
+        {
+            w.Write(GS.Entity.EntityType.Ghost, 6u);
+            new WE.Model.GhostEntityModel
+            {
+                Name = "Étoile",
+                Race = (GS.Entity.Race)4,
+                Class = (GS.Entity.Class)5,
+                Sex = (GS.Entity.Sex)1,
+                GuildName = "Nexus",
+                GuildType = GS.Guild.GuildType.Guild,
+                GuildIds = { 0x0102030405060708ul },
+                Title = 0x3ABC,
+            }.Write(w);
+        })),
+    };
+}
+
 // ---------------------------------------------------------------- password provider (account creation)
 {
     byte[] s = Pattern(16, 17, 3);

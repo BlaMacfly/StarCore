@@ -70,6 +70,32 @@ pub struct ServerEntityThreatUpdate {
     pub threat_level: u32,
 }
 
+/// `UpdateHealthMask` values (18 bits) of [`ServerPlayerHealthUpdate`].
+pub mod update_health_mask {
+    pub const NONE: u32 = 0;
+    pub const FALL_DAMAGE: u32 = 0x0040;
+    pub const SUFFOCATE_DAMAGE: u32 = 0x0200;
+}
+
+/// A creature turned on a player (`ServerEntityAggroSwitch`): the client plays its aggro sound.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Message)]
+#[message(server, opcode = ServerEntityAggroSwitch)]
+pub struct ServerEntityAggroSwitch {
+    pub unit_id: u32,
+    pub target_id: u32,
+}
+
+/// A player's own health, as only it is told (`ServerPlayerHealthUpdate`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Message)]
+#[message(server, opcode = ServerPlayerHealthUpdate)]
+pub struct ServerPlayerHealthUpdate {
+    pub unit_id: u32,
+    pub health: u32,
+    /// `UpdateHealthMask`.
+    #[field(bits = 18)]
+    pub mask: u32,
+}
+
 /// A unit's stand state changed (`ServerEntityStandState`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Message)]
 #[message(server, opcode = ServerEntityStandState)]

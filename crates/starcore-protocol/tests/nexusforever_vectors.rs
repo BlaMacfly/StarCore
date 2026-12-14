@@ -1265,3 +1265,80 @@ fn world_spell_messages() {
         },
     );
 }
+
+#[test]
+fn world_creature_messages() {
+    use starcore_protocol::Field;
+    use starcore_protocol::messages::combat::*;
+    use starcore_protocol::messages::entity::*;
+    use starcore_protocol::messages::player::*;
+    use starcore_protocol::messages::spell::*;
+    let v = vectors();
+    let e = &v["world_creatures"];
+
+    let data = bytes(&e["client_resurrect_accept"]);
+    let mut r = BitReader::new(&data);
+    let accept = <ClientResurrectAccept as message::ClientMessage>::read(&mut r).unwrap();
+    assert!(r.bytes_remaining() <= 1, "payload not fully read");
+    assert_eq!(
+        accept,
+        ClientResurrectAccept { unit_id: 4001, unknown1: 0x55, rez_type: u32::from(resurrection_type::WAKE_HERE) }
+    );
+
+    check(
+        e,
+        "experience_gained",
+        ServerExperienceGained {
+            total_xp_gained: 150,
+            rest_xp_amount: 50,
+            signature_xp_amount: 0,
+            reason: exp_reason::KILL_CREATURE,
+            unit_target: 5002,
+        },
+    );
+    check(
+        e,
+        "spell_update",
+        ServerSpellUpdate { spell4_base_id: 0x2ABCD, tier_index: 1, spec_index: 0, activated: true },
+    );
+    check(
+        e,
+        "player_health_update",
+        ServerPlayerHealthUpdate { unit_id: 4001, health: 367, mask: update_health_mask::FALL_DAMAGE },
+    );
+    check(e, "entity_aggro_switch", ServerEntityAggroSwitch { unit_id: 5002, target_id: 4001 });
+    check(
+        e,
+        "resurrection_show",
+        ServerResurrectionShow {
+            ghost_id: 4003,
+            rez_cost: 0,
+            time_until_rez_ms: 0,
+            dead: true,
+            show_rez_flags: resurrection_type::WAKE_HERE | resurrection_type::WAKE_HERE_SERVICE_TOKEN,
+            has_caster_rez_request: false,
+            time_until_wake_here_ms: 1_800_000,
+            time_until_force_rez_ms: 7,
+        },
+    );
+    check(
+        e,
+        "resurrection_update",
+        ServerResurrectionUpdate { show_rez_flags: resurrection_type::NONE, has_caster_rez_request: true },
+    );
+
+    let ghost = EntityModel::Ghost(GhostEntityModel {
+        name: "Étoile".into(),
+        race: 4,
+        class: 5,
+        sex: 1,
+        guild_name: "Nexus".into(),
+        guild_type: 1,
+        guild_ids: vec![0x0102_0304_0506_0708],
+        title: 0x3ABC,
+        ..Default::default()
+    });
+    let data = bytes(&e["ghost_model"]);
+    assert_eq!(written(|w| ghost.write_field(w, None)), data, "ghost_model");
+    assert_eq!(EntityModel::read_field(&mut BitReader::new(&data), None).unwrap(), ghost);
+}

@@ -266,6 +266,19 @@ pub struct ServerSpellAbilityCharges {
     pub ability_charge_count: u32,
 }
 
+/// A spell learnt, or its tier changed (`ServerSpellUpdate`): `Spell4Base` id, tier, action set.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Message)]
+#[message(server, opcode = ServerSpellUpdate)]
+pub struct ServerSpellUpdate {
+    #[field(bits = 18)]
+    pub spell4_base_id: u32,
+    #[field(bits = 4)]
+    pub tier_index: u8,
+    #[field(bits = 3)]
+    pub spec_index: u8,
+    pub activated: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

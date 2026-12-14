@@ -664,6 +664,32 @@ pub struct PlayerEntityModel {
     pub title: u16,
 }
 
+/// What a dead player's ghost looks like (`GhostEntityModel`): NexusForever's `GhostEntity` leaves the id, realm,
+/// group and bones empty.
+#[derive(Debug, Clone, Default, PartialEq, Field)]
+pub struct GhostEntityModel {
+    pub id: u64,
+    #[field(bits = 14)]
+    pub realm_id: u16,
+    pub name: String,
+    #[field(bits = 5)]
+    pub race: u8,
+    #[field(bits = 5)]
+    pub class: u8,
+    #[field(bits = 2)]
+    pub sex: u8,
+    pub group_id: u64,
+    pub guild_name: String,
+    #[field(bits = 4)]
+    pub guild_type: u8,
+    #[field(count = 5)]
+    pub guild_ids: Vec<u64>,
+    #[field(count = 6)]
+    pub bones: Vec<f32>,
+    #[field(bits = 14)]
+    pub title: u16,
+}
+
 /// `EntityType` values.
 pub mod entity_type {
     pub const NON_PLAYER: u8 = 0;
@@ -683,6 +709,7 @@ pub mod entity_type {
     pub const INSTANCE_PORTAL: u8 = 14;
     pub const BIND_POINT: u8 = 19;
     pub const PLAYER: u8 = 20;
+    pub const GHOST: u8 = 23;
     pub const SIMPLE_COLLIDABLE: u8 = 32;
 }
 
@@ -704,8 +731,8 @@ const OBJECT_MODELS: [u8; 5] = [
     entity_type::BIND_POINT,
 ];
 
-/// An entity's type (6 bits) and the model that goes with it: players, and the entity types of NexusForever's world
-/// database.
+/// An entity's type (6 bits) and the model that goes with it: players, their ghosts, and the entity types of
+/// NexusForever's world database.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EntityModel {
     /// `EntityType.Player` (20).
@@ -718,6 +745,8 @@ pub enum EntityModel {
     Object { entity_type: u8, creature_id: u32 },
     /// `InstancePortalEntityModel` (14).
     InstancePortal { creature_id: u32, remaining_time_ms: u32 },
+    /// `EntityType.Ghost` (23).
+    Ghost(GhostEntityModel),
 }
 
 impl EntityModel {
@@ -739,6 +768,7 @@ impl EntityModel {
             Self::Player(_) => entity_type::PLAYER,
             Self::Creature { entity_type, .. } | Self::Object { entity_type, .. } => *entity_type,
             Self::InstancePortal { .. } => entity_type::INSTANCE_PORTAL,
+            Self::Ghost(_) => entity_type::GHOST,
         }
     }
 }
@@ -763,12 +793,16 @@ impl Field for EntityModel {
                 w.write_bits(u64::from(*creature_id), 18);
                 w.write_u32(*remaining_time_ms);
             }
+            Self::Ghost(model) => model.write_field(w, None),
         }
     }
     fn read_field(r: &mut BitReader<'_>, _bits: Option<u32>) -> Result<Self, ReadError> {
         let entity_type = r.read_bits(6)? as u8;
         if entity_type == entity_type::PLAYER {
             return Ok(Self::Player(PlayerEntityModel::read_field(r, None)?));
+        }
+        if entity_type == entity_type::GHOST {
+            return Ok(Self::Ghost(GhostEntityModel::read_field(r, None)?));
         }
         if !CREATURE_MODELS.contains(&entity_type)
             && !OBJECT_MODELS.contains(&entity_type)
