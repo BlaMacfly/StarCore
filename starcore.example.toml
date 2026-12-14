@@ -41,6 +41,17 @@ password = ""
 name = "nexus_forever_chat"
 max_connections = 8
 
+[database.friendship]
+# NexusForever's friendship database, where friends, rivals, ignored characters and account friends are kept (StarCore
+# writes them there, like NexusForever's friendship server). Without this section, StarCore uses the character
+# database's server and credentials, with the name below.
+host = "127.0.0.1"
+port = 3306
+user = "nexusforever"
+password = ""
+name = "nexus_forever_friendship"
+max_connections = 8
+
 [sts]
 # STS server: password check (SRP6) and game tokens. The client connects to port 6600.
 enabled = true

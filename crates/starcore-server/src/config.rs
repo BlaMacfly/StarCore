@@ -32,6 +32,9 @@ pub struct Databases {
     /// NexusForever's chat database (`nexus_forever_chat`): the custom chat channels. Absent: on the character
     /// database's server, with its credentials (see [`Databases::chat`]).
     pub chat: Option<DatabaseConfig>,
+    /// NexusForever's friendship database (`nexus_forever_friendship`): friends, rivals, ignored characters and account
+    /// friends. Absent: on the character database's server, with its credentials (see [`Databases::friendship`]).
+    pub friendship: Option<DatabaseConfig>,
 }
 
 impl Databases {
@@ -46,6 +49,13 @@ impl Databases {
     pub fn chat(&self) -> DatabaseConfig {
         self.chat.clone().unwrap_or_else(|| DatabaseConfig { name: CHAT_DATABASE.into(), ..self.character.clone() })
     }
+
+    /// The friendship database's settings: those of `[database.friendship]`, else the character database's with the
+    /// friendship database's name.
+    pub fn friendship(&self) -> DatabaseConfig {
+        let default = || DatabaseConfig { name: FRIENDSHIP_DATABASE.into(), ..self.character.clone() };
+        self.friendship.clone().unwrap_or_else(default)
+    }
 }
 
 /// Database names used when the configuration leaves them empty (NexusForever's).
@@ -53,6 +63,7 @@ pub const AUTH_DATABASE: &str = "nexus_forever_auth";
 pub const CHARACTER_DATABASE: &str = "nexus_forever_character";
 pub const WORLD_DATABASE: &str = "nexus_forever_world";
 pub const CHAT_DATABASE: &str = "nexus_forever_chat";
+pub const FRIENDSHIP_DATABASE: &str = "nexus_forever_friendship";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -237,12 +248,13 @@ impl Default for LogSection {
 impl Config {
     pub fn parse(text: &str) -> Result<Self, toml::de::Error> {
         let mut config: Self = toml::from_str(text)?;
-        let Databases { auth, character, world, chat } = &mut config.database;
+        let Databases { auth, character, world, chat, friendship } = &mut config.database;
         for (database, name) in [
             (Some(auth), AUTH_DATABASE),
             (Some(character), CHARACTER_DATABASE),
             (world.as_mut(), WORLD_DATABASE),
             (chat.as_mut(), CHAT_DATABASE),
+            (friendship.as_mut(), FRIENDSHIP_DATABASE),
         ] {
             if let Some(database) = database
                 && database.name.is_empty()
@@ -326,6 +338,11 @@ mod tests {
         let config = Config::parse("[database.chat]\nport = 3600\n").unwrap();
         let chat = config.database.chat();
         assert_eq!((chat.name.as_str(), chat.port), (CHAT_DATABASE, 3600));
+        let friendship = Config::parse("[database.character]\nport = 3400\n").unwrap().database.friendship();
+        assert_eq!((friendship.name.as_str(), friendship.port), (FRIENDSHIP_DATABASE, 3400));
+        let config = Config::parse("[database.friendship]\nport = 3700\n").unwrap();
+        let friendship = config.database.friendship();
+        assert_eq!((friendship.name.as_str(), friendship.port), (FRIENDSHIP_DATABASE, 3700));
     }
 
     #[test]

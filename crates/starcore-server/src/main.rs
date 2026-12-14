@@ -16,7 +16,9 @@ use config::Config;
 use starcore_command::{Commands, Context as CommandContext, Shutdown};
 use starcore_database::rbac::role;
 use starcore_database::schema::{self, SchemaStatus};
-use starcore_database::{AuthDatabase, AuthStore, CharacterDatabase, CharacterStore, ChatDatabase, WorldDatabase};
+use starcore_database::{
+    AuthDatabase, AuthStore, CharacterDatabase, CharacterStore, ChatDatabase, FriendDatabase, WorldDatabase,
+};
 use starcore_locale::Language;
 use starcore_world::GameData;
 use std::collections::BTreeSet;
@@ -144,6 +146,13 @@ async fn connect_chat(config: &Config) -> anyhow::Result<ChatDatabase> {
         .with_context(|| format!("cannot connect to the chat database {} on {}:{}", db.name, db.host, db.port))
 }
 
+async fn connect_friendship(config: &Config) -> anyhow::Result<FriendDatabase> {
+    let db = config.database.friendship();
+    FriendDatabase::connect(&db)
+        .await
+        .with_context(|| format!("cannot connect to the friendship database {} on {}:{}", db.name, db.host, db.port))
+}
+
 /// A schema older than expected is an error; a newer one only a warning.
 fn require_schema(what: &str, expected: &str, status: SchemaStatus) -> anyhow::Result<()> {
     match status {
@@ -189,6 +198,22 @@ async fn connect_chat_checked(config: &Config) -> anyhow::Result<ChatDatabase> {
     Ok(database)
 }
 
+async fn connect_friendship_checked(config: &Config) -> anyhow::Result<FriendDatabase> {
+    let database = connect_friendship(config).await?;
+    let status = database.check_schema().await.context("cannot read the friendship database migrations")?;
+    require_schema("friendship", schema::FRIENDSHIP_MIGRATION, status)?;
+    Ok(database)
+}
+
+/// What the world server needs besides the auth database.
+struct WorldResources {
+    characters: CharacterDatabase,
+    world: WorldDatabase,
+    chat: ChatDatabase,
+    friendship: FriendDatabase,
+    game: Arc<GameData>,
+}
+
 fn load_game_data(config: &Config) -> anyhow::Result<GameData> {
     let tbl = config.world.data_directory.join("tbl");
     let started = std::time::Instant::now();
@@ -205,16 +230,19 @@ async fn run(config: Config) -> anyhow::Result<()> {
     }
     let database = connect_checked(&config).await?;
     let world = if config.world.enabled {
-        let characters = connect_character_checked(&config).await?;
-        let world_database = connect_world_checked(&config).await?;
-        let chat = connect_chat_checked(&config).await?;
-        Some((characters, world_database, chat, Arc::new(load_game_data(&config)?)))
+        Some(WorldResources {
+            characters: connect_character_checked(&config).await?,
+            world: connect_world_checked(&config).await?,
+            chat: connect_chat_checked(&config).await?,
+            friendship: connect_friendship_checked(&config).await?,
+            game: Arc::new(load_game_data(&config)?),
+        })
     } else {
         None
     };
     let shutdown = CancellationToken::new();
     let mut commands = Commands::new(database.clone(), config.world.default_role, Shutdown::new(shutdown.clone()));
-    if let Some((_, _, _, game)) = &world {
+    if let Some(WorldResources { game, .. }) = &world {
         let mut currencies: Vec<(u32, String)> =
             game.currencies.iter().map(|(&id, entry)| (id, entry.description.clone())).collect();
         currencies.sort_unstable();
@@ -233,25 +261,28 @@ async fn run(config: Config) -> anyhow::Result<()> {
             .with_context(|| format!("cannot listen on {}", config.auth.bind))?;
         servers.spawn(starcore_auth::serve(listener, database.clone(), config.auth.server_config(), shutdown.clone()));
     }
-    if let Some((characters, world_database, chat, game)) = &world {
+    if let Some(resources) = &world {
         let listener = TcpListener::bind(config.world.bind)
             .await
             .with_context(|| format!("cannot listen on {}", config.world.bind))?;
         let state = starcore_world::session::World::new(
             database.clone(),
-            characters.clone(),
-            Arc::clone(game),
+            resources.characters.clone(),
+            Arc::clone(&resources.game),
             config.world.server_config(),
         )
         .await
         .context("cannot read the character database")?
         .with_commands(commands.clone())
-        .with_world_store(world_database.clone())
+        .with_world_store(resources.world.clone())
         .await
         .context("cannot read the world database's loot")?
-        .with_chat_store(chat.clone())
+        .with_chat_store(resources.chat.clone())
         .await
-        .context("cannot read the chat database")?;
+        .context("cannot read the chat database")?
+        .with_friend_store(resources.friendship.clone())
+        .await
+        .context("cannot read the friendship database")?;
         servers.spawn(starcore_world::serve(listener, state, shutdown.clone()));
     }
     if config.soap.enabled {
@@ -274,10 +305,11 @@ async fn run(config: Config) -> anyhow::Result<()> {
     shutdown.cancel();
     while servers.join_next().await.is_some() {}
     database.pool().close().await;
-    if let Some((characters, world_database, chat, _)) = world {
-        characters.pool().close().await;
-        world_database.pool().close().await;
-        chat.pool().close().await;
+    if let Some(resources) = world {
+        resources.characters.pool().close().await;
+        resources.world.pool().close().await;
+        resources.chat.pool().close().await;
+        resources.friendship.pool().close().await;
     }
     Ok(())
 }
@@ -361,6 +393,14 @@ async fn check(config: &Config) -> anyhow::Result<()> {
         println!("Chat database {} on {}:{}: connected.", db.name, db.host, db.port);
         print_schema(schema::CHAT_MIGRATION, chat.check_schema().await?)?;
         println!("  custom chat channels (chat_channel): {}", chat.custom_channel_count().await?);
+        let friendship = connect_friendship(config).await?;
+        let db = config.database.friendship();
+        println!("Friendship database {} on {}:{}: connected.", db.name, db.host, db.port);
+        print_schema(schema::FRIENDSHIP_MIGRATION, friendship.check_schema().await?)?;
+        let (friendships, account_friendships) = friendship.friendship_counts().await?;
+        println!(
+            "  friendships (friendship): {friendships}; account friendships (friendship_account): {account_friendships}"
+        );
         let game = load_game_data(config)?;
         println!("Game tables in {}: loaded ({} items).", config.world.data_directory.display(), game.items.len());
     }
