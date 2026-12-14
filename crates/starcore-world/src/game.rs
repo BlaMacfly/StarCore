@@ -346,6 +346,7 @@ where
             tracing::info!(character = in_game.player.details.character.id, level, "level set by command");
             advance(connection, world, in_game, progress).await
         }
+        Action::CurrencyAdd { .. } => Ok(()),
     }
 }
 

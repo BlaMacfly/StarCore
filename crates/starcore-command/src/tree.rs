@@ -23,8 +23,8 @@ pub(crate) struct Node {
     pub(crate) permission: u32,
     /// Message id of its description.
     pub(crate) help: &'static str,
-    /// Its commands act on a player in the game (NexusForever's `CommandTarget(typeof(IPlayer))` on a category):
-    /// typed elsewhere, they get the invalid target answer.
+    /// It acts on a player in the game (NexusForever's `CommandTarget(typeof(IPlayer))`, on a category or a command):
+    /// typed elsewhere, it gets the invalid target answer.
     pub(crate) player_target: bool,
     pub(crate) kind: Kind,
 }
@@ -47,6 +47,8 @@ pub(crate) enum CommandId {
     ItemAdd,
     CharacterXp,
     CharacterLevel,
+    CurrencyCharacterAdd,
+    CurrencyCharacterList,
 }
 
 #[derive(Debug)]
@@ -176,6 +178,40 @@ pub(crate) static ROOT: &[Node] = &[
         ]),
     },
     Node {
+        names: &["currency"],
+        permission: permission::CURRENCY,
+        help: "cmd-currency",
+        player_target: false,
+        kind: Kind::Category(&[Node {
+            names: &["character"],
+            permission: permission::CURRENCY_CHARACTER,
+            help: "cmd-currency-character",
+            player_target: false,
+            kind: Kind::Category(&[
+                Node {
+                    names: &["add"],
+                    permission: permission::CURRENCY_CHARACTER_ADD,
+                    help: "cmd-currency-character-add",
+                    player_target: true,
+                    kind: Kind::Command(
+                        CommandId::CurrencyCharacterAdd,
+                        &[
+                            param("currencyId", "cmd-currency-character-add-id", ParamKind::Unsigned, false),
+                            param("amount", "cmd-currency-character-add-amount", ParamKind::Unsigned, false),
+                        ],
+                    ),
+                },
+                Node {
+                    names: &["list"],
+                    permission: permission::CURRENCY_CHARACTER_LIST,
+                    help: "cmd-currency-character-list",
+                    player_target: false,
+                    kind: Kind::Command(CommandId::CurrencyCharacterList, &[]),
+                },
+            ]),
+        }]),
+    },
+    Node {
         names: &["help", "h", "?"],
         permission: permission::HELP,
         help: "cmd-help",
@@ -295,6 +331,9 @@ impl Walk<'_> {
             }
             Kind::Command(command, list) => {
                 self.output.path = params.trail();
+                if node.player_target && !self.player {
+                    return Err(Failure::InvalidTarget);
+                }
                 let mut values = Vec::with_capacity(list.len());
                 for param in list.iter() {
                     if params.is_empty() {

@@ -20,6 +20,8 @@ pub enum Action {
     CharacterXp { amount: u32 },
     /// `character level`: `XpManager.SetLevel`.
     CharacterLevel { level: u32 },
+    /// `currency character add`: `CurrencyManager.CurrencyAddAmount`, as loot.
+    CurrencyAdd { currency: u32, amount: u32 },
 }
 
 /// The output of one command line, in one language.

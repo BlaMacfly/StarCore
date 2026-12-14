@@ -24,6 +24,7 @@ use params::{Params, format_duration};
 use starcore_database::AuthStore;
 use starcore_locale::{Language, tr};
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use tree::{CommandId, Invocation, Value, Walk};
 
 /// Who runs a command: what they may do and their language.
@@ -42,11 +43,19 @@ pub struct Commands<A> {
     /// Role given by `account create` without a role (NexusForever's `RealmConfig.DefaultRole`).
     default_role: u32,
     shutdown: Shutdown,
+    /// The currencies `currency character list` lists: id and name (`CurrencyType`).
+    currencies: Arc<[(u32, String)]>,
 }
 
 impl<A: AuthStore> Commands<A> {
     pub fn new(auth: A, default_role: u32, shutdown: Shutdown) -> Self {
-        Self { auth, default_role, shutdown }
+        Self { auth, default_role, shutdown, currencies: Arc::new([]) }
+    }
+
+    /// The currencies of the game, for `currency character list`: id and name, by id.
+    pub fn with_currencies(mut self, currencies: Vec<(u32, String)>) -> Self {
+        self.currencies = currencies.into();
+        self
     }
 
     pub fn shutdown(&self) -> &Shutdown {
@@ -143,6 +152,18 @@ impl<A: AuthStore> Commands<A> {
             CommandId::CharacterLevel => {
                 let Some(Value::Unsigned(level)) = values.next() else { return Err("no level".into()) };
                 output.actions.push(Action::CharacterLevel { level });
+            }
+            CommandId::CurrencyCharacterAdd => {
+                let (Some(Value::Unsigned(currency)), Some(Value::Unsigned(amount))) = (values.next(), values.next())
+                else {
+                    return Err("no currency or amount".into());
+                };
+                output.actions.push(Action::CurrencyAdd { currency, amount });
+            }
+            CommandId::CurrencyCharacterList => {
+                for (id, name) in self.currencies.iter() {
+                    output.info(tr!(language, "currency-entry", id = id.to_string(), name = name.as_str()));
+                }
             }
             CommandId::RealmShutdownCancel => {
                 if self.shutdown.cancel() {
@@ -250,6 +271,7 @@ mod tests {
                 "Showing help for: help",
                 "Category: acc, account - A collection of commands to modify game accounts.",
                 "Category: character - A collection of commands to manage a character.",
+                "Category: currency - A collection of commands to modify account and character currency.",
                 "Category: help, h, ? - Display help information for supplied category or command.",
                 "Category: item - A collection of commands to manage items for a character.",
                 "Category: realm - A collection of commands to manage the realm.",
@@ -393,6 +415,43 @@ mod tests {
                 "Parameter: level - Level to set character.",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn currencies_are_listed_and_added_to_the_player_who_typed_the_command() {
+        let (commands, _) = commands();
+        let commands = commands.with_currencies(vec![(1, "Credits".into()), (15, "War Coin".into())]);
+        let all = all();
+        let output = commands
+            .execute(
+                Context { permissions: &all, language: Language::English, player: true },
+                "currency character add 1 250",
+            )
+            .await;
+        assert_eq!(
+            (output.actions.as_slice(), output.path.as_str()),
+            ([Action::CurrencyAdd { currency: 1, amount: 250 }].as_slice(), "currency character add")
+        );
+        assert_eq!(
+            lines(&commands, &all, "currency character add 1 250").await,
+            ["! Invalid target for this command!"]
+        );
+        let output = commands
+            .execute(
+                Context { permissions: &all, language: Language::English, player: true },
+                "currency character add 1",
+            )
+            .await;
+        assert!(output.actions.is_empty());
+        assert_eq!(output.lines[0].text, INVALID[2..]);
+        assert_eq!(lines(&commands, &all, "currency character list").await, ["ID 1: Credits", "ID 15: War Coin"]);
+        let french = commands
+            .execute(
+                Context { permissions: &all, language: Language::French, player: false },
+                "currency character list",
+            )
+            .await;
+        assert_eq!(french.lines[1].text, "ID 15 : War Coin");
     }
 
     #[tokio::test]
