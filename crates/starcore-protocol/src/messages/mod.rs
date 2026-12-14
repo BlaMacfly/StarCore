@@ -8,6 +8,7 @@ pub mod entity;
 pub mod item;
 pub mod loot;
 pub mod player;
+pub mod quest;
 pub mod shared;
 pub mod spell;
 pub mod vendor;

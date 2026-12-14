@@ -1482,3 +1482,93 @@ fn world_loot_and_vendor_messages() {
     );
     check(e, "generic_error", ServerGenericError { error: generic_error::VENDOR_NOT_ENOUGH_CASH });
 }
+
+#[test]
+fn world_quest_messages() {
+    use starcore_protocol::messages::player::{ItemLocation, ServerQuestInit};
+    use starcore_protocol::messages::quest::*;
+    let v = vectors();
+    let e = &v["world_quest"];
+
+    fn client<M: message::ClientMessage + std::fmt::Debug>(e: &Value, key: &str) -> M {
+        let data = bytes(&e[key]);
+        let mut r = BitReader::new(&data);
+        let read = M::read(&mut r).unwrap();
+        assert!(r.bytes_remaining() <= 1, "{key}: payload not fully read");
+        read
+    }
+    assert_eq!(
+        client::<ClientQuestAccept>(e, "client_quest_accept"),
+        ClientQuestAccept { item_location: ItemLocation { location: NO_ITEM_LOCATION, bag_index: 0 }, quest_id: 5123 }
+    );
+    assert_eq!(
+        client::<ClientQuestComplete>(e, "client_quest_complete"),
+        ClientQuestComplete { quest_id: 5123, reward_selection: 4321, is_communicator_msg: true }
+    );
+    assert_eq!(client::<ClientQuestAbandon>(e, "client_quest_abandon"), ClientQuestAbandon { quest_id: 5123 });
+    assert_eq!(
+        client::<ClientQuestSetTracked>(e, "client_quest_set_tracked"),
+        ClientQuestSetTracked { quest_id: 5123, tracked: true }
+    );
+    assert_eq!(
+        client::<ClientQuestSetIgnore>(e, "client_quest_set_ignore"),
+        ClientQuestSetIgnore { quest_id: 5123, ignore: true }
+    );
+    assert_eq!(client::<ClientQuestRetry>(e, "client_quest_retry"), ClientQuestRetry { quest_id: 5123 });
+    assert_eq!(
+        client::<ClientCommunicatorAction>(e, "client_communicator_action"),
+        ClientCommunicatorAction { quest_id: 5123, engaged: true }
+    );
+    assert_eq!(
+        client::<ClientActivateUnitCast>(e, "client_activate_unit_cast"),
+        ClientActivateUnitCast { client_spell_cast_unique_id: 77, unit_id: 5002 }
+    );
+    assert_eq!(client::<ClientActivateUnit>(e, "client_activate_unit"), ClientActivateUnit { unit_id: 5002 });
+
+    check(
+        e,
+        "quest_init",
+        ServerQuestInit {
+            completed: vec![
+                QuestComplete { quest_id: 5123, completed_today: true },
+                QuestComplete { quest_id: 12, completed_today: false },
+            ],
+            inactive: vec![QuestInactive { quest_id: 0x7FFF, state: quest_state::MENTIONED }],
+            active: vec![
+                QuestActive {
+                    quest_id: 4000,
+                    state: quest_state::ACCEPTED,
+                    quest_objective_id: 0x0102_0304,
+                    flags: quest_state_flags::TRACKED,
+                    objectives: vec![
+                        QuestObjectiveProgress { progress: 3, time_elapsed: 5 },
+                        QuestObjectiveProgress { progress: 1000, time_elapsed: 0x0A0B_0C0D },
+                    ],
+                    quest_time_elapsed: 90000,
+                },
+                QuestActive { quest_id: 4001, state: quest_state::ACHIEVED, ..Default::default() },
+            ],
+            daily_random_seed: 0x1122_3344_5566_7788,
+        },
+    );
+    check(
+        e,
+        "quest_state_change",
+        ServerQuestStateChange {
+            quest_id: 5123,
+            quest_state: u32::from(quest_state::BOTCHED),
+            quest_objective_id: 0x0102_0304,
+        },
+    );
+    check(
+        e,
+        "quest_objective_update",
+        ServerQuestObjectiveUpdate { quest_id: 5123, quest_objective_index: 2, completed: 750 },
+    );
+    check(e, "dialog_start", ServerDialogStart { dialog_unit_id: 5002, unused: true });
+    check(
+        e,
+        "communicator_message",
+        ServerCommunicatorMessage { communicator_messages_id: 0x4ABC, check_conditions: true },
+    );
+}

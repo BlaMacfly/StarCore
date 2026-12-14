@@ -604,6 +604,22 @@
     "entity_stand_state": "8A130000C3AB03",
     "combat_log_deflect": "91D0070000C5090080E65505"
   },
+  "world_quest": {
+    "client_quest_accept": "2C010000000628",
+    "client_quest_complete": "03947048",
+    "client_quest_abandon": "0314",
+    "client_quest_set_tracked": "0394",
+    "client_quest_set_ignore": "0394",
+    "client_quest_retry": "0314",
+    "client_communicator_action": "0394",
+    "client_activate_unit_cast": "4D0000008A130000",
+    "client_activate_unit": "8A130000",
+    "quest_init": "0200000003940C0001000000FFFF12000000007D04C180408000000080000000C000000000FA000000E45700400100004003C38242E8430000000000000000000000000000000010EFCCAA8866442200",
+    "quest_state_change": "03140200000082018100",
+    "quest_objective_update": "03140100000077010000",
+    "dialog_start": "8A13000001",
+    "communicator_message": "BCCA"
+  },
   "verifier_signed_bytes": "45682B4F4A971E8363692A8072AA8C80BCEDF2171F3CA00E18850F191251280E64A66A5EFFFB74D453CAF234E8F887E695A05F869C5E6D7CC26A25A8B2F11355A10FAEC4D8FDFA2423877E5D5F3D0353F37977A364FAE42441850F5CB5DB2B6014FCCFE86405E33092209EC2D07CC2863F6CE7815E2B37B926EB977545BA1CC300",
   "world_creatures": {
     "client_resurrect_accept": "A10F0000D500000000",

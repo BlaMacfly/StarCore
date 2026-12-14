@@ -1355,6 +1355,86 @@ string StsReply(uint statusCode, string status, StsWritable message, uint sequen
     };
 }
 
+// ---------------------------------------------------------------- world server: quests and the communicator
+{
+    T ReadClient<T>(byte[] data) where T : IReadable, new()
+    {
+        var message = new T();
+        using var reader = new GamePacketReader(new MemoryStream(data));
+        message.Read(reader);
+        return message;
+    }
+
+    byte[] clientAccept = Bits(w => { w.Write(300u, 9u); w.Write(0u); w.Write((ushort)5123, 15u); });
+    var acceptRead = ReadClient<W.ClientQuestAccept>(clientAccept);
+    if ((uint)acceptRead.ItemLocation.Location != 300u || acceptRead.QuestId != 5123)
+        throw new Exception("ClientQuestAccept");
+    byte[] clientComplete = Bits(w => { w.Write((ushort)5123, 15u); w.Write((ushort)4321, 15u); w.Write(true); });
+    var completeRead = ReadClient<W.ClientQuestComplete>(clientComplete);
+    if (completeRead.QuestId != 5123 || completeRead.RewardSelection != 4321 || !completeRead.IsCommunicatorMsg)
+        throw new Exception("ClientQuestComplete");
+    byte[] clientAbandon = Bits(w => w.Write((ushort)5123, 15u));
+    if (ReadClient<W.ClientQuestAbandon>(clientAbandon).QuestId != 5123)
+        throw new Exception("ClientQuestAbandon");
+    byte[] clientTracked = Bits(w => { w.Write((ushort)5123, 15u); w.Write(true); });
+    var trackedRead = ReadClient<W.ClientQuestSetTracked>(clientTracked);
+    if (trackedRead.QuestId != 5123 || !trackedRead.Tracked)
+        throw new Exception("ClientQuestSetTracked");
+    byte[] clientIgnore = Bits(w => { w.Write((ushort)5123, 15u); w.Write(true); });
+    var ignoreRead = ReadClient<W.ClientQuestSetIgnore>(clientIgnore);
+    if (ignoreRead.QuestId != 5123 || !ignoreRead.Ignore)
+        throw new Exception("ClientQuestSetIgnore");
+    byte[] clientRetry = Bits(w => w.Write((ushort)5123, 15u));
+    if (ReadClient<W.ClientQuestRetry>(clientRetry).QuestId != 5123)
+        throw new Exception("ClientQuestRetry");
+    byte[] clientCommunicator = Bits(w => { w.Write(5123u, 15u); w.Write(true); });
+    var communicatorRead = ReadClient<W.ClientCommunicatorAction>(clientCommunicator);
+    if (communicatorRead.QuestId != 5123u || !communicatorRead.Engaged)
+        throw new Exception("ClientCommunicatorAction");
+    byte[] clientActivateCast = Bits(w => { w.Write(77u); w.Write(5002u); });
+    var activateCastRead = ReadClient<W.Spell.ClientActivateUnitCast>(clientActivateCast);
+    if (activateCastRead.ClientSpellCastUniqueId != 77u || activateCastRead.UnitId != 5002u)
+        throw new Exception("ClientActivateUnitCast");
+    byte[] clientActivate = Bits(w => w.Write(5002u));
+    if (ReadClient<W.Spell.ClientActivateUnit>(clientActivate).UnitId != 5002u)
+        throw new Exception("ClientActivateUnit");
+
+    var init = new W.ServerQuestInit { DailyRandomSeed = 0x1122334455667788ul };
+    init.Completed.Add(new W.ServerQuestInit.QuestComplete { QuestId = 5123, CompletedToday = true });
+    init.Completed.Add(new W.ServerQuestInit.QuestComplete { QuestId = 12, CompletedToday = false });
+    init.Inactive.Add(new W.ServerQuestInit.QuestInactive { QuestId = 0x7FFF, State = GS.Quest.QuestState.Mentioned });
+    var active = new W.ServerQuestInit.QuestActive
+    {
+        QuestId = 4000,
+        State = GS.Quest.QuestState.Accepted,
+        QuestObjectiveId = 0x01020304,
+        Flags = GS.Quest.QuestStateFlags.Tracked,
+        QuestTimeElapsed = 90000,
+    };
+    active.Objectives.Add(new W.ServerQuestInit.QuestActive.Objective { Progress = 3, TimeElapsed = 5 });
+    active.Objectives.Add(new W.ServerQuestInit.QuestActive.Objective { Progress = 1000, TimeElapsed = 0x0A0B0C0D });
+    init.Active.Add(active);
+    init.Active.Add(new W.ServerQuestInit.QuestActive { QuestId = 4001, State = GS.Quest.QuestState.Achieved });
+
+    root["world_quest"] = new JsonObject
+    {
+        ["client_quest_accept"] = Hex(clientAccept),
+        ["client_quest_complete"] = Hex(clientComplete),
+        ["client_quest_abandon"] = Hex(clientAbandon),
+        ["client_quest_set_tracked"] = Hex(clientTracked),
+        ["client_quest_set_ignore"] = Hex(clientIgnore),
+        ["client_quest_retry"] = Hex(clientRetry),
+        ["client_communicator_action"] = Hex(clientCommunicator),
+        ["client_activate_unit_cast"] = Hex(clientActivateCast),
+        ["client_activate_unit"] = Hex(clientActivate),
+        ["quest_init"] = Hex(Bits(init.Write)),
+        ["quest_state_change"] = Hex(Bits(new W.ServerQuestStateChange { QuestId = 5123, QuestState = GS.Quest.QuestState.Botched, QuestObjectiveId = 0x01020304 }.Write)),
+        ["quest_objective_update"] = Hex(Bits(new W.ServerQuestObjectiveUpdate { QuestId = 5123, QuestObjectiveIndex = 2, Completed = 750 }.Write)),
+        ["dialog_start"] = Hex(Bits(new W.ServerDialogStart { DialogUnitId = 5002, Unused = true }.Write)),
+        ["communicator_message"] = Hex(Bits(new W.Story.ServerCommunicatorMessage { CommunicatorMessagesId = 0x4ABC, CheckConditions = true }.Write)),
+    };
+}
+
 // ---------------------------------------------------------------- password provider (account creation)
 {
     byte[] s = Pattern(16, 17, 3);

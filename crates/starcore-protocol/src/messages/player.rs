@@ -403,9 +403,9 @@ pub struct ServerAccountCurrencyGrant {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Message)]
 #[message(server, opcode = ServerQuestInit)]
 pub struct ServerQuestInit {
-    pub completed: NoEntries,
-    pub inactive: NoEntries,
-    pub active: NoEntries,
+    pub completed: Vec<super::quest::QuestComplete>,
+    pub inactive: Vec<super::quest::QuestInactive>,
+    pub active: Vec<super::quest::QuestActive>,
     pub daily_random_seed: u64,
 }
 
@@ -548,6 +548,7 @@ pub struct ClientResurrectAccept {
 pub mod exp_reason {
     pub const CHEAT: u32 = 1;
     pub const KILL_CREATURE: u32 = 2;
+    pub const QUEST: u32 = 3;
 }
 
 /// Experience a player gained (`ServerExperienceGained`): the total counts the rest and signature bonuses.
