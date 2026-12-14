@@ -8,9 +8,9 @@ use starcore_command::{Commands, Shutdown};
 use starcore_crypto::srp6::generate_salt_and_verifier;
 use starcore_database::rbac::{permission, role};
 use starcore_database::{
-    AuthStore, CharacterSummary, ChatCharacter, DeletionBlockers, LogoutSave, LootGroup, LootItem, LootTables,
-    MemoryAuthStore, MemoryCharacterStore, MemoryChatStore, MemoryWorldStore, Realm, RealmMessageRow, StartLocation,
-    Vendor, VendorItem, WorldEntity,
+    AuthStore, CharacterSummary, ChatCharacter, DeletionBlockers, FriendRows, LogoutSave, LootGroup, LootItem,
+    LootTables, MemoryAuthStore, MemoryCharacterStore, MemoryChatStore, MemoryFriendStore, MemoryWorldStore, Realm,
+    RealmMessageRow, StartLocation, Vendor, VendorItem, WorldEntity,
 };
 use starcore_protocol::Opcode;
 use starcore_protocol::message::{Packet, ServerMessageRead};
@@ -28,6 +28,23 @@ use starcore_protocol::messages::entity::{
     ClientCommands, ClientEntityCommand, EntityCommand, EntityModel, PackedVector3, ServerEntityCommand,
     ServerEntityCreate, ServerEntityDestroy, ServerEntityPropertiesUpdate, ServerEntityStatUpdateInteger,
     ServerEntityVisualUpdate, ServerMovementControl, ServerSetUnitPathType, entity_type,
+};
+use starcore_protocol::messages::friendship::{
+    AccountFriend, ClientFriendshipAccountAddByEmail, ClientFriendshipAccountInviteResponse,
+    ClientFriendshipAccountPersonalPresenceChange, ClientFriendshipAccountSetPrivateData,
+    ClientFriendshipAccountSetPublicDisplayName, ClientFriendshipAccountSetPublicNote, ClientFriendshipAddByName,
+    ClientFriendshipBlock, ClientFriendshipGetLocations, ClientFriendshipInviteMarkSeen,
+    ClientFriendshipInviteResponse, ClientFriendshipRemoveByIdentity, ClientFriendshipSetNoteByIdentity,
+    ServerFriendshipAccountDisplayNameUpdate, ServerFriendshipAccountInviteList, ServerFriendshipAccountInviteRemove,
+    ServerFriendshipAccountLastOnlineUpdate, ServerFriendshipAccountList, ServerFriendshipAccountPersonalStatus,
+    ServerFriendshipAccountPresenceUpdate, ServerFriendshipAccountPrivateNote, ServerFriendshipAccountPublicNote,
+    ServerFriendshipAccountUpdate, ServerFriendshipAdd, ServerFriendshipInviteList, ServerFriendshipInviteRemove,
+    ServerFriendshipLastOnlineUpdate, ServerFriendshipList, ServerFriendshipLocationUpdate, ServerFriendshipRemove,
+    ServerFriendshipResult, ServerFriendshipSetNote, ServerFriendshipTypeUpdate, friendship_response,
+    friendship_result, friendship_type, presence,
+};
+use starcore_protocol::messages::info::{
+    ClientPlayerInfoRequest, ServerPlayerInfoBasicResponse, ServerPlayerInfoFullResponse, request_type,
 };
 use starcore_protocol::messages::item::{
     ClientItemDelete, ClientItemMove, ClientItemSplit, ServerItemDelete, ServerItemStackCountUpdate, ServerItemSwap,
@@ -52,7 +69,8 @@ use starcore_protocol::messages::vendor::{
 };
 use starcore_protocol::messages::who::{ClientWhoRequest, ServerWhoResponse, WhoParameter, who_result};
 use starcore_protocol::messages::world::{
-    AccountTier, CharacterModifyResult, CharacterSelectResult, ClientCharacterCreate, Customisations, RealmStatus,
+    AccountTier, CharacterModifyResult, CharacterSelectResult, ClientCharacterCreate, Customisations, Identity,
+    RealmStatus,
 };
 use starcore_sts::StsConfig;
 use starcore_testkit::{AuthClient, AuthOutcome, StsClient, WorldClient};
@@ -89,6 +107,8 @@ struct Servers {
     world_entities: MemoryWorldStore,
     /// The chat database.
     chat: MemoryChatStore,
+    /// The friendship database.
+    friends: MemoryFriendStore,
     account_id: u32,
     other_account_id: u32,
     sts: SocketAddr,
@@ -163,6 +183,7 @@ impl Servers {
         let world_entities = MemoryWorldStore::new();
         world_entities.set_loot(loot);
         let chat = MemoryChatStore::new();
+        let friends = MemoryFriendStore::new();
         let world_state = World::new(store.clone(), characters.clone(), Arc::new(game), config)
             .await
             .unwrap()
@@ -172,9 +193,24 @@ impl Servers {
             .unwrap()
             .with_chat_store(chat.clone())
             .await
+            .unwrap()
+            .with_friend_store(friends.clone())
+            .await
             .unwrap();
         tokio::spawn(starcore_world::serve(world_listener, world_state, shutdown.clone()));
-        Self { store, characters, world_entities, chat, account_id, other_account_id, sts, auth, world, shutdown }
+        Self {
+            store,
+            characters,
+            world_entities,
+            chat,
+            friends,
+            account_id,
+            other_account_id,
+            sts,
+            auth,
+            world,
+            shutdown,
+        }
     }
 
     /// STS then Auth: the realm hand-off.
@@ -1622,4 +1658,212 @@ async fn quests_are_taken_done_handed_in_and_saved() {
         init.active.iter().map(|q| (q.quest_id, q.state, q.objectives[0].progress)).collect::<Vec<_>>(),
         [(12, ACHIEVED, 1000)]
     );
+}
+
+/// The friendship database, once the world has written what `done` waits for.
+async fn friends_written(friends: &MemoryFriendStore, done: impl Fn(&FriendRows) -> bool) -> FriendRows {
+    for _ in 0..250 {
+        let rows = friends.snapshot();
+        if done(&rows) {
+            return rows;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("friendship database not written: {:?}", friends.snapshot());
+}
+
+/// Reads past what comes, and fails if it is a chat line.
+async fn hears_nothing(client: &mut WorldClient) {
+    while let Some(packet) = client.try_receive(Duration::from_millis(300)).await.unwrap() {
+        assert_ne!(packet.opcode, Opcode::ServerChat as u16, "a line came through");
+    }
+}
+
+#[tokio::test]
+async fn players_befriend_ignore_and_meet_as_accounts() {
+    let servers = Servers::start().await;
+    let mut first = servers.world_client().await;
+    first.create_character(&create(1, "Étoile Filante")).await.unwrap();
+    let mut second = servers.world_client_for(OTHER_EMAIL).await;
+    second.create_character(&create(1, "Gamma Ray")).await.unwrap();
+    let entry = first.enter_world(1).await.unwrap();
+    // Nobody yet, and available.
+    assert!(find::<ServerFriendshipList>(&entry).friends.is_empty());
+    let status: ServerFriendshipAccountPersonalStatus = find(&entry);
+    assert_eq!((status.presence, status.block_stranger_requests), (presence::AVAILABLE, false));
+    first.send(&ClientEnteredWorld { world_zone_id: 0 }).await.unwrap();
+    first.expect::<ServerPlayerEnteredWorld>().await.unwrap();
+    second.enter_world(2).await.unwrap();
+    second_arrival(&mut first).await;
+    second.send(&ClientEnteredWorld { world_zone_id: 0 }).await.unwrap();
+    second.expect::<ServerPlayerEnteredWorld>().await.unwrap();
+    let (me, them) = (Identity { realm_id: 1, id: 1 }, Identity { realm_id: 1, id: 2 });
+
+    // A friend invite by name, which the other player receives; again, nobody, or oneself: refused.
+    let add = |name: &str, friendship_type, note: &str| ClientFriendshipAddByName {
+        name: name.into(),
+        realm_name: String::new(),
+        friendship_type,
+        note: note.into(),
+    };
+    first.send(&add("gamma ray", friendship_type::FRIEND, "Salut")).await.unwrap();
+    let invites: ServerFriendshipInviteList = second.expect().await.unwrap();
+    let invite = &invites.invites[0];
+    assert_eq!(
+        (invite.invite_id, invite.identity, invite.name.as_str(), invite.note.as_str(), invite.seen, invite.level),
+        (1, me, "Étoile Filante", "Salut", 0, 1)
+    );
+    assert!((6.99..=7.0).contains(&invite.expiry_in_days), "a week: {}", invite.expiry_in_days);
+    for (name, result) in [
+        ("Gamma Ray", friendship_result::PLAYER_QUEUED_REQUESTS),
+        ("Personne", friendship_result::PLAYER_NOT_FOUND),
+        ("ÉTOILE FILANTE", friendship_result::CANNOT_INVITE_SELF),
+    ] {
+        first.send(&add(name, friendship_type::FRIEND, "")).await.unwrap();
+        assert_eq!(first.expect::<ServerFriendshipResult>().await.unwrap().result, result, "{name}");
+    }
+
+    // Seen, then accepted both ways: each has the other as a friend.
+    second.send(&ClientFriendshipInviteMarkSeen { invite_ids: vec![1] }).await.unwrap();
+    assert_eq!(second.expect::<ServerFriendshipInviteList>().await.unwrap().invites[0].seen, 1);
+    let response = ClientFriendshipInviteResponse { invite_id: 1, response: friendship_response::MUTUAL };
+    second.send(&response).await.unwrap();
+    let added = first.expect::<ServerFriendshipAdd>().await.unwrap().friend;
+    assert_eq!((added.friendship_id, added.identity, added.friendship_type), (1, them, friendship_type::FRIEND));
+    let added = second.expect::<ServerFriendshipAdd>().await.unwrap().friend;
+    assert_eq!((added.friendship_id, added.identity), (2, me));
+    assert_eq!(second.expect::<ServerFriendshipInviteRemove>().await.unwrap().invite_id, 1);
+
+    // A note, one too long; a rival too, then not any more; where the friend is.
+    first.send(&ClientFriendshipSetNoteByIdentity { identity: them, note: "Mon pote".into() }).await.unwrap();
+    let note: ServerFriendshipSetNote = first.expect().await.unwrap();
+    assert_eq!((note.friendship_id, note.note.as_str()), (1, "Mon pote"));
+    first.send(&ClientFriendshipSetNoteByIdentity { identity: them, note: "x".repeat(33) }).await.unwrap();
+    assert_eq!(first.expect::<ServerFriendshipResult>().await.unwrap().result, friendship_result::INVALID_NOTE);
+    first.send(&add("Gamma Ray", friendship_type::RIVAL, "")).await.unwrap();
+    let rival: ServerFriendshipTypeUpdate = first.expect().await.unwrap();
+    assert_eq!((rival.friendship_id, rival.friendship_type), (1, friendship_type::FRIEND_AND_RIVAL));
+    let remove = |identity, friendship_type| ClientFriendshipRemoveByIdentity { identity, friendship_type };
+    first.send(&remove(them, friendship_type::RIVAL)).await.unwrap();
+    assert_eq!(first.expect::<ServerFriendshipTypeUpdate>().await.unwrap().friendship_type, friendship_type::FRIEND);
+    first.send(&ClientFriendshipGetLocations { friends: vec![them], account_friend_ids: vec![] }).await.unwrap();
+    let locations: ServerFriendshipLocationUpdate = first.expect().await.unwrap();
+    assert_eq!(locations.locations.0.iter().map(|&(id, _)| id).collect::<Vec<_>>(), [1]);
+
+    // Ignored (StarCore): the ignored player's whispers fail and its lines do not come through.
+    second.send(&add("Étoile Filante", friendship_type::IGNORE, "")).await.unwrap();
+    let ignored: ServerFriendshipTypeUpdate = second.expect().await.unwrap();
+    assert_eq!((ignored.friendship_id, ignored.friendship_type), (2, friendship_type::IGNORE));
+    let whisper = |chat_message_id| ClientChatWhisper {
+        to_name: "Gamma Ray".into(),
+        message: "Tu m'entends ?".into(),
+        chat_message_id,
+        ..Default::default()
+    };
+    first.send(&whisper(1)).await.unwrap();
+    first.expect::<ServerChatWhisperFail>().await.unwrap();
+    first.send(&say("Ohé !", 2)).await.unwrap();
+    first.expect::<ServerChatAccept>().await.unwrap();
+    first.send(&chat(Channel { channel_type: channel::TRADE, chat_id: 0 }, "À vendre", 3)).await.unwrap();
+    first.expect::<ServerChatAccept>().await.unwrap();
+    hears_nothing(&mut second).await;
+    second.send(&remove(me, friendship_type::IGNORE)).await.unwrap();
+    assert_eq!(second.expect::<ServerFriendshipRemove>().await.unwrap().friendship_id, 2);
+    first.send(&whisper(4)).await.unwrap();
+    first.expect::<ServerChatAccept>().await.unwrap();
+    assert_eq!(second.expect::<ServerChat>().await.unwrap().text, "Tu m'entends ?");
+
+    // Account friends, by email: refused while the other account blocks requests.
+    let by_email = ClientFriendshipAccountAddByEmail { email: OTHER_EMAIL.to_uppercase(), note: "Compte".into() };
+    second.send(&ClientFriendshipBlock { block_friend_requests: true }).await.unwrap();
+    first.send(&by_email).await.unwrap();
+    let refused = first.expect::<ServerFriendshipResult>().await.unwrap().result;
+    assert_eq!(refused, friendship_result::BLOCKED_FOR_STRANGERS);
+    second.send(&ClientFriendshipBlock { block_friend_requests: false }).await.unwrap();
+    first.send(&by_email).await.unwrap();
+    let invites: ServerFriendshipAccountInviteList = second.expect().await.unwrap();
+    let invite = &invites.invites[0];
+    assert_eq!(
+        (invites.account_id, invite.account_friend_invite_id, invite.display_name.as_str(), invite.note.as_str()),
+        (servers.other_account_id, 1, EMAIL, "Compte")
+    );
+    let accept = ClientFriendshipAccountInviteResponse { account_friend_invite_id: 1, accept: true };
+    second.send(&accept).await.unwrap();
+    let friends: ServerFriendshipAccountList = first.expect().await.unwrap();
+    let AccountFriend { account_id, account_friend_id, display_name, presence, characters, .. } = &friends.friends[0];
+    assert_eq!(
+        (*account_id, *account_friend_id, display_name.as_str(), *presence),
+        (servers.other_account_id, 1, OTHER_EMAIL, presence::AVAILABLE)
+    );
+    assert_eq!(characters.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Gamma Ray"]);
+    let friends: ServerFriendshipAccountList = second.expect().await.unwrap();
+    assert_eq!((friends.friends[0].account_id, friends.friends[0].account_friend_id), (servers.account_id, 2));
+    assert_eq!(second.expect::<ServerFriendshipAccountInviteRemove>().await.unwrap().account_friend_invite_id, 1);
+
+    // A nickname, which only one account may have; a presence; a public note; a private note.
+    second.send(&ClientFriendshipAccountSetPublicDisplayName { display_name: "Gamma".into() }).await.unwrap();
+    for client in [&mut second, &mut first] {
+        let renamed: ServerFriendshipAccountDisplayNameUpdate = client.expect().await.unwrap();
+        assert_eq!((renamed.account_id, renamed.display_name.as_str()), (servers.other_account_id, "Gamma"));
+    }
+    first.send(&ClientFriendshipAccountSetPublicDisplayName { display_name: "gamma".into() }).await.unwrap();
+    assert_eq!(first.expect::<ServerFriendshipResult>().await.unwrap().result, friendship_result::NAME_UNAVAILABLE);
+    second.send(&ClientFriendshipAccountPersonalPresenceChange { presence: presence::BUSY }).await.unwrap();
+    for client in [&mut second, &mut first] {
+        assert_eq!(client.expect::<ServerFriendshipAccountPresenceUpdate>().await.unwrap().presence, presence::BUSY);
+    }
+    second.send(&ClientFriendshipAccountSetPublicNote { public_note: "En raid".into() }).await.unwrap();
+    assert_eq!(first.expect::<ServerFriendshipAccountPublicNote>().await.unwrap().public_note, "En raid");
+    let private = ClientFriendshipAccountSetPrivateData {
+        account_friend_id: 1,
+        private_note: "Ami de guilde".into(),
+        ..Default::default()
+    };
+    first.send(&private).await.unwrap();
+    let note: ServerFriendshipAccountPrivateNote = first.expect().await.unwrap();
+    assert_eq!((note.account_id, note.private_note.as_str()), (servers.other_account_id, "Ami de guilde"));
+
+    // What the client asks about a character: in full for a friend, the basics otherwise; nobody: result 1.
+    first.send(&ClientPlayerInfoRequest { request_type: request_type::FRIEND, identity: them }).await.unwrap();
+    let info: ServerPlayerInfoFullResponse = first.expect().await.unwrap();
+    assert_eq!(
+        (info.base.result, info.base.name.as_str(), info.base.faction, info.level, info.is_last_logged_on_in_days_set),
+        (0, "Gamma Ray", 167, 1, false)
+    );
+    let nobody = Identity { realm_id: 1, id: 99 };
+    first.send(&ClientPlayerInfoRequest { request_type: request_type::DEFAULT, identity: nobody }).await.unwrap();
+    assert_eq!(first.expect::<ServerPlayerInfoBasicResponse>().await.unwrap().base.result, 1);
+
+    // The second player leaves: its friend sees it go, as a character and as an account.
+    drop(second);
+    let packets = first.receive_until(Opcode::ServerFriendshipAccountUpdate).await.unwrap();
+    assert_eq!(find::<ServerFriendshipLastOnlineUpdate>(&packets).identity, them);
+    assert_eq!(find::<ServerFriendshipAccountLastOnlineUpdate>(&packets).account_id, servers.other_account_id);
+    let gone: ServerFriendshipAccountUpdate = find(&packets);
+    assert_eq!((gone.presence, gone.characters.len()), (presence::INVISIBLE, 0));
+
+    // The friendship database has it all; the second player comes back to its account friend and settings.
+    let rows = friends_written(&servers.friends, |rows| {
+        rows.accounts.iter().any(|a| a.account_id == servers.other_account_id && a.last_online.is_some())
+    })
+    .await;
+    let friendships: Vec<(u64, u64, Option<&str>, i32)> = rows
+        .friendships
+        .iter()
+        .map(|f| (f.inviter.character_id, f.friend.character_id, f.note.as_deref(), f.friendship_type))
+        .collect();
+    assert_eq!(friendships, [(1, 2, Some("Mon pote"), 0)]);
+    assert!(rows.invites.is_empty() && rows.account_invites.is_empty());
+    assert_eq!(rows.account_friendships.len(), 2);
+    let other = rows.accounts.iter().find(|a| a.account_id == servers.other_account_id).unwrap();
+    assert_eq!(
+        (other.nickname.as_deref(), other.status.as_deref(), other.active_character),
+        (Some("Gamma"), Some("En raid"), None)
+    );
+    let mut second = servers.world_client_for(OTHER_EMAIL).await;
+    let entry = second.enter_world(2).await.unwrap();
+    let status: ServerFriendshipAccountPersonalStatus = find(&entry);
+    assert_eq!((status.nickname.as_str(), status.public_status.as_str()), ("Gamma", "En raid"));
+    assert_eq!(find::<ServerFriendshipAccountList>(&entry).friends[0].account_id, servers.account_id);
+    assert!(find::<ServerFriendshipList>(&entry).friends.is_empty());
 }
