@@ -20,8 +20,9 @@ pub use config::DatabaseConfig;
 pub use memory::{MemoryAuthStore, MemoryCharacterStore, MemoryWorldStore};
 pub use model::{
     Account, AccountData, AccountSummary, ActionShortcut, BaseProperty, CharacterDetails, CharacterPosition,
-    CharacterSummary, DeletionBlockers, EquippedItem, ItemChanges, LogoutSave, NewCharacter, NewItem, Realm,
-    RealmMessageRow, StartLocation, Suspension, WorldEntity,
+    CharacterSummary, DeletionBlockers, EquippedItem, ExtraCost, ItemChanges, LogoutSave, LootGroup, LootItem,
+    LootTables, NewCharacter, NewItem, Realm, RealmMessageRow, StartLocation, Suspension, Vendor, VendorCategory,
+    VendorItem, WorldEntity,
 };
 pub use mysql::{AuthDatabase, CharacterDatabase, WorldDatabase};
 
@@ -160,7 +161,8 @@ pub trait CharacterStore: Clone + Send + Sync + 'static {
     /// Marks a character online as it enters the world (`isOnline`, NexusForever's save on login).
     fn set_online(&self, character_id: u64) -> impl Future<Output = Result<(), DbError>> + Send;
 
-    /// Writes where a character left the game, its play time and its items, and marks it offline, in one transaction.
+    /// Writes where a character left the game, its play time, experience, items and currencies, and marks it offline,
+    /// in one transaction.
     fn save_logout(&self, character_id: u64, save: &LogoutSave) -> impl Future<Output = Result<(), DbError>> + Send;
 }
 
@@ -169,4 +171,7 @@ pub trait WorldStore: Clone + Send + Sync + 'static {
     /// The entities a world's map spawns, by id, with their stats (`WorldDatabase.GetEntities`): those of public
     /// events (`entity_event`) are left out, as the events spawn them.
     fn entities(&self, world_id: u16) -> impl Future<Output = Result<Vec<WorldEntity>, DbError>> + Send;
+
+    /// The loot tables, read once at startup.
+    fn loot(&self) -> impl Future<Output = Result<LootTables, DbError>> + Send;
 }

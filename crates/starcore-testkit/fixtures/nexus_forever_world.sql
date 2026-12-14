@@ -64,3 +64,62 @@ CREATE TABLE `entity_vendor` (
   PRIMARY KEY (`id`),
   CONSTRAINT `FK__entity_vendor_id__entity_id` FOREIGN KEY (`id`) REFERENCES `entity` (`id`) ON DELETE CASCADE
 );
+
+CREATE TABLE `entity_vendor_category` (
+  `id` int(10) unsigned NOT NULL DEFAULT 0,
+  `index` int(10) unsigned NOT NULL DEFAULT 0,
+  `localisedTextId` int(10) unsigned NOT NULL DEFAULT 0,
+  PRIMARY KEY (`id`, `index`),
+  CONSTRAINT `FK__entity_vendor_category_id__entity_id` FOREIGN KEY (`id`) REFERENCES `entity` (`id`) ON DELETE CASCADE
+);
+
+CREATE TABLE `entity_vendor_item` (
+  `id` int(10) unsigned NOT NULL DEFAULT 0,
+  `index` int(10) unsigned NOT NULL DEFAULT 0,
+  `categoryIndex` int(10) unsigned NOT NULL DEFAULT 0,
+  `itemId` int(10) unsigned NOT NULL DEFAULT 0,
+  `extraCost1Type` tinyint(3) unsigned NOT NULL DEFAULT 0,
+  `extraCost1Quantity` int(10) unsigned NOT NULL DEFAULT 0,
+  `extraCost1ItemOrCurrencyId` int(10) unsigned NOT NULL DEFAULT 0,
+  `extraCost2Type` tinyint(3) unsigned NOT NULL DEFAULT 0,
+  `extraCost2Quantity` int(10) unsigned NOT NULL DEFAULT 0,
+  `extraCost2ItemOrCurrencyId` int(10) unsigned NOT NULL DEFAULT 0,
+  PRIMARY KEY (`id`, `index`),
+  CONSTRAINT `FK__entity_vendor_item_id__entity_id` FOREIGN KEY (`id`) REFERENCES `entity` (`id`) ON DELETE CASCADE
+);
+
+CREATE TABLE `loot_group` (
+  `id` bigint(20) unsigned NOT NULL DEFAULT 0,
+  `parentId` bigint(20) unsigned DEFAULT NULL,
+  `probability` float NOT NULL DEFAULT 100,
+  `minCount` int(10) unsigned NOT NULL DEFAULT 0,
+  `maxCount` int(10) unsigned NOT NULL DEFAULT 0,
+  `conditionType` tinyint(3) unsigned NOT NULL DEFAULT 0,
+  `condition` int(10) unsigned NOT NULL DEFAULT 0,
+  `comment` varchar(200) NOT NULL DEFAULT '',
+  PRIMARY KEY (`id`),
+  KEY `IX_loot_group_parentId` (`parentId`),
+  CONSTRAINT `FK__loot_group_parentId__loot_group_id` FOREIGN KEY (`parentId`) REFERENCES `loot_group` (`id`)
+);
+
+CREATE TABLE `loot_item` (
+  `id` bigint(20) unsigned NOT NULL DEFAULT 0,
+  `type` tinyint(3) unsigned NOT NULL DEFAULT 0,
+  `staticId` int(10) unsigned NOT NULL DEFAULT 0,
+  `probability` float NOT NULL DEFAULT 100,
+  `minCount` int(10) unsigned NOT NULL DEFAULT 0,
+  `maxCount` int(10) unsigned NOT NULL DEFAULT 0,
+  `comment` varchar(200) NOT NULL DEFAULT '',
+  PRIMARY KEY (`id`, `type`, `staticId`),
+  CONSTRAINT `FK__loot_item_id__loot_group_id` FOREIGN KEY (`id`) REFERENCES `loot_group` (`id`) ON DELETE CASCADE
+);
+
+CREATE TABLE `entity_loot` (
+  `id` int(10) unsigned NOT NULL,
+  `lootGroupId` bigint(20) unsigned NOT NULL DEFAULT 0,
+  `comment` varchar(200) NOT NULL DEFAULT '',
+  PRIMARY KEY (`id`, `lootGroupId`),
+  KEY `IX_entity_loot_lootGroupId` (`lootGroupId`),
+  CONSTRAINT `FK_entity_loot_loot_group_lootGroupId` FOREIGN KEY (`lootGroupId`) REFERENCES `loot_group` (`id`)
+    ON DELETE CASCADE
+);

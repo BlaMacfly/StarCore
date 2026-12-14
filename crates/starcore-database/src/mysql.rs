@@ -2,8 +2,8 @@
 
 use crate::model::{
     Account, AccountData, AccountSummary, ActionShortcut, BaseProperty, CharacterDetails, CharacterSummary,
-    DeletionBlockers, EquippedItem, LogoutSave, NewCharacter, NewItem, Realm, RealmMessageRow, StartLocation,
-    Suspension, WorldEntity,
+    DeletionBlockers, EquippedItem, ExtraCost, LogoutSave, LootGroup, LootItem, LootTables, NewCharacter, NewItem,
+    Realm, RealmMessageRow, StartLocation, Suspension, Vendor, VendorCategory, VendorItem, WorldEntity,
 };
 use crate::rbac::{RoleDefinition, effective_permissions};
 use crate::schema::{self, SchemaStatus};
@@ -814,6 +814,17 @@ impl CharacterStore for CharacterDatabase {
         .bind(character_id)
         .execute(&mut *tx)
         .await?;
+        for &(currency, amount) in &save.currencies {
+            sqlx::query(
+                "INSERT INTO character_currency (id, currencyId, amount) VALUES (?, ?, ?) \
+                 ON DUPLICATE KEY UPDATE amount = VALUES(amount)",
+            )
+            .bind(character_id)
+            .bind(currency)
+            .bind(amount)
+            .execute(&mut *tx)
+            .await?;
+        }
         // The `Level` stat, created if the character has none yet.
         sqlx::query(
             "INSERT INTO character_stats (id, stat, value) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE value = VALUES(value)",
@@ -929,7 +940,47 @@ struct EntityRow {
     active_prop_id: u64,
     world_socket_id: u16,
     emote: Option<u16>,
-    vendor: i64,
+    buy_price_multiplier: Option<f32>,
+    sell_price_multiplier: Option<f32>,
+}
+
+#[derive(sqlx::FromRow)]
+#[sqlx(rename_all = "camelCase")]
+struct VendorItemRow {
+    id: u32,
+    index: u32,
+    category_index: u32,
+    item_id: u32,
+    extra_cost1_type: u8,
+    extra_cost1_quantity: u32,
+    extra_cost1_item_or_currency_id: u32,
+    extra_cost2_type: u8,
+    extra_cost2_quantity: u32,
+    extra_cost2_item_or_currency_id: u32,
+}
+
+#[derive(sqlx::FromRow)]
+#[sqlx(rename_all = "camelCase")]
+struct LootGroupRow {
+    id: u64,
+    parent_id: Option<u64>,
+    probability: f32,
+    min_count: u32,
+    max_count: u32,
+    condition_type: u8,
+    condition: u32,
+}
+
+#[derive(sqlx::FromRow)]
+#[sqlx(rename_all = "camelCase")]
+struct LootItemRow {
+    id: u64,
+    #[sqlx(rename = "type")]
+    item_type: u8,
+    static_id: u32,
+    probability: f32,
+    min_count: u32,
+    max_count: u32,
 }
 
 impl WorldStore for WorldDatabase {
@@ -939,8 +990,8 @@ impl WorldStore for WorldDatabase {
             "SELECT e.id, e.type, e.creature, e.world, e.area, e.x, e.y, e.z, e.rx, e.ry, e.rz, e.displayInfo, \
              e.outfitInfo, e.faction1, e.faction2, e.questChecklistIdx, e.activePropId, e.worldSocketId, \
              (SELECT MIN(m.emoteId) FROM entity_emote m WHERE m.id = e.id) AS emote, \
-             EXISTS (SELECT 1 FROM entity_vendor v WHERE v.id = e.id) AS vendor \
-             FROM entity e \
+             v.buyPriceMultiplier, v.sellPriceMultiplier \
+             FROM entity e LEFT JOIN entity_vendor v ON v.id = e.id \
              WHERE e.world = ? AND NOT EXISTS (SELECT 1 FROM entity_event ev WHERE ev.id = e.id) \
              ORDER BY e.id",
         )
@@ -957,6 +1008,46 @@ impl WorldStore for WorldDatabase {
         let mut by_entity: HashMap<u32, Vec<(u8, f32)>> = HashMap::new();
         for (id, stat, value) in stats {
             by_entity.entry(id).or_default().push((stat, value));
+        }
+        // A vendor's categories and items; NexusForever ignores those of entities without an `entity_vendor` row.
+        let categories: Vec<(u32, u32, u32)> = sqlx::query_as(
+            "SELECT c.id, c.`index`, c.localisedTextId FROM entity_vendor_category c JOIN entity e ON e.id = c.id \
+             WHERE e.world = ? ORDER BY c.id, c.`index`",
+        )
+        .bind(world_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut categories_by_entity: HashMap<u32, Vec<VendorCategory>> = HashMap::new();
+        for (id, index, localised_text_id) in categories {
+            categories_by_entity.entry(id).or_default().push(VendorCategory { index, localised_text_id });
+        }
+        let items: Vec<VendorItemRow> = sqlx::query_as(
+            "SELECT i.id, i.`index`, i.categoryIndex, i.itemId, i.extraCost1Type, i.extraCost1Quantity, \
+             i.extraCost1ItemOrCurrencyId, i.extraCost2Type, i.extraCost2Quantity, i.extraCost2ItemOrCurrencyId \
+             FROM entity_vendor_item i JOIN entity e ON e.id = i.id WHERE e.world = ? ORDER BY i.id, i.`index`",
+        )
+        .bind(world_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut items_by_entity: HashMap<u32, Vec<VendorItem>> = HashMap::new();
+        for r in items {
+            items_by_entity.entry(r.id).or_default().push(VendorItem {
+                index: r.index,
+                category_index: r.category_index,
+                item_id: r.item_id,
+                extra_costs: [
+                    ExtraCost {
+                        cost_type: r.extra_cost1_type,
+                        quantity: r.extra_cost1_quantity,
+                        item_or_currency_id: r.extra_cost1_item_or_currency_id,
+                    },
+                    ExtraCost {
+                        cost_type: r.extra_cost2_type,
+                        quantity: r.extra_cost2_quantity,
+                        item_or_currency_id: r.extra_cost2_item_or_currency_id,
+                    },
+                ],
+            });
         }
         Ok(rows
             .into_iter()
@@ -977,8 +1068,57 @@ impl WorldStore for WorldDatabase {
                 world_socket_id: r.world_socket_id,
                 stats: by_entity.remove(&r.id).unwrap_or_default(),
                 emote: r.emote,
-                vendor: r.vendor != 0,
+                vendor: r.buy_price_multiplier.zip(r.sell_price_multiplier).map(|(buy, sell)| Vendor {
+                    buy_price_multiplier: buy,
+                    sell_price_multiplier: sell,
+                    categories: categories_by_entity.remove(&r.id).unwrap_or_default(),
+                    items: items_by_entity.remove(&r.id).unwrap_or_default(),
+                }),
             })
             .collect())
+    }
+
+    async fn loot(&self) -> Result<LootTables, DbError> {
+        let groups: Vec<LootGroupRow> = sqlx::query_as(
+            "SELECT id, parentId, probability, minCount, maxCount, conditionType, `condition` FROM loot_group \
+             ORDER BY id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let items: Vec<LootItemRow> = sqlx::query_as(
+            "SELECT id, type, staticId, probability, minCount, maxCount FROM loot_item ORDER BY id, type, staticId",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let creatures: Vec<(u32, u64)> =
+            sqlx::query_as("SELECT id, lootGroupId FROM entity_loot ORDER BY id, lootGroupId")
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(LootTables {
+            groups: groups
+                .into_iter()
+                .map(|r| LootGroup {
+                    id: r.id,
+                    parent_id: r.parent_id,
+                    probability: r.probability,
+                    min_count: r.min_count,
+                    max_count: r.max_count,
+                    condition_type: r.condition_type,
+                    condition: r.condition,
+                })
+                .collect(),
+            items: items
+                .into_iter()
+                .map(|r| LootItem {
+                    group_id: r.id,
+                    item_type: r.item_type,
+                    static_id: r.static_id,
+                    probability: r.probability,
+                    min_count: r.min_count,
+                    max_count: r.max_count,
+                })
+                .collect(),
+            creatures,
+        })
     }
 }

@@ -12,8 +12,9 @@ use starcore_database::rbac::{permission, role};
 use starcore_database::schema::SchemaStatus;
 use starcore_database::{
     ActionShortcut, AuthDatabase, AuthStore, BaseProperty, CharacterDatabase, CharacterPosition, CharacterStore,
-    DatabaseConfig, DbError, DeletionBlockers, EquippedItem, ItemChanges, LogoutSave, NewCharacter, NewItem, Realm,
-    WorldDatabase, WorldEntity, WorldStore,
+    DatabaseConfig, DbError, DeletionBlockers, EquippedItem, ExtraCost, ItemChanges, LogoutSave, LootGroup, LootItem,
+    LootTables, NewCharacter, NewItem, Realm, Vendor, VendorCategory, VendorItem, WorldDatabase, WorldEntity,
+    WorldStore,
 };
 use starcore_protocol::messages::auth::LoginResult;
 use starcore_protocol::messages::world::AccountTier;
@@ -408,6 +409,8 @@ async fn world_database_and_character_list_on_mariadb() {
         level: 4,
         total_xp: 3210,
         rest_bonus_xp: 120,
+        // Credits updated, war coins new; elder gems (3) as they were.
+        currencies: vec![(1, 4_000_000_000_000), (3, 7), (15, 12)],
     };
     characters.save_logout(41, &save).await.unwrap();
     let details = characters.character_details(id, 41).await.unwrap().unwrap();
@@ -431,6 +434,7 @@ async fn world_database_and_character_list_on_mariadb() {
     assert_eq!((details.character.total_xp, details.rest_bonus_xp), (3210, 120));
     assert_eq!(details.last_online, Some(save.last_online));
     assert!(details.character.stats.contains(&(10, 4.0)), "the Level stat, created");
+    assert_eq!(details.currencies, [(1, 4_000_000_000_000), (3, 7), (15, 12)]);
     // Once more, a level up, the items as they are.
     let save = LogoutSave { level: 5, items: ItemChanges::default(), ..save };
     characters.save_logout(41, &save).await.unwrap();
@@ -497,7 +501,10 @@ async fn world_entities_on_mariadb() {
              (40, 0, 1, 22, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0); \
              INSERT INTO entity_stats VALUES (20, 15, 2), (20, 10, 8), (20, 0, 2372), (30, 10, 1); \
              INSERT INTO entity_emote VALUES (20, 418); \
-             INSERT INTO entity_vendor (id) VALUES (20); \
+             INSERT INTO entity_vendor (id, sellPriceMultiplier) VALUES (20, 0.5); \
+             INSERT INTO entity_vendor_category VALUES (20, 1, 579), (20, 0, 578), (10, 0, 1); \
+             INSERT INTO entity_vendor_item VALUES (20, 1, 0, 12, 2, 250, 15, 0, 0, 0), \
+               (20, 0, 1, 34, 0, 0, 0, 0, 0, 0), (10, 0, 0, 56, 0, 0, 0, 0, 0, 0); \
              INSERT INTO entity_event VALUES (30, 1, 0);",
         )
         .unwrap();
@@ -531,11 +538,73 @@ async fn world_entities_on_mariadb() {
                 faction2: 171,
                 stats: vec![(0, 2372.0), (10, 8.0), (15, 2.0)],
                 emote: Some(418),
-                vendor: true,
+                vendor: Some(Vendor {
+                    buy_price_multiplier: 1.0,
+                    sell_price_multiplier: 0.5,
+                    categories: vec![
+                        VendorCategory { index: 0, localised_text_id: 578 },
+                        VendorCategory { index: 1, localised_text_id: 579 },
+                    ],
+                    items: vec![
+                        VendorItem { index: 0, category_index: 1, item_id: 34, ..Default::default() },
+                        VendorItem {
+                            index: 1,
+                            category_index: 0,
+                            item_id: 12,
+                            extra_costs: [
+                                ExtraCost { cost_type: 2, quantity: 250, item_or_currency_id: 15 },
+                                ExtraCost::default(),
+                            ],
+                        },
+                    ],
+                }),
                 ..Default::default()
             },
         ],
-        "by id, with stats by stat; event entities (30) and other worlds (40) left out"
+        "by id, with stats by stat; event entities (30) and other worlds (40) left out; categories and items of \
+         entities without a vendor row (10) ignored"
+    );
+
+    assert_eq!(world.loot().await.unwrap(), LootTables::default());
+    server
+        .sql(
+            Some("nexus_forever_world"),
+            "INSERT INTO loot_group (id, parentId, probability, minCount, maxCount, conditionType, `condition`) VALUES \
+             (1, NULL, 100, 0, 0, 0, 0), (2, 1, 25.5, 1, 2, 1, 5); \
+             INSERT INTO loot_item (id, type, staticId, probability, minCount, maxCount) VALUES \
+             (2, 0, 12, 50, 1, 3), (1, 2, 1, 100, 10, 20); \
+             INSERT INTO entity_loot (id, lootGroupId) VALUES (23453, 1), (100, 2);",
+        )
+        .unwrap();
+    assert_eq!(
+        world.loot().await.unwrap(),
+        LootTables {
+            groups: vec![
+                LootGroup {
+                    id: 1,
+                    parent_id: None,
+                    probability: 100.0,
+                    min_count: 0,
+                    max_count: 0,
+                    condition_type: 0,
+                    condition: 0
+                },
+                LootGroup {
+                    id: 2,
+                    parent_id: Some(1),
+                    probability: 25.5,
+                    min_count: 1,
+                    max_count: 2,
+                    condition_type: 1,
+                    condition: 5
+                },
+            ],
+            items: vec![
+                LootItem { group_id: 1, item_type: 2, static_id: 1, probability: 100.0, min_count: 10, max_count: 20 },
+                LootItem { group_id: 2, item_type: 0, static_id: 12, probability: 50.0, min_count: 1, max_count: 3 },
+            ],
+            creatures: vec![(100, 2), (23453, 1)],
+        }
     );
     assert!(world.entities(1).await.unwrap().is_empty());
     assert_eq!(world.entity_count().await.unwrap(), 3, "every world, without the event's");

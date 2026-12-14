@@ -8,7 +8,7 @@ use starcore_crypto::srp6::generate_salt_and_verifier;
 use starcore_database::rbac::{permission, role};
 use starcore_database::{
     AuthStore, CharacterSummary, DeletionBlockers, LogoutSave, MemoryAuthStore, MemoryCharacterStore, MemoryWorldStore,
-    Realm, RealmMessageRow, StartLocation, WorldEntity,
+    Realm, RealmMessageRow, StartLocation, Vendor, WorldEntity,
 };
 use starcore_protocol::Opcode;
 use starcore_protocol::message::{Packet, ServerMessageRead};
@@ -605,7 +605,7 @@ async fn creatures_stand_in_the_world() {
         faction2: 171,
         ..Default::default()
     };
-    let vendor = WorldEntity { vendor: true, emote: Some(0), ..entity(10, entity_type::NON_PLAYER, 10.0) };
+    let vendor = WorldEntity { vendor: Some(Vendor::default()), emote: Some(0), ..entity(10, entity_type::NON_PLAYER, 10.0) };
     servers.world_entities.add_entity(vendor);
     servers.world_entities.add_entity(entity(11, entity_type::DOOR, -20.0));
     servers.world_entities.add_entity(entity(12, entity_type::TAXI, 5.0));

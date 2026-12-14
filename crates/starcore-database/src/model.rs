@@ -257,6 +257,8 @@ pub struct LogoutSave {
     /// `XpManager.Save`: `totalXp` and `restBonusXp`.
     pub total_xp: u32,
     pub rest_bonus_xp: u32,
+    /// `CurrencyManager.Save`: every currency the character has, as (currency id, amount), by currency id.
+    pub currencies: Vec<(u8, u64)>,
 }
 
 /// A `property_base` row: a base value of a player property, for every player (`kind` 0) or one class (`kind` 1,
@@ -304,6 +306,93 @@ pub struct WorldEntity {
     pub stats: Vec<(u8, f32)>,
     /// `entity_emote`: the emote it plays from the start.
     pub emote: Option<u16>,
-    /// Whether it has an `entity_vendor` row.
-    pub vendor: bool,
+    /// Its `entity_vendor` row, with its categories and items.
+    pub vendor: Option<Vendor>,
+}
+
+/// What a vendor sells (`entity_vendor`, `entity_vendor_category` and `entity_vendor_item`, NexusForever's
+/// `VendorInfo`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Vendor {
+    pub buy_price_multiplier: f32,
+    pub sell_price_multiplier: f32,
+    /// By index.
+    pub categories: Vec<VendorCategory>,
+    /// By index.
+    pub items: Vec<VendorItem>,
+}
+
+impl Default for Vendor {
+    /// The columns' defaults.
+    fn default() -> Self {
+        Self { buy_price_multiplier: 1.0, sell_price_multiplier: 1.0, categories: Vec::new(), items: Vec::new() }
+    }
+}
+
+/// An `entity_vendor_category` row.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VendorCategory {
+    pub index: u32,
+    pub localised_text_id: u32,
+}
+
+/// An `entity_vendor_item` row.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VendorItem {
+    pub index: u32,
+    pub category_index: u32,
+    /// `Item2` id.
+    pub item_id: u32,
+    pub extra_costs: [ExtraCost; 2],
+}
+
+/// A price of a vendor item in items or currencies, instead of the item's own (`extraCost1*`, `extraCost2*`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExtraCost {
+    /// `ItemExtraCostType`: 0 none, 1 item, 2 currency, 3 account currency.
+    pub cost_type: u8,
+    pub quantity: u32,
+    pub item_or_currency_id: u32,
+}
+
+/// The loot tables of the world database (`loot_group`, `loot_item`, `entity_loot`), read at startup like
+/// NexusForever's `LootGroupManager`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LootTables {
+    /// By id.
+    pub groups: Vec<LootGroup>,
+    /// By group, type and static id.
+    pub items: Vec<LootItem>,
+    /// `entity_loot`: (`Creature2` id, group id), by creature then group.
+    pub creatures: Vec<(u32, u64)>,
+}
+
+/// A `loot_group` row: a draw of loot items and of other groups.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LootGroup {
+    pub id: u64,
+    /// The group it is drawn in; none for a group of its own.
+    pub parent_id: Option<u64>,
+    /// The chance, in percent, that the group is drawn in its parent.
+    pub probability: f32,
+    /// How many of its items and groups are drawn at least and at most (0: no limit).
+    pub min_count: u32,
+    pub max_count: u32,
+    /// `LootConditionType`: who it is for (0 everyone, 1 a class).
+    pub condition_type: u8,
+    pub condition: u32,
+}
+
+/// A `loot_item` row.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LootItem {
+    /// The group it is drawn in.
+    pub group_id: u64,
+    /// `LootItemType`: 0 an item, 2 credits, …
+    pub item_type: u8,
+    pub static_id: u32,
+    /// The chance, in percent, that it is drawn.
+    pub probability: f32,
+    pub min_count: u32,
+    pub max_count: u32,
 }

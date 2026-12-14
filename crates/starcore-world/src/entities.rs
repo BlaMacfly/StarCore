@@ -191,7 +191,7 @@ impl<'a> Spawner<'a> {
 
         // `NonPlayerEntity.Initialise`: vendors need an interaction prerequisite.
         let create_flags =
-            if kind == entity_type::NON_PLAYER && row.vendor { CREATE_FLAG_HAS_INTERACTION_PREREQ } else { 0 };
+            if kind == entity_type::NON_PLAYER && row.vendor.is_some() { CREATE_FLAG_HAS_INTERACTION_PREREQ } else { 0 };
         let world_placement = if row.active_prop_id > 0 || row.world_socket_id > 0 {
             Tagged::Value(WorldPlacement { active_prop_id: row.active_prop_id, socket_id: row.world_socket_id })
         } else {
@@ -452,6 +452,7 @@ pub fn spawns(game: &GameData, rows: &[WorldEntity]) -> (Vec<Spawn>, Vec<(u32, N
 mod tests {
     use super::*;
     use crate::game_data::UnitProperty;
+    use starcore_database::Vendor;
     use starcore_protocol::messages::entity::EntityCommand;
 
     /// Properties 7 (base health) and 41 (shield) from `CreatureLevel`, 0 for the others.
@@ -504,7 +505,7 @@ mod tests {
         let mut creature = row(entity_type::NON_PLAYER);
         creature.stats = vec![(0, 1.0), (10, 3.0), (15, 1.0), (99, 5.0)];
         creature.emote = Some(418);
-        creature.vendor = true;
+        creature.vendor = Some(Vendor::default());
         let spawn = spawner.spawn(&creature).unwrap();
         // Level 3: 300 health, scaled by archetype (1.5) and difficulty (2); the tier has no row.
         assert_eq!(spawn.property(7), Some(900.0));
@@ -565,7 +566,7 @@ mod tests {
 
         let mut simple = row(entity_type::SIMPLE);
         simple.creature = 1;
-        simple.vendor = true;
+        simple.vendor = Some(Vendor::default());
         simple.stats = vec![(12, 2.0)];
         simple.emote = Some(418);
         let simple = spawner.spawn(&simple).unwrap();

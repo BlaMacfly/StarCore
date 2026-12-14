@@ -29,6 +29,10 @@ pub mod permission {
     pub const CHARACTER: u32 = 20;
     pub const CHARACTER_XP: u32 = 21;
     pub const CHARACTER_LEVEL: u32 = 22;
+    pub const CURRENCY: u32 = 23;
+    pub const CURRENCY_CHARACTER: u32 = 27;
+    pub const CURRENCY_CHARACTER_ADD: u32 = 28;
+    pub const CURRENCY_CHARACTER_LIST: u32 = 29;
     pub const ITEM: u32 = 59;
     pub const REALM: u32 = 82;
     pub const REALM_SHUTDOWN: u32 = 107;
@@ -42,7 +46,7 @@ pub mod permission {
     pub const GM_FLAG: u32 = 10003;
 
     /// Every permission above except [`NONE`] (NexusForever seeds them all in its `permission` table).
-    pub const ALL: [u32; 16] = [
+    pub const ALL: [u32; 20] = [
         ACCOUNT,
         ACCOUNT_CREATE,
         ACCOUNT_DELETE,
@@ -51,6 +55,10 @@ pub mod permission {
         CHARACTER,
         CHARACTER_XP,
         CHARACTER_LEVEL,
+        CURRENCY,
+        CURRENCY_CHARACTER,
+        CURRENCY_CHARACTER_ADD,
+        CURRENCY_CHARACTER_LIST,
         ITEM,
         REALM,
         REALM_SHUTDOWN,

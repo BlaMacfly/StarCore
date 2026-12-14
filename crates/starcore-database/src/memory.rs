@@ -2,7 +2,7 @@
 
 use crate::model::{
     Account, AccountData, BaseProperty, CharacterDetails, CharacterSummary, DeletionBlockers, EquippedItem, LogoutSave,
-    NewCharacter, Realm, RealmMessageRow, StartLocation, Suspension, WorldEntity,
+    LootTables, NewCharacter, Realm, RealmMessageRow, StartLocation, Suspension, WorldEntity,
 };
 use crate::rbac::{self, RoleDefinition, effective_permissions, permission, role};
 use crate::{AuthStore, CharacterStore, DbError, WorldStore};
@@ -393,6 +393,7 @@ impl CharacterStore for MemoryCharacterStore {
             details.time_played_level = save.time_played_level;
             details.rest_bonus_xp = save.rest_bonus_xp;
             details.last_online = Some(save.last_online);
+            details.currencies = save.currencies.clone();
         }
         Ok(Some(details))
     }
@@ -527,6 +528,7 @@ mod tests {
 #[derive(Debug, Clone, Default)]
 pub struct MemoryWorldStore {
     entities: Arc<Mutex<Vec<WorldEntity>>>,
+    loot: Arc<Mutex<LootTables>>,
 }
 
 impl MemoryWorldStore {
@@ -536,6 +538,10 @@ impl MemoryWorldStore {
 
     pub fn add_entity(&self, entity: WorldEntity) {
         self.entities.lock().unwrap_or_else(|p| p.into_inner()).push(entity);
+    }
+
+    pub fn set_loot(&self, loot: LootTables) {
+        *self.loot.lock().unwrap_or_else(|p| p.into_inner()) = loot;
     }
 }
 
@@ -551,5 +557,9 @@ impl WorldStore for MemoryWorldStore {
             .collect();
         entities.sort_by_key(|e| e.id);
         Ok(entities)
+    }
+
+    async fn loot(&self) -> Result<LootTables, DbError> {
+        Ok(self.loot.lock().unwrap_or_else(|p| p.into_inner()).clone())
     }
 }
