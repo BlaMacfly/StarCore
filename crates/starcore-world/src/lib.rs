@@ -13,6 +13,7 @@
 //! - [`entities`]: what the maps spawn from the world database (creatures, doors, mailboxes...);
 //! - [`players`]: the characters in the world and the entities around them, who sees whom and what, movement and
 //!   local chat;
+//! - [`telegraph`]: the shapes spells hit; [`damage`]: how much they deal;
 //! - [`game`]: a character in the world: entry, movement, chat, commands, inventory, logout and save;
 //! - [`session`], [`server`]: connections.
 
@@ -21,6 +22,7 @@ pub mod character_create;
 pub mod character_delete;
 pub mod character_list;
 pub mod customisation;
+pub mod damage;
 pub mod entities;
 pub mod equipment;
 pub mod game;
@@ -36,6 +38,7 @@ pub mod realm_list;
 pub mod server;
 pub mod session;
 pub mod spell_data;
+pub mod telegraph;
 
 pub use game_data::GameData;
 pub use server::{DEFAULT_PORT, serve};
