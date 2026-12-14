@@ -1,6 +1,6 @@
 //! The whole login down to the character screen, over TCP on ephemeral ports: STS, Auth, then the world server;
-//! then character creation and deletion, two players meeting in the game, the creatures of the world database, and a
-//! player's items.
+//! then character creation and deletion, two players meeting in the game, the creatures of the world database, a
+//! player's items, and a fight.
 
 use starcore_auth::AuthConfig;
 use starcore_command::{Commands, Shutdown};
@@ -14,6 +14,7 @@ use starcore_protocol::Opcode;
 use starcore_protocol::message::{Packet, ServerMessageRead};
 use starcore_protocol::messages::auth::ServerRealmInfo;
 use starcore_protocol::messages::chat::{Channel, ClientChat, ServerChat, ServerChatAccept, ServerChatResult};
+use starcore_protocol::messages::combat::{ClientEntitySelect, ServerEntityDeathState, ServerUnitEnteredCombat};
 use starcore_protocol::messages::entity::{
     ClientCommands, ClientEntityCommand, EntityCommand, EntityModel, PackedVector3, ServerEntityCommand,
     ServerEntityCreate, ServerEntityDestroy, ServerEntityPropertiesUpdate, ServerEntityVisualUpdate,
@@ -26,6 +27,7 @@ use starcore_protocol::messages::player::{
     ClientEnteredWorld, ClientLogoutConfirm, ClientLogoutRequest, ItemLocation, ServerChangeWorld, ServerItemAdd,
     ServerLogout, ServerLogoutUpdate, ServerPlayerCreate, ServerPlayerEnteredWorld,
 };
+use starcore_protocol::messages::spell::{ClientCastSpell, ServerSpellGo, ServerSpellStart};
 use starcore_protocol::messages::world::{
     AccountTier, CharacterModifyResult, CharacterSelectResult, ClientCharacterCreate, Customisations, RealmStatus,
 };
@@ -33,9 +35,11 @@ use starcore_sts::StsConfig;
 use starcore_testkit::{AuthClient, AuthOutcome, StsClient, WorldClient};
 use starcore_world::customisation::{Customisation, CustomisationEntry};
 use starcore_world::game::channel;
-use starcore_world::game_data::{CreationEntry, CreatureEntry, GameFormula, ItemEntry, SlotModifiers};
+use starcore_world::game_data::{CreationEntry, CreatureEntry, GameFormula, ItemEntry, SlotModifiers, UnitProperty};
 use starcore_world::names::NameFilter;
 use starcore_world::session::World;
+use starcore_world::spell_data::{SpellEffect, SpellEntry, TelegraphDamage, effect_type};
+use starcore_world::telegraph::shape;
 use starcore_world::{GameData, WorldConfig};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -65,6 +69,10 @@ struct Servers {
 
 impl Servers {
     async fn start() -> Self {
+        Self::start_with(game_data()).await
+    }
+
+    async fn start_with(game: GameData) -> Self {
         let store = MemoryAuthStore::new();
         let (salt, verifier) = generate_salt_and_verifier(EMAIL, PASSWORD).unwrap();
         let account_id = store.add_account(EMAIL, &salt, &verifier);
@@ -118,7 +126,7 @@ impl Servers {
         };
         let commands = Commands::new(store.clone(), role::PLAYER, Shutdown::new(shutdown.clone()));
         let world_entities = MemoryWorldStore::new();
-        let world_state = World::new(store.clone(), characters.clone(), Arc::new(game_data()), config)
+        let world_state = World::new(store.clone(), characters.clone(), Arc::new(game), config)
             .await
             .unwrap()
             .with_commands(commands)
@@ -715,4 +723,110 @@ async fn items_are_created_worn_split_destroyed_and_saved() {
         .map(|i| (i.item.item2_id, i.item.location, i.item.stack_count))
         .collect();
     assert_eq!(inventory, [(101, at(0, 0), 1), (200, at(1, 0), 15), (100, at(1, 2), 1), (200, at(1, 5), 5)]);
+}
+
+/// [`game_data`], with creatures of 1000 health and a first ability that hits for 380 to 408 around its caster.
+fn fight_game_data() -> GameData {
+    let mut game = game_data();
+    game.unit_properties.insert(7, UnitProperty::default());
+    // `DamageDealtMultiplierPhysical`, the same at every level.
+    game.unit_properties.insert(141, UnitProperty { default_value: 1.0, flags: 1, ..Default::default() });
+    let mut values = vec![0.0; 100];
+    values[7] = 1000.0;
+    game.creature_levels.insert(1, values);
+    game.creature_level_count = 1;
+    game.spells.spells.insert(6000, SpellEntry { id: 6000, base: 5000, tier: 1, ..Default::default() });
+    game.spells.tiers.insert((5000, 1), 6000);
+    game.spells.effects.insert(
+        6000,
+        vec![SpellEffect {
+            id: 7000,
+            target_flags: 4,
+            effect_type: effect_type::DAMAGE,
+            damage_type: 1,
+            data_bits: [1.0f32.to_bits(), 400, 0, 0],
+            ..Default::default()
+        }],
+    );
+    let circle = TelegraphDamage { id: 77, shape: shape::CIRCLE, params: [10.0, 0.0, 0.0], ..Default::default() };
+    game.spells.telegraphs.insert(6000, vec![circle]);
+    game
+}
+
+#[tokio::test]
+async fn a_player_fights_a_creature_until_it_dies() {
+    let servers = Servers::start_with(fight_game_data()).await;
+    let start = [29.1, -853.8, -560.1];
+    servers.world_entities.add_entity(WorldEntity {
+        id: 20,
+        entity_type: entity_type::NON_PLAYER,
+        creature: 900,
+        world: 3460,
+        position: [start[0] + 4.0, start[1], start[2]],
+        faction1: 171,
+        faction2: 171,
+        stats: vec![(10, 1.0)],
+        ..Default::default()
+    });
+    let mut client = servers.world_client().await;
+    assert_eq!(client.create_character(&create(1, "Étoile Filante")).await.unwrap().character_id, 1);
+    let entry = client.enter_world(1).await.unwrap();
+    let seen: Vec<ServerEntityCreate> = entry
+        .iter()
+        .filter(|p| p.opcode == Opcode::ServerEntityCreate as u16)
+        .map(|p| p.decode_server().unwrap())
+        .collect();
+    let (player, creature) = (seen[0].guid, seen[1].guid);
+    client.send(&ClientEnteredWorld { world_zone_id: 0 }).await.unwrap();
+    client.expect::<ServerPlayerEnteredWorld>().await.unwrap();
+    client.send(&ClientEntitySelect { guid: creature }).await.unwrap();
+
+    let cast = ClientCastSpell {
+        client_spell_cast_unique_id: 1,
+        bag_index: 0,
+        target_unit_id: creature,
+        button_pressed: true,
+    };
+    client.send(&cast).await.unwrap();
+    let started: ServerSpellStart = client.expect().await.unwrap();
+    assert_eq!((started.spell4_id, started.root_spell4_id, started.caster_id), (6000, 6000, player));
+    let packets = client.receive_until(Opcode::ServerSpellGo).await.unwrap();
+    assert_eq!(
+        opcodes(&packets),
+        [
+            // The creature, targeted by the player, shows it its threat list; it enters combat, then the player.
+            Opcode::ServerEntityThreatListUpdate,
+            Opcode::ServerUnitEnteredCombat,
+            Opcode::ServerEntityStatUpdateInteger,
+            Opcode::ServerEntityStandState,
+            Opcode::ServerUnitEnteredCombat,
+            Opcode::ServerEntityStatUpdateInteger,
+            // The creature's shield and health.
+            Opcode::ServerEntityStatUpdateInteger,
+            Opcode::ServerEntityHealthUpdate,
+            Opcode::ServerSpellGo,
+        ]
+    );
+    let go: ServerSpellGo = find(&packets);
+    assert_eq!((go.server_unique_id, go.phase), (started.server_unique_id, -1));
+    let hit = &go.target_info_data[0];
+    assert_eq!((hit.unit_id, hit.effect_info_data[0].spell4_effect_id), (creature, 7000));
+    let damage = hit.effect_info_data[0].effect_result_data.adjusted_damage;
+    assert!((380..=408).contains(&damage), "{damage}");
+
+    // Two more hits kill it.
+    let mut rest = Vec::new();
+    for id in 2..=3 {
+        client.send(&ClientCastSpell { client_spell_cast_unique_id: id, ..cast }).await.unwrap();
+        rest.extend(client.receive_until(Opcode::ServerSpellGo).await.unwrap());
+    }
+    let death: ServerEntityDeathState = find(&rest);
+    assert_eq!((death.unit_id, death.dead), (creature, true));
+    let left: Vec<ServerUnitEnteredCombat> = rest
+        .iter()
+        .filter(|p| p.opcode == Opcode::ServerUnitEnteredCombat as u16)
+        .map(|p| p.decode_server().unwrap())
+        .collect();
+    let out_of_combat = |unit_id| ServerUnitEnteredCombat { unit_id, in_combat: false };
+    assert_eq!(left, [out_of_combat(creature), out_of_combat(player)], "nobody left to fight");
 }
