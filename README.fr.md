@@ -19,10 +19,10 @@ serveurs peuvent se relayer sur les mêmes données.
 > dans le monde fonctionnent : un personnage entre dans le monde, se déplace, voit les autres joueurs et les créatures
 > de la base monde de NexusForever, leur parle (dire, crier, emote), tape des commandes dans la discussion, déplace,
 > porte, divise et détruit ses objets (les objets portés ajoutent leurs statistiques et se voient sur le personnage),
-> se déconnecte et se retrouve là où il était. Ils sont vérifiés octet par octet contre NexusForever et testés de bout en
+> lance ses capacités sur les créatures et les tue, se déconnecte et se retrouve là où il était. Ils sont vérifiés octet par octet contre NexusForever et testés de bout en
 > bout avec un client sans interface, sur un vrai MariaDB portant le schéma de NexusForever ; le monde lui-même n'a pas
-> encore été essayé avec le vrai client du jeu. Les créatures restent immobiles : pas encore de combats, de vendeurs
-> ni de quêtes.
+> encore été essayé avec le vrai client du jeu. Les créatures restent immobiles et ne ripostent pas ; pas encore de
+> vendeurs ni de quêtes.
 
 ## Objectifs
 
@@ -50,7 +50,7 @@ principale du projet).
 | `crates/starcore-database` | bases auth, personnages et monde de NexusForever (sqlx), contrôle du schéma, stockages en mémoire |
 | `crates/starcore-sts` | serveur STS (port 6600) : connexion SRP6, jetons de jeu |
 | `crates/starcore-auth` | serveur Auth (port 23115) : contrôle du jeton, envoi vers un royaume |
-| `crates/starcore-world` | serveur de monde (port 24000) : connexion au royaume, écran des personnages, création et suppression de personnages, liste des royaumes ; dans le monde : entrée, créatures de la base monde, visibilité, déplacements, discussion locale, commandes dans la discussion, inventaire et équipement (statistiques des objets), déconnexion et sauvegarde |
+| `crates/starcore-world` | serveur de monde (port 24000) : connexion au royaume, écran des personnages, création et suppression de personnages, liste des royaumes ; dans le monde : entrée, créatures de la base monde, visibilité, déplacements, discussion locale, commandes dans la discussion, inventaire et équipement (statistiques des objets), sorts et combat, déconnexion et sauvegarde |
 | `crates/starcore-locale` | traductions des messages du serveur (Fluent) : `en-US`, `fr-FR` |
 | `crates/starcore-command` | commandes du serveur (celles de NexusForever) : permissions RBAC, paramètres, aide, arrêt, objets |
 | `crates/starcore-soap` | commandes à distance par SOAP, compatibles avec l'`executeCommand` de TrinityCore et d'AzerothCore |

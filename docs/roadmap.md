@@ -330,7 +330,34 @@ its properties and looks away; StarCore sends the visual and property updates ri
 Not yet: item imbuements and runes (NexusForever's TODOs), random stat groups, durability loss, buyback, the supply
 satchel; the stats of creatures' items.
 
-Next steps: step 3, spells and combat basics.
+Status (2026-12-14), step 3 done — spells and combat basics:
+
+- `starcore-protocol`: the spell and combat messages (`ClientCastSpell`, `ClientCastSpellContinuous`,
+  `ClientSpellStopCast`, `ClientEntitySelect`, `ServerSpellStart`, `ServerSpellGo`, `ServerSpellCastResult`,
+  `ServerSpellInterrupted1`, `ServerSpellCooldownStart`, `ServerSpellAbilityCharges`, `ServerEntityTargetUnit`,
+  `ServerEntityDeathState`, `ServerUnitEnteredCombat`, the threat updates, `ServerEntityStandState`,
+  `ServerCombatLog` with deflections), checked against NexusForever (new reference vectors).
+- `starcore-world`: the spell tables (`Spell4` and its effects, telegraphs and cooldowns; factions and their
+  relationships). A player casts from its action bar as NexusForever's `Spell` does: cooldowns, global cooldown,
+  charges and their recharge, cast time, cancelling; the spell executes on the first world update after its cast time.
+  Telegraphs are placed and searched as NexusForever does (circles, squares, rectangles, cones and pies, with its
+  offsets and its map-cell search). The damage effect runs `DamageCalculator` ported formula by formula (deflection,
+  attributes and powers, variance, armor, critical hits, glances, shields); proxies cast their spell; the other effects
+  NexusForever handles reach the client as it sends them. Targets, threat lists, combat state (weapons out, stand
+  state), death, and health and shield regeneration follow `UnitEntity`, `CreatureEntity` and `ThreatManager`. The world
+  updates every 10 ms (NexusForever: as fast as it can).
+- Tests: telegraph geometry, the damage formulas and the combat flow (unit); a player killing a creature over TCP; on
+  the real client's tables, a level 1 character of each class casting each of its abilities at a creature.
+
+Deliberate differences: players take no damage yet (creatures have no behaviour, and a player's death and
+resurrection come later); a dead creature comes back as it spawned ten minutes after its death, once no player sees it
+(NexusForever never brings it back, but reloads its grid ten minutes after the last player left); a player casts the
+tier of the spell it knows (NexusForever casts the first tier of the spells it loads); prerequisites are not checked.
+
+Not yet: creature behaviour, buffs and the effects other than damage and proxies (property modifiers, teleports,
+mounts...), missiles, player against player, resurrection, rewards for a kill.
+
+Next steps: step 4, creature behaviour, experience and levels.
 
 ### Phase 5 — Social
 
