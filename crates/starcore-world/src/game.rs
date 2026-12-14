@@ -8,6 +8,7 @@
 
 use crate::chatting;
 use crate::equipment::Outcome;
+use crate::friending;
 use crate::game_data::GameData;
 use crate::inventory::{Creation, location};
 use crate::player::{PlayerState, entry_messages, packet};
@@ -170,10 +171,12 @@ where
         InGame { guid, player, since: Instant::now(), logout: None, vendor: None, quest_zone: None, social_zone: None };
     // NexusForever's chat server answers the login once the character is in the world.
     let channels = chatting::enter(world, &mut in_game, session.outbox.clone()).await;
+    let friends = friending::enter(world, account, &in_game, session.outbox.clone());
     session.game = Some(in_game);
     connection.send_packets(&messages.before_entities).await?;
     connection.send_packets(&own_entity).await?;
     connection.send_packets(&messages.after_entities).await?;
+    connection.send_packets(&friends).await?;
     connection.send_packets(&channels).await?;
     // `Player.OnAddToMap`: a character saved dead (by NexusForever) dies again, and leaves its ghost.
     world.players.die_if_dead(&world.game, guid);
@@ -290,6 +293,9 @@ where
         }
         Some(opcode) if chatting::OPCODES.contains(&opcode) => {
             chatting::handle(connection, world, in_game, packet).await?
+        }
+        Some(opcode) if friending::OPCODES.contains(&opcode) => {
+            friending::handle(connection, world, in_game, packet).await?
         }
         Some(Opcode::ClientCastSpell) => {
             let (cast, _) = packet.decode::<ClientCastSpell>()?;
@@ -556,6 +562,8 @@ where
     }
     if progress.levelled {
         world.social.level(in_game.player.details.character.id, in_game.player.level);
+        let level = u8::try_from(in_game.player.level).unwrap_or(u8::MAX);
+        world.friends.level(in_game.player.details.character.id, level);
         let entity = in_game.player.entity(0, world.config.realm_id);
         world.players.update(in_game.guid, entity, progress.to_others);
         let calls = in_game.player.communicator_calls(&world.game);
@@ -622,7 +630,9 @@ where
         unit_id: guid.into(),
         ..Default::default()
     };
-    world.players.talk(guid, LOCAL_CHAT_RANGE, packet(&message));
+    // StarCore: those who ignore the character do not hear it.
+    let speaker = in_game.player.details.character.id;
+    world.players.talk(guid, LOCAL_CHAT_RANGE, packet(&message), |listener| world.social.ignored(listener, speaker));
     connection
         .send(&ServerChatAccept {
             sender_name: name,
@@ -659,6 +669,7 @@ where
     C: CharacterStore,
 {
     chatting::leave(world, &in_game);
+    friending::leave(world, &in_game);
     let Some((world_id, movement)) = world.players.leave(in_game.guid) else { return Ok(()) };
     let details = &in_game.player.details;
     let mut save =

@@ -107,7 +107,7 @@ impl NameFilter {
     }
 
     /// `TextFilterManager.IsTextValid(text)`, the strict class: no filter word anywhere, in any case.
-    fn has_no_filter_word(&self, text: &str) -> bool {
+    pub fn has_no_filter_word(&self, text: &str) -> bool {
         let lower = text.to_lowercase();
         self.strict_list && !self.words.iter().any(|word| lower.contains(word.as_str()))
     }

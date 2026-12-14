@@ -12,6 +12,7 @@ use crate::character_create::{self, Ids, StartLocations, start_locations};
 use crate::character_delete;
 use crate::character_list::character_screen;
 use crate::entities;
+use crate::friends::Friends;
 use crate::game::{self, InGame};
 use crate::game_data::GameData;
 use crate::maps::Maps;
@@ -26,7 +27,9 @@ use starcore_command::Commands;
 use starcore_crypto::PacketCrypt;
 use starcore_crypto::packet_crypt::AUTH_MESSAGE;
 use starcore_database::rbac::role;
-use starcore_database::{AuthStore, BaseProperty, CharacterStore, ChatStore, DbError, WorldEntity, WorldStore};
+use starcore_database::{
+    AuthStore, BaseProperty, CharacterStore, ChatStore, DbError, FriendStore, WorldEntity, WorldStore,
+};
 use starcore_locale::Language;
 use starcore_protocol::frame::{Frame, FrameCodec, FrameError};
 use starcore_protocol::message::{Packet as ClientPacket, encrypted_frame, unwrap_client_frame, wrap};
@@ -99,7 +102,11 @@ pub struct World<A, C> {
     /// Whispers, chat channels and `/who`.
     pub social: Social,
     /// The task writing the chat channels to the chat database, until [`crate::server::serve`] starts it.
-    chat_writer: std::sync::Mutex<Option<ChatWriter>>,
+    chat_writer: std::sync::Mutex<Option<Writer>>,
+    /// Friends, rivals, ignored characters and account friends.
+    pub friends: Friends,
+    /// The task writing the friendships to the friendship database, until [`crate::server::serve`] starts it.
+    friend_writer: std::sync::Mutex<Option<Writer>>,
     /// Where the entities of the worlds come from (none: the worlds are empty).
     world_entities: Option<EntitySource>,
     /// Held while a world's entities load, so that they load once.
@@ -113,12 +120,12 @@ type EntityRows = BoxFuture<'static, Result<Vec<WorldEntity>, DbError>>;
 #[derive(Clone)]
 struct EntitySource(Arc<dyn Fn(u16) -> EntityRows + Send + Sync>);
 
-/// Writes the chat channels to the chat database ([`crate::social::Social::attach`]).
-struct ChatWriter(BoxFuture<'static, ()>);
+/// Writes to the chat or friendship database ([`crate::social::Social::attach`], [`Friends::attach`]).
+struct Writer(BoxFuture<'static, ()>);
 
-impl std::fmt::Debug for ChatWriter {
+impl std::fmt::Debug for Writer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ChatWriter")
+        f.write_str("Writer")
     }
 }
 
@@ -144,7 +151,8 @@ impl<A: AuthStore, C: CharacterStore> World<A, C> {
             .find(|realm| u16::from(realm.id) == config.realm_id)
             .map(|realm| realm.name)
             .unwrap_or_default();
-        let social = Social::new(config.realm_id, realm_name);
+        let social = Social::new(config.realm_id, realm_name.clone());
+        let friends = Friends::new(config.realm_id, realm_name, social.ignores());
         Ok(Self {
             auth,
             characters,
@@ -158,6 +166,8 @@ impl<A: AuthStore, C: CharacterStore> World<A, C> {
             commands: None,
             social,
             chat_writer: std::sync::Mutex::new(None),
+            friends,
+            friend_writer: std::sync::Mutex::new(None),
             world_entities: None,
             world_loading: tokio::sync::Mutex::new(()),
         })
@@ -176,13 +186,28 @@ impl<A: AuthStore, C: CharacterStore> World<A, C> {
         let rows = store.chat_channels().await?;
         let (custom, writer) = self.social.attach(rows, store);
         tracing::info!(custom_channels = custom, "chat database read");
-        *self.chat_writer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ChatWriter(Box::pin(writer)));
+        *self.chat_writer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Writer(Box::pin(writer)));
         Ok(self)
     }
 
     /// The task writing to the chat database, once.
     pub(crate) fn take_chat_writer(&self) -> Option<BoxFuture<'static, ()>> {
         self.chat_writer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take().map(|writer| writer.0)
+    }
+
+    /// Keeps the friendships in NexusForever's friendship database (`nexus_forever_friendship`). Without it, they last
+    /// until the server stops.
+    pub async fn with_friend_store<S: FriendStore>(self, store: S) -> Result<Self, DbError> {
+        let rows = store.friend_rows().await?;
+        let ((friendships, account_friendships), writer) = self.friends.attach(rows, store);
+        tracing::info!(friendships, account_friendships, "friendship database read");
+        *self.friend_writer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Writer(Box::pin(writer)));
+        Ok(self)
+    }
+
+    /// The task writing to the friendship database, once.
+    pub(crate) fn take_friend_writer(&self) -> Option<BoxFuture<'static, ()>> {
+        self.friend_writer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take().map(|writer| writer.0)
     }
 
     /// Spawns the entities of NexusForever's world database in the worlds players enter, and reads its loot.

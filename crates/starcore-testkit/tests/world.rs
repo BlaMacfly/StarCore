@@ -480,6 +480,12 @@ fn entry_opcodes(seen: &[Opcode], ability_items: usize) -> Vec<Opcode> {
         ServerChat,
         ServerGuildInit,
         ServerMatchingQueueStatus,
+        // The friendship side's answer to the login.
+        ServerFriendshipAccountList,
+        ServerFriendshipAccountInviteList,
+        ServerFriendshipAccountPersonalStatus,
+        ServerFriendshipList,
+        ServerFriendshipInviteList,
     ]);
     opcodes
 }

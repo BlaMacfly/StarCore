@@ -82,6 +82,8 @@ where
     if in_game.social_zone.replace(zone) == Some(zone) {
         return Ok(());
     }
+    // The friendship side follows the zone too (`PlayerWorldZoneUpdatedHandler`).
+    world.friends.zone(in_game.player.details.character.id, zone);
     let main_zone = world.game.main_zone(zone.into());
     match world.social.zone(in_game.player.details.character.id, zone, main_zone) {
         Some(change) => connection.send_packets(&[change]).await,

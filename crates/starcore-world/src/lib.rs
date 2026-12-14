@@ -36,6 +36,8 @@ pub mod damage;
 pub mod death;
 pub mod entities;
 pub mod equipment;
+pub mod friending;
+pub mod friends;
 pub mod game;
 pub mod game_data;
 pub mod inventory;

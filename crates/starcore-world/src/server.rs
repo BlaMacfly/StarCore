@@ -25,6 +25,7 @@ pub async fn serve<A: AuthStore, C: CharacterStore>(
 ) {
     let world = Arc::new(world);
     let chat_writer = world.take_chat_writer().map(tokio::spawn);
+    let friend_writer = world.take_friend_writer().map(tokio::spawn);
     let tracker = TaskTracker::new();
     if let Ok(address) = listener.local_addr() {
         tracing::info!(%address, realm = world.config.realm_id, "world server listening");
@@ -70,12 +71,18 @@ pub async fn serve<A: AuthStore, C: CharacterStore>(
     }
     tracker.close();
     tracker.wait().await;
-    // The characters have left: the chat database gets the last changes.
+    // The characters have left: the chat and friendship databases get the last changes.
     world.social.close();
+    world.friends.close();
     if let Some(writer) = chat_writer
         && let Err(error) = writer.await
     {
         tracing::warn!(%error, "chat database writer failed");
+    }
+    if let Some(writer) = friend_writer
+        && let Err(error) = writer.await
+    {
+        tracing::warn!(%error, "friendship database writer failed");
     }
     tracing::info!("world server stopped");
 }

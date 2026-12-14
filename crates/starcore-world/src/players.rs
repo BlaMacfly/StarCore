@@ -534,13 +534,15 @@ impl Players {
 
     /// Sends a message to the players of the same world within `range`, but not to the player itself
     /// (`WorldEntity.Talk`).
-    pub fn talk(&self, guid: u32, range: f32, message: Vec<u8>) {
+    /// Leaves out the characters `deaf` names, by character id.
+    pub fn talk(&self, guid: u32, range: f32, message: Vec<u8>, deaf: impl Fn(u64) -> bool) {
         let mut state = self.state();
         let Some(me) = state.players.get(&guid) else { return };
         let (world_id, position) = (me.world_id, me.movement.position);
         let message = shared(message);
         for (&other, player) in &mut state.players {
-            if other != guid && player.world_id == world_id && in_range(player.movement.position, position, range) {
+            let near = player.world_id == world_id && in_range(player.movement.position, position, range);
+            if other != guid && near && !deaf(player.character_id) {
                 player.send(&message);
             }
         }
@@ -786,7 +788,7 @@ mod tests {
         );
         assert_eq!(received(&mut inbox_c), [Opcode::ServerEntityCreate, Opcode::ServerSetUnitPathType]);
 
-        players.talk(b, LOCAL_CHAT_RANGE, packet(&ServerPlayerChanged::default()));
+        players.talk(b, LOCAL_CHAT_RANGE, packet(&ServerPlayerChanged::default()), |_| false);
         assert_eq!(received(&mut inbox_c), [Opcode::ServerPlayerChanged], "within chat range");
         assert!(received(&mut inbox_a).is_empty() && received(&mut inbox_b).is_empty());
 

@@ -105,7 +105,8 @@ impl WorldClient {
     }
 
     /// Enters the world with a character: reads everything the server sends, down to the last packet of the entry
-    /// (`ServerMatchingQueueStatus`). The client then loads the map, and says so with
+    /// (`ServerMatchingQueueStatus`), then the friends lists down to `ServerFriendshipInviteList` (the chat channels
+    /// the character is in come next). The client then loads the map, and says so with
     /// [`ClientEnteredWorld`](starcore_protocol::messages::player::ClientEnteredWorld).
     pub async fn enter_world(&mut self, character_id: u64) -> Result<Vec<Packet>, ClientError> {
         self.send(&ClientCharacterSelect { character_id }).await?;
@@ -116,6 +117,7 @@ impl WorldClient {
         }
         let mut packets = vec![first];
         packets.extend(self.receive_until(Opcode::ServerMatchingQueueStatus).await?);
+        packets.extend(self.receive_until(Opcode::ServerFriendshipInviteList).await?);
         Ok(packets)
     }
 

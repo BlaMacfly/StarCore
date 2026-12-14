@@ -24,6 +24,7 @@
 //! - a `/who` criterion group that is empty matches nothing (NexusForever fails on it), and the request rate is
 //!   limited per fixed minute.
 
+use crate::friends::Ignores;
 use crate::game::channel;
 use crate::names::NameFilter;
 use crate::player::packet;
@@ -39,7 +40,7 @@ use starcore_protocol::messages::who::{
     ClientWhoRequest, NO_PATH, ServerWhoResponse, WhoParameter, WhoPlayer, who_result,
 };
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 
@@ -389,6 +390,8 @@ pub fn is_shared(channel_type: u16) -> bool {
 #[derive(Debug)]
 pub struct Social {
     state: Mutex<State>,
+    /// Who ignores whom, kept by [`crate::friends`].
+    ignores: Arc<Ignores>,
 }
 
 impl Social {
@@ -405,7 +408,17 @@ impl Social {
             writes: None,
         };
         state.ensure_realm_channels();
-        Self { state: Mutex::new(state) }
+        Self { state: Mutex::new(state), ignores: Arc::default() }
+    }
+
+    /// Who ignores whom, for [`crate::friends`] to keep.
+    pub fn ignores(&self) -> Arc<Ignores> {
+        self.ignores.clone()
+    }
+
+    /// Whether `listener` ignores `speaker` (StarCore: their lines do not reach it).
+    pub fn ignored(&self, listener: u64, speaker: u64) -> bool {
+        self.ignores.ignores(listener, speaker)
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -565,7 +578,11 @@ impl Social {
         let wanted = whisper.to_name.to_lowercase();
         let found = state.present.iter().find(|(_, p)| p.online.name.to_lowercase() == wanted);
         let Some((&recipient_id, recipient)) = found else { return fail() };
-        if recipient_id == character_id || recipient.online.faction != sender.online.faction {
+        // StarCore: a character that ignores the sender is as if absent.
+        if recipient_id == character_id
+            || recipient.online.faction != sender.online.faction
+            || self.ignored(recipient_id, character_id)
+        {
             return fail();
         }
         let channel_type = if whisper.is_account_whisper { channel::ACCOUNT_WHISPER } else { channel::WHISPER };
@@ -611,7 +628,10 @@ impl Social {
                 return refuse(chat_result::INVALID_MESSAGE_TEXT);
             }
             let message = packet(&line(0));
-            let same_zone = state.present.iter().filter(|&(&id, p)| id != character_id && p.zone_channel == Some(zone));
+            let hears = |&(&id, p): &(&u64, &Present)| {
+                id != character_id && p.zone_channel == Some(zone) && !self.ignored(id, character_id)
+            };
+            let same_zone = state.present.iter().filter(hears);
             for (_, present) in same_zone {
                 present.send(&message);
             }
@@ -630,7 +650,8 @@ impl Social {
             }
             // `ChatChannelTextHandler`: the chat id only for the channels the server keeps.
             let message = packet(&line(if channel.is_custom() { chat_id } else { 0 }));
-            for member in channel.members.iter().filter(|m| m.character != character) {
+            let hears = |m: &&Member| m.character != character && !self.ignored(m.character.character_id, character_id);
+            for member in channel.members.iter().filter(hears) {
                 if let Some(present) = state.present(member.character) {
                     present.send(&message);
                 }
