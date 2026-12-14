@@ -1,6 +1,7 @@
 //! The whole login down to the character screen, over TCP on ephemeral ports: STS, Auth, then the world server;
 //! then character creation and deletion, two players meeting in the game, the creatures of the world database, a
-//! player's items, a fight, creatures fighting back, death and resurrection, experience and levels.
+//! player's items, a fight, creatures fighting back, death and resurrection, experience and levels, loot and vendors,
+//! quests.
 
 use starcore_auth::AuthConfig;
 use starcore_command::{Commands, Shutdown};
@@ -13,7 +14,9 @@ use starcore_database::{
 use starcore_protocol::Opcode;
 use starcore_protocol::message::{Packet, ServerMessageRead};
 use starcore_protocol::messages::auth::ServerRealmInfo;
-use starcore_protocol::messages::chat::{Channel, ClientChat, ServerChat, ServerChatAccept, ServerChatResult};
+use starcore_protocol::messages::chat::{
+    Channel, ChatFormatModel, ClientChat, ServerChat, ServerChatAccept, ServerChatResult,
+};
 use starcore_protocol::messages::combat::{
     ClientEntitySelect, ServerEntityAggroSwitch, ServerEntityDeathState, ServerPlayerHealthUpdate,
     ServerUnitEnteredCombat,
@@ -32,7 +35,11 @@ use starcore_protocol::messages::loot::{
 use starcore_protocol::messages::player::{
     ClientEnteredWorld, ClientLogoutConfirm, ClientLogoutRequest, ClientResurrectAccept, ItemLocation,
     ServerChangeWorld, ServerExperienceGained, ServerItemAdd, ServerLogout, ServerLogoutUpdate, ServerPlayerCreate,
-    ServerPlayerEnteredWorld, ServerResurrectionShow, exp_reason, resurrection_type,
+    ServerPlayerEnteredWorld, ServerQuestInit, ServerResurrectionShow, exp_reason, resurrection_type,
+};
+use starcore_protocol::messages::quest::{
+    ClientQuestAccept, ClientQuestComplete, NO_ITEM_LOCATION, ServerCommunicatorMessage, ServerDialogStart,
+    ServerQuestObjectiveUpdate, ServerQuestStateChange, quest_state,
 };
 use starcore_protocol::messages::spell::{ClientCastSpell, ServerSpellGo, ServerSpellStart};
 use starcore_protocol::messages::vendor::{
@@ -51,6 +58,9 @@ use starcore_world::game_data::{
     CreationEntry, CreatureEntry, CurrencyEntry, GameFormula, ItemEntry, SlotModifiers, UnitProperty,
 };
 use starcore_world::names::NameFilter;
+use starcore_world::quest_data::{
+    CommunicatorEntry, ObjectiveEntry, QuestEntry, RewardEntry, objective_type, quest_flags, reward_type,
+};
 use starcore_world::session::World;
 use starcore_world::spell_data::{Factions, SpellEffect, SpellEntry, TelegraphDamage, effect_type};
 use starcore_world::telegraph::shape;
@@ -1240,4 +1250,224 @@ async fn creatures_leave_loot_that_vendors_buy_back() {
     let order = opcodes(&entry);
     let at = order.iter().position(|&o| o == Opcode::ServerBuybackItems).unwrap();
     assert_eq!(order[at - 1], Opcode::ServerPathInitialise);
+}
+
+/// [`creature_fight_game_data`] with quests:
+/// - 10, from creature 901, handed in to it: kill creature 900, collect the virtual item 77 its kind leaves, talk to
+///   creature 902. It gives two potions to carry, and rewards a chest, 150 experience and a choice of 7 credits;
+/// - 11, which a call (30) offers at level 3 once 10 is done, achieved as it is taken and handed in through the
+///   communicator for 25 credits;
+/// - 12, for the commands: kill creature 905 three times.
+fn quest_game_data() -> GameData {
+    let mut game = creature_fight_game_data(1);
+    game.currencies = HashMap::from([(1, CurrencyEntry::default())]);
+    game.creatures.extend([(901, CreatureEntry::default()), (902, CreatureEntry::default())]);
+    let objective = |kind, data, count| ObjectiveEntry { kind, data, count, ..Default::default() };
+    let quests = &mut game.quests;
+    quests.entries.insert(
+        10,
+        QuestEntry {
+            id: 10,
+            con_level: 1,
+            pushed_items: vec![(200, 2)],
+            objectives: vec![
+                objective(objective_type::KILL_CREATURE, 900, 1),
+                objective(objective_type::VIRTUAL_COLLECT, 77, 1),
+                objective(objective_type::TALK_TO, 902, 1),
+            ],
+            reward_xp_override: 150,
+            ..Default::default()
+        },
+    );
+    quests.entries.insert(
+        11,
+        QuestEntry {
+            id: 11,
+            flags: quest_flags::COMMUNICATOR_RECEIVED,
+            con_level: 1,
+            prerequisite_quests: vec![10],
+            reward_cash_override: 25,
+            ..Default::default()
+        },
+    );
+    let kill = objective(objective_type::KILL_CREATURE, 905, 3);
+    quests.entries.insert(12, QuestEntry { id: 12, con_level: 1, objectives: vec![kill], ..Default::default() });
+    quests.givers.insert(10, vec![901]);
+    quests.receivers.insert(10, vec![901]);
+    let reward = |id, kind, object_id, amount, flags| RewardEntry { id, kind, object_id, amount, flags };
+    quests.rewards.insert(10, vec![reward(4, reward_type::ITEM, 101, 1, 0), reward(5, reward_type::MONEY, 1, 7, 1)]);
+    quests.communicator.push(CommunicatorEntry { id: 30, quest: 11, min_level: 3, ..Default::default() });
+    quests.virtual_drops.insert(900, vec![77]);
+    quests.max_active = 40;
+    game
+}
+
+fn state_changes(packets: &[Packet]) -> Vec<(u16, u8)> {
+    packets
+        .iter()
+        .filter(|p| p.opcode == Opcode::ServerQuestStateChange as u16)
+        .map(|p| p.decode_server::<ServerQuestStateChange>().unwrap())
+        .map(|change| (change.quest_id, change.quest_state as u8))
+        .collect()
+}
+
+fn objective_updates(packets: &[Packet]) -> Vec<(u16, u32, u32)> {
+    packets
+        .iter()
+        .filter(|p| p.opcode == Opcode::ServerQuestObjectiveUpdate as u16)
+        .map(|p| p.decode_server::<ServerQuestObjectiveUpdate>().unwrap())
+        .map(|update| (update.quest_id, update.quest_objective_index, update.completed))
+        .collect()
+}
+
+/// What a client received until it has `count` messages of a kind.
+async fn until_count(client: &mut WorldClient, opcode: Opcode, count: usize) -> Vec<Packet> {
+    let mut packets = Vec::new();
+    while packets.iter().filter(|p: &&Packet| p.opcode == opcode as u16).count() < count {
+        packets.extend(client.receive_until(opcode).await.unwrap());
+    }
+    packets
+}
+
+#[tokio::test]
+async fn quests_are_taken_done_handed_in_and_saved() {
+    use quest_state::{ACCEPTED, ACHIEVED, COMPLETED, MENTIONED};
+    let servers = Servers::start_with(quest_game_data()).await;
+    servers.store.add_account_role(servers.account_id, role::ADMINISTRATOR);
+    let start = [29.1, -853.8, -560.1];
+    servers.world_entities.add_entity(creature_at([start[0] + 4.0, start[1], start[2]], 171));
+    // The quest giver and the one to talk to, out of reach of the player's spell.
+    let npc =
+        |id, creature, dz: f32| WorldEntity { id, creature, ..creature_at([start[0], start[1], start[2] + dz], 171) };
+    servers.world_entities.add_entity(npc(21, 901, 30.0));
+    servers.world_entities.add_entity(npc(22, 902, -30.0));
+    let mut client = servers.world_client().await;
+    assert_eq!(client.create_character(&create(1, "Étoile Filante")).await.unwrap().character_id, 1);
+    let entry = client.enter_world(1).await.unwrap();
+    assert_eq!(find::<ServerQuestInit>(&entry), ServerQuestInit::default());
+    let by_creature: HashMap<u32, u32> = entry
+        .iter()
+        .filter(|p| p.opcode == Opcode::ServerEntityCreate as u16)
+        .map(|p| p.decode_server::<ServerEntityCreate>().unwrap())
+        .filter_map(|e| match e.model {
+            EntityModel::Creature { creature_id, .. } => Some((creature_id, e.guid)),
+            _ => None,
+        })
+        .collect();
+    let (creature, talker) = (by_creature[&900], by_creature[&902]);
+    assert!(by_creature.contains_key(&901), "the quest giver is in sight");
+    client.send(&ClientEnteredWorld { world_zone_id: 0 }).await.unwrap();
+    client.expect::<ServerPlayerEnteredWorld>().await.unwrap();
+
+    // Quest 10 from its giver in sight: the potions to carry, then the quest under way. Quest 11 cannot be taken: no
+    // giver, no call yet; nothing is answered.
+    let no_item = ItemLocation { location: NO_ITEM_LOCATION, bag_index: 0 };
+    client.send(&ClientQuestAccept { item_location: no_item, quest_id: 11 }).await.unwrap();
+    client.send(&ClientQuestAccept { item_location: no_item, quest_id: 10 }).await.unwrap();
+    let packets = client.receive_until(Opcode::ServerQuestStateChange).await.unwrap();
+    assert_eq!(opcodes(&packets), [Opcode::ServerItemAdd, Opcode::ServerQuestStateChange]);
+    let potions = find::<ServerItemAdd>(&packets).item.item;
+    assert_eq!((potions.item2_id, potions.stack_count), (200, 2));
+    assert_eq!(state_changes(&packets), [(10, ACCEPTED)]);
+
+    // The creature killed: its objective, and the quest item its kind leaves to those whose quests want it.
+    let cast = ClientCastSpell {
+        client_spell_cast_unique_id: 1,
+        bag_index: 0,
+        target_unit_id: creature,
+        button_pressed: true,
+    };
+    let mut packets = Vec::new();
+    for id in 1..=3 {
+        client.send(&ClientCastSpell { client_spell_cast_unique_id: id, ..cast }).await.unwrap();
+        packets.extend(client.receive_until(Opcode::ServerSpellGo).await.unwrap());
+    }
+    let packets = until(&mut client, packets, Opcode::ServerLootNotify).await;
+    assert_eq!(objective_updates(&packets), [(10, 0, 1)]);
+    let notify: ServerLootNotify = find(&packets);
+    let loot: Vec<(u32, u32, u32)> = notify.loot_items.iter().map(|i| (i.loot_type, i.static_id, i.amount)).collect();
+    assert_eq!(loot, [(loot_type::VIRTUAL_ITEM, 77, 1)]);
+    let item = notify.loot_items[0].loot_unit_id;
+    client.send(&ClientLootItem { owner_unit_id: creature, loot_unit_id: item, request: false }).await.unwrap();
+    let packets = client.receive_until(Opcode::ServerLootRemove).await.unwrap();
+    let order = [Opcode::ServerLootGrant, Opcode::ServerQuestObjectiveUpdate, Opcode::ServerLootRemove];
+    assert_eq!(opcodes(&packets).into_iter().filter(|o| order.contains(o)).collect::<Vec<_>>(), order);
+    assert_eq!(objective_updates(&packets), [(10, 1, 1)]);
+
+    // Talking to the last one achieves the quest, and opens its dialog.
+    client.send(&ClientEntityInteract { unit_id: talker, interaction: interaction::TALK_TO }).await.unwrap();
+    let packets = client.receive_until(Opcode::ServerDialogStart).await.unwrap();
+    assert_eq!(objective_updates(&packets), [(10, 2, 1)]);
+    assert_eq!(state_changes(&packets), [(10, ACHIEVED)]);
+    assert_eq!(find::<ServerDialogStart>(&packets).dialog_unit_id, talker);
+
+    // Handed in to the giver with the credits chosen: the potions go back, the chest, the credits and the experience
+    // come (with the signature bonus), level 3; the call that waited for it rings.
+    let complete = ClientQuestComplete { quest_id: 10, reward_selection: 5, is_communicator_msg: false };
+    client.send(&complete).await.unwrap();
+    let packets = client.receive_until(Opcode::ServerCommunicatorMessage).await.unwrap();
+    let deleted: ServerItemDelete = find(&packets);
+    assert_eq!(deleted.item_guid, potions.guid);
+    assert_eq!(find::<ServerItemAdd>(&packets).item.item.item2_id, 101);
+    assert_eq!(find::<ServerCombatReward>(&packets).new_value, 7);
+    let gained: ServerExperienceGained = find(&packets);
+    assert_eq!((gained.total_xp_gained, gained.reason), (187, exp_reason::QUEST));
+    assert_eq!(state_changes(&packets), [(10, COMPLETED), (11, MENTIONED)]);
+    let call: ServerCommunicatorMessage = find(&packets);
+    assert_eq!((call.communicator_messages_id, call.check_conditions), (30, true));
+
+    // Quest 11 through the call: achieved as it is taken, handed in through the communicator.
+    client.send(&ClientQuestAccept { item_location: no_item, quest_id: 11 }).await.unwrap();
+    let packets = until_count(&mut client, Opcode::ServerQuestStateChange, 2).await;
+    assert_eq!(state_changes(&packets), [(11, ACCEPTED), (11, ACHIEVED)]);
+    let complete = ClientQuestComplete { quest_id: 11, reward_selection: 0, is_communicator_msg: true };
+    client.send(&complete).await.unwrap();
+    let packets = client.receive_until(Opcode::ServerQuestStateChange).await.unwrap();
+    assert_eq!(find::<ServerCombatReward>(&packets).new_value, 32);
+    assert_eq!(state_changes(&packets), [(11, COMPLETED)]);
+
+    // The commands: quest 12 added, two kills of three, the list, then the rest achieved.
+    client.send(&say("!quest add 12", 1)).await.unwrap();
+    let packets = client.receive_until(Opcode::ServerQuestStateChange).await.unwrap();
+    assert_eq!(state_changes(&packets), [(12, ACCEPTED)]);
+    client.send(&say("!quest kill 905 2", 2)).await.unwrap();
+    let packets = client.receive_until(Opcode::ServerChat).await.unwrap();
+    assert_eq!(objective_updates(&packets), [(12, 0, 667)], "a kill count, in thousandths");
+    assert_eq!(find::<ServerChat>(&packets).text, "Success! You've killed 2 of Creature ID: 905");
+    client.send(&say("!quest list", 3)).await.unwrap();
+    let packets = until_count(&mut client, Opcode::ServerChat, 3).await;
+    let lines: Vec<ServerChat> =
+        packets.iter().filter(|p| p.opcode == Opcode::ServerChat as u16).map(|p| p.decode_server().unwrap()).collect();
+    let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(texts, ["Active quests for Étoile Filante", "=============================", "(12) [Q]"]);
+    let link = &lines[2].formats[0];
+    assert_eq!((link.start_index, link.stop_index, &link.model), (5, 8, &ChatFormatModel::QuestId { quest2_id: 12 }));
+    client.send(&say("!quest achieve 12", 4)).await.unwrap();
+    let packets = client.receive_until(Opcode::ServerQuestStateChange).await.unwrap();
+    assert_eq!(objective_updates(&packets), [(12, 0, 1000)]);
+    assert_eq!(state_changes(&packets), [(12, ACHIEVED)]);
+    client.send(&say("!quest add 99", 5)).await.unwrap();
+    let refused: ServerChat = find(&client.receive_until(Opcode::ServerChat).await.unwrap());
+    assert_eq!(refused.text, "Quest id 99 is invalid!");
+
+    // Saved on leaving, and back at the next login.
+    drop(client);
+    let save = saved(&servers.characters, 1).await;
+    let mut quests: Vec<_> = save.quests.saved.iter().map(|q| (q.quest_id, q.state, q.objectives.clone())).collect();
+    quests.sort();
+    assert_eq!(
+        quests,
+        [(10, COMPLETED, vec![(0, 1), (1, 1), (2, 1)]), (11, COMPLETED, vec![]), (12, ACHIEVED, vec![(0, 1000)])]
+    );
+    assert_eq!(save.currencies, [(1, 32)]);
+    let mut client = servers.world_client().await;
+    let entry = client.enter_world(1).await.unwrap();
+    let init: ServerQuestInit = find(&entry);
+    let mut completed: Vec<u16> = init.completed.iter().map(|q| q.quest_id).collect();
+    completed.sort();
+    assert_eq!(completed, [10, 11]);
+    assert_eq!(
+        init.active.iter().map(|q| (q.quest_id, q.state, q.objectives[0].progress)).collect::<Vec<_>>(),
+        [(12, ACHIEVED, 1000)]
+    );
 }
