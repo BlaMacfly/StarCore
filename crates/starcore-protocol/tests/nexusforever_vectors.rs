@@ -1072,3 +1072,196 @@ fn world_item_messages() {
     check(e, "entity_health_update", ServerEntityHealthUpdate { unit_id: 77, health: 263, unknown0: false });
     check(e, "entity_stat_update_integer", ServerEntityStatUpdateInteger { unit_id: 77, stat: 20, value: 450 });
 }
+
+#[test]
+fn world_spell_messages() {
+    use starcore_protocol::messages::combat::*;
+    use starcore_protocol::messages::spell::*;
+    let v = vectors();
+    let e = &v["world_spells"];
+
+    fn read_client<M: message::ClientMessage>(data: &[u8]) -> M {
+        let mut r = BitReader::new(data);
+        let message = M::read(&mut r).unwrap();
+        assert!(r.bytes_remaining() <= 1, "payload not fully read");
+        message
+    }
+    assert_eq!(
+        read_client::<ClientCastSpell>(&bytes(&e["client_cast_spell"])),
+        ClientCastSpell {
+            client_spell_cast_unique_id: 0x0102_0304,
+            bag_index: 7,
+            target_unit_id: 0x0A0B_0C0D,
+            button_pressed: true
+        }
+    );
+    assert_eq!(
+        read_client::<ClientCastSpellContinuous>(&bytes(&e["client_cast_spell_continuous"])),
+        ClientCastSpellContinuous { bag_index: 3, target_unit_id: 99, button_pressed: false }
+    );
+    assert_eq!(
+        read_client::<ClientSpellStopCast>(&bytes(&e["client_spell_stop_cast"])),
+        ClientSpellStopCast { server_unique_id: 77, cast_result: cast_result::SPELL_CANCELLED, cancelled: true }
+    );
+    assert_eq!(
+        read_client::<ClientEntitySelect>(&bytes(&e["client_entity_select"])),
+        ClientEntitySelect { guid: 0x00C0_FFEE }
+    );
+
+    let caster =
+        InitialPosition { unit_id: 4001, target_flags: 3, position: [1.5, -2.25, 3000.125], yaw: 0.75, pitch: 0.0 };
+    check(
+        e,
+        "spell_start",
+        ServerSpellStart {
+            server_unique_id: 12,
+            spell4_id: 0x2ABCD,
+            root_spell4_id: 3,
+            parent_spell4_id: 0x3FFFF,
+            caster_id: 4001,
+            unused: 0,
+            primary_target_id: 4001,
+            field_position: [1.5, -2.25, 3000.125],
+            yaw: 0.75,
+            initial_position_data: vec![caster],
+            telegraph_position_data: vec![
+                TelegraphPosition {
+                    telegraph_id: 0xBEEF,
+                    attached_unit_id: 4001,
+                    target_flags: 3,
+                    position: [4.0, 5.0, 6.0],
+                    yaw: -1.5,
+                    pitch: 0.0,
+                },
+                TelegraphPosition {
+                    telegraph_id: 2,
+                    attached_unit_id: 4001,
+                    target_flags: 3,
+                    position: [7.0, 8.0, 9.0],
+                    yaw: 3.0,
+                    pitch: 0.5,
+                },
+            ],
+            user_initiated_spell_cast: true,
+            use_creature_overrides: false,
+        },
+    );
+    check(
+        e,
+        "spell_go",
+        ServerSpellGo {
+            server_unique_id: 12,
+            ignore_cooldown: false,
+            primary_destination: [1.5, -2.25, 3000.125],
+            target_info_data: vec![
+                TargetInfo {
+                    unit_id: 4001,
+                    ndx: 0,
+                    target_flags: 1,
+                    instance_count: 1,
+                    combat_result: combat_result::HIT,
+                    effect_info_data: vec![EffectInfo {
+                        spell4_effect_id: 0x7FFFF,
+                        effect_unique_id: 5,
+                        time_remaining: -1,
+                        ..Default::default()
+                    }],
+                },
+                TargetInfo {
+                    unit_id: 5002,
+                    ndx: 0,
+                    target_flags: 1,
+                    instance_count: 1,
+                    combat_result: combat_result::HIT,
+                    effect_info_data: vec![EffectInfo {
+                        spell4_effect_id: 1234,
+                        effect_unique_id: 6,
+                        delay_time: 0,
+                        time_remaining: -1,
+                        info_type: 1,
+                        effect_result_data: SpellEffectResult {
+                            raw_damage: 100,
+                            raw_scaled_damage: 100,
+                            shield_absorb_amount: 20,
+                            adjusted_damage: 77,
+                            combat_result: combat_result::CRITICAL,
+                            damage_type: 2,
+                            ..Default::default()
+                        },
+                    }],
+                },
+            ],
+            initial_position_data: vec![caster],
+            telegraph_position_data: vec![TelegraphPosition {
+                telegraph_id: 9,
+                attached_unit_id: 4001,
+                target_flags: 3,
+                position: [4.0, 5.0, 6.0],
+                yaw: -1.5,
+                pitch: 0.0,
+            }],
+            missile_info_data: Vec::new(),
+            phase: -1,
+        },
+    );
+    check(
+        e,
+        "spell_cast_result",
+        ServerSpellCastResult {
+            client_spell_cast_unique_id: 0,
+            spell4_id: 0x3FFFF,
+            cast_result: cast_result::SPELL_NO_CHARGES,
+        },
+    );
+    check(
+        e,
+        "spell_interrupted",
+        ServerSpellInterrupted {
+            server_unique_id: 13,
+            cast_result: cast_result::SPELL_CANCELLED,
+            caster_unit_id: 0,
+            cancel_cast: true,
+        },
+    );
+    check(
+        e,
+        "spell_cooldown_start",
+        ServerSpellCooldownStart {
+            cooldown: Cooldown { cooldown_type: 1, spell_id: 0x2ABCD, type_id: 0x2ABCD, time_remaining: 8000 },
+        },
+    );
+    check(e, "spell_ability_charges", ServerSpellAbilityCharges { spell_id: 0x1F00F, ability_charge_count: 2 });
+    check(e, "entity_target_unit", ServerEntityTargetUnit { unit_id: 4001, new_target_id: 5002, threat_level: 0 });
+    check(e, "entity_death_state", ServerEntityDeathState { unit_id: 5002, dead: true, reason: 0, rez_health: 0 });
+    check(e, "unit_entered_combat", ServerUnitEnteredCombat { unit_id: 5002, in_combat: true });
+    check(
+        e,
+        "entity_threat_list_update",
+        ServerEntityThreatListUpdate {
+            src_unit_id: 5002,
+            threat_unit_ids: [4001, 4002, 0, 0, 0],
+            threat_levels: [300, 1, 0, 0, 0],
+        },
+    );
+    check(e, "entity_threat_update", ServerEntityThreatUpdate { unit_id: 5002, target_id: 4001, threat_level: 0 });
+    check(
+        e,
+        "entity_stand_state",
+        ServerEntityStandState { guid: 5002, stand_state: stand_state::STATE0, emote_id: 0x3ABC },
+    );
+    check(
+        e,
+        "combat_log_deflect",
+        ServerCombatLog {
+            combat_log: CombatLog::Deflect {
+                multi_hit: false,
+                cast_data: CombatLogCastData {
+                    caster_id: 4001,
+                    target_id: 5002,
+                    spell_id: 0x2ABCD,
+                    combat_result: combat_result::HIT,
+                },
+            },
+        },
+    );
+}

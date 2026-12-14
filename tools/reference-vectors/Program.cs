@@ -1055,6 +1055,131 @@ string StsReply(uint statusCode, string status, StsWritable message, uint sequen
     };
 }
 
+// ---------------------------------------------------------------- world server: spells and combat
+{
+    T ReadClient<T>(byte[] data) where T : IReadable, new()
+    {
+        var message = new T();
+        using var reader = new GamePacketReader(new MemoryStream(data));
+        message.Read(reader);
+        return message;
+    }
+    WE.Position At(float x, float y, float z) => new(new Vector3(x, y, z));
+
+    byte[] clientCast = Bits(w => { w.Write(0x01020304u); w.Write((ushort)7); w.Write(0x0A0B0C0Du); w.Write(true); });
+    var castRead = ReadClient<W.Spell.ClientCastSpell>(clientCast);
+    if (castRead.ClientSpellCastUniqueId != 0x01020304u || castRead.BagIndex != 7 || castRead.TargetUnitId != 0x0A0B0C0Du || !castRead.ButtonPressed)
+        throw new Exception("ClientCastSpell");
+    byte[] clientContinuous = Bits(w => { w.Write((ushort)3); w.Write(99u); w.Write(false); });
+    var continuousRead = ReadClient<W.Spell.ClientCastSpellContinuous>(clientContinuous);
+    if (continuousRead.BagIndex != 3 || continuousRead.TargetUnitId != 99u || continuousRead.ButtonPressed)
+        throw new Exception("ClientCastSpellContinuous");
+    byte[] clientStop = Bits(w => { w.Write(77u); w.Write(GS.Spell.CastResult.SpellCancelled, 9u); w.Write(true); });
+    var stopRead = ReadClient<W.Spell.ClientSpellStopCast>(clientStop);
+    if (stopRead.ServerUniqueId != 77u || stopRead.CastResult != GS.Spell.CastResult.SpellCancelled || !stopRead.Cancelled)
+        throw new Exception("ClientSpellStopCast");
+    byte[] clientSelect = Bits(w => w.Write(0x00C0FFEEu));
+    if (ReadClient<W.ClientEntitySelect>(clientSelect).Guid != 0x00C0FFEEu)
+        throw new Exception("ClientEntitySelect");
+
+    root["world_spells"] = new JsonObject
+    {
+        ["client_cast_spell"] = Hex(clientCast),
+        ["client_cast_spell_continuous"] = Hex(clientContinuous),
+        ["client_spell_stop_cast"] = Hex(clientStop),
+        ["client_entity_select"] = Hex(clientSelect),
+        ["spell_start"] = Hex(Bits(new W.Spell.ServerSpellStart
+        {
+            ServerUniqueId = 12,
+            Spell4Id = 0x2ABCD,
+            RootSpell4Id = 3,
+            ParentSpell4Id = 0x3FFFF,
+            CasterId = 4001,
+            PrimaryTargetId = 4001,
+            FieldPosition = At(1.5f, -2.25f, 3000.125f),
+            Yaw = 0.75f,
+            UserInitiatedSpellCast = true,
+            InitialPositionData = { new W.Spell.ServerSpellStart.InitialPosition { UnitId = 4001, TargetFlags = 3, Position = At(1.5f, -2.25f, 3000.125f), Yaw = 0.75f } },
+            TelegraphPositionData =
+            {
+                new W.Spell.ServerSpellStart.TelegraphPosition { TelegraphId = 0xBEEF, AttachedUnitId = 4001, TargetFlags = 3, Position = At(4f, 5f, 6f), Yaw = -1.5f },
+                new W.Spell.ServerSpellStart.TelegraphPosition { TelegraphId = 2, AttachedUnitId = 4001, TargetFlags = 3, Position = At(7f, 8f, 9f), Yaw = 3.0f, Pitch = 0.5f },
+            },
+        }.Write)),
+        ["spell_go"] = Hex(Bits(new W.Spell.ServerSpellGo
+        {
+            ServerUniqueId = 12,
+            PrimaryDestination = At(1.5f, -2.25f, 3000.125f),
+            Phase = -1,
+            TargetInfoData =
+            {
+                new W.Shared.TargetInfo
+                {
+                    UnitId = 4001,
+                    TargetFlags = 1,
+                    InstanceCount = 1,
+                    CombatResult = GS.Spell.CombatResult.Hit,
+                    EffectInfoData = { new W.Shared.EffectInfo { Spell4EffectId = 0x7FFFF, EffectUniqueId = 5, TimeRemaining = -1 } },
+                },
+                new W.Shared.TargetInfo
+                {
+                    UnitId = 5002,
+                    TargetFlags = 1,
+                    InstanceCount = 1,
+                    CombatResult = GS.Spell.CombatResult.Hit,
+                    EffectInfoData =
+                    {
+                        new W.Shared.EffectInfo
+                        {
+                            Spell4EffectId = 1234,
+                            EffectUniqueId = 6,
+                            TimeRemaining = -1,
+                            InfoType = 1,
+                            EffectResultData = new W.Spell.SpellEffectResult
+                            {
+                                RawDamage = 100,
+                                RawScaledDamage = 100,
+                                ShieldAbsorbAmount = 20,
+                                AdjustedDamage = 77,
+                                CombatResult = GS.Spell.CombatResult.Critical,
+                                DamageType = GS.Spell.DamageType.Tech,
+                            },
+                        },
+                    },
+                },
+            },
+            InitialPositionData = { new W.Shared.InitialPosition { UnitId = 4001, TargetFlags = 3, Position = At(1.5f, -2.25f, 3000.125f), Yaw = 0.75f } },
+            TelegraphPositionData = { new W.Shared.TelegraphPosition { TelegraphId = 9, AttachedUnitId = 4001, TargetFlags = 3, Position = At(4f, 5f, 6f), Yaw = -1.5f } },
+        }.Write)),
+        ["spell_cast_result"] = Hex(Bits(new W.Spell.ServerSpellCastResult { Spell4Id = 0x3FFFF, CastResult = GS.Spell.CastResult.SpellNoCharges }.Write)),
+        ["spell_interrupted"] = Hex(Bits(new W.Spell.ServerSpellInterrupted1 { ServerUniqueId = 13, CastResult = GS.Spell.CastResult.SpellCancelled, CancelCast = true }.Write)),
+        ["spell_cooldown_start"] = Hex(Bits(new W.Spell.ServerSpellCooldownStart
+        {
+            Cooldown = new W.Shared.Cooldown { Type = 1, TypeId = 0x2ABCD, SpellId = 0x2ABCD, TimeRemaining = 8000 },
+        }.Write)),
+        ["spell_ability_charges"] = Hex(Bits(new W.Abilities.ServerSpellAbilityCharges { SpellId = 0x1F00F, AbilityChargeCount = 2 }.Write)),
+        ["entity_target_unit"] = Hex(Bits(new W.ServerEntityTargetUnit { UnitId = 4001, NewTargetId = 5002, ThreatLevel = 0 }.Write)),
+        ["entity_death_state"] = Hex(Bits(new W.ServerEntityDeathState { UnitId = 5002, Dead = true, Reason = 0, RezHealth = 0 }.Write)),
+        ["unit_entered_combat"] = Hex(Bits(new W.ServerUnitEnteredCombat { UnitId = 5002, InCombat = true }.Write)),
+        ["entity_threat_list_update"] = Hex(Bits(new W.ServerEntityThreatListUpdate
+        {
+            SrcUnitId = 5002,
+            ThreatUnitIds = new uint[] { 4001, 4002, 0, 0, 0 },
+            ThreatLevels = new uint[] { 300, 1, 0, 0, 0 },
+        }.Write)),
+        ["entity_threat_update"] = Hex(Bits(new W.ServerEntityThreatUpdate { UnitId = 5002, TargetId = 4001, ThreatLevel = 0 }.Write)),
+        ["entity_stand_state"] = Hex(Bits(new W.ServerEntityStandState { Guid = 5002, StandState = GS.Entity.StandState.State0, EmoteId = 0x3ABC }.Write)),
+        ["combat_log_deflect"] = Hex(Bits(new W.ServerCombatLog
+        {
+            CombatLog = new NexusForever.Network.World.Combat.CombatLogDeflect
+            {
+                BMultiHit = false,
+                CastData = new NexusForever.Network.World.Combat.CombatLogCastData { CasterId = 4001, TargetId = 5002, SpellId = 0x2ABCD, CombatResult = GS.Spell.CombatResult.Hit },
+            },
+        }.Write)),
+    };
+}
+
 // ---------------------------------------------------------------- password provider (account creation)
 {
     byte[] s = Pattern(16, 17, 3);
