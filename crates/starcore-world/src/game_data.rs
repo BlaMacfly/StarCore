@@ -4,6 +4,7 @@
 
 use crate::customisation::Customisation;
 use crate::names::NameFilter;
+use crate::spell_data::SpellData;
 use starcore_data::{DataError, GameTable};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -201,6 +202,7 @@ pub struct GameData {
     pub emote_stand_states: HashMap<u32, Option<u32>>,
     pub customisation: Customisation,
     pub names: NameFilter,
+    pub spells: SpellData,
 }
 
 impl GameData {
@@ -496,6 +498,7 @@ impl GameData {
 
         data.customisation = Customisation::load(tbl_dir)?;
         data.names = NameFilter::load(tbl_dir)?;
+        data.spells = SpellData::load(tbl_dir)?;
         Ok(data)
     }
 

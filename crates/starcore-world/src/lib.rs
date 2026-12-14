@@ -1,8 +1,8 @@
 //! The world server (NexusForever's `WorldServer`), port 24000: the realm handshake, the character screen and the first
 //! steps in a world peopled with the creatures of NexusForever's world database.
 //!
-//! - [`game_data`]: the game tables the world server reads, with [`customisation`] and [`names`]; [`maps`]: the base
-//!   maps;
+//! - [`game_data`]: the game tables the world server reads, with [`customisation`], [`names`] and [`spell_data`];
+//!   [`maps`]: the base maps;
 //! - [`account`]: an account once logged in (tier, character slots, reward properties);
 //! - [`character_list`]: the packets of the character screen;
 //! - [`character_create`], [`character_delete`]: creating and deleting characters;
@@ -35,6 +35,7 @@ pub mod players;
 pub mod realm_list;
 pub mod server;
 pub mod session;
+pub mod spell_data;
 
 pub use game_data::GameData;
 pub use server::{DEFAULT_PORT, serve};
