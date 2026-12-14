@@ -1572,3 +1572,163 @@ fn world_quest_messages() {
         ServerCommunicatorMessage { communicator_messages_id: 0x4ABC, check_conditions: true },
     );
 }
+
+#[test]
+fn world_chat_channel_messages() {
+    use starcore_protocol::messages::chat::*;
+    let v = vectors();
+    let e = &v["world_chat"];
+
+    fn client<M: message::ClientMessage + std::fmt::Debug>(e: &Value, key: &str) -> M {
+        let data = bytes(&e[key]);
+        let mut r = BitReader::new(&data);
+        let read = M::read(&mut r).unwrap();
+        assert!(r.bytes_remaining() <= 1, "{key}: payload not fully read");
+        read
+    }
+    let custom = Channel { channel_type: 18, chat_id: 77 };
+    assert_eq!(
+        client::<ClientChatWhisper>(e, "client_whisper"),
+        ClientChatWhisper {
+            to_name: "Étoile Filante".into(),
+            to_realm_name: String::new(),
+            message: "Psst !".into(),
+            formats: vec![],
+            chat_message_id: 42,
+            is_account_whisper: true,
+        }
+    );
+    assert_eq!(
+        client::<ClientChatJoin>(e, "client_join"),
+        ClientChatJoin { channel_type: 18, name: "Rôlistes".into(), password: "secret".into(), order: 3 }
+    );
+    assert_eq!(
+        client::<ClientChatLeave>(e, "client_leave"),
+        ClientChatLeave { channel: Channel { channel_type: 18, chat_id: 0x0102_0304_0506_0708 } }
+    );
+    assert_eq!(client::<ClientChatList>(e, "client_list"), ClientChatList { channel: custom });
+    assert_eq!(
+        client::<ClientChatKick>(e, "client_kick"),
+        ClientChatKick { channel: custom, character_name: "Gêneur".into() }
+    );
+    assert_eq!(
+        client::<ClientChatModerator>(e, "client_moderator"),
+        ClientChatModerator { channel: custom, character_name: "Aide".into(), make_moderator: true }
+    );
+    assert_eq!(
+        client::<ClientChatMute>(e, "client_mute"),
+        ClientChatMute { channel: custom, character_name: "Bavard".into(), muted: true }
+    );
+    assert_eq!(
+        client::<ClientChatOwner>(e, "client_owner"),
+        ClientChatOwner { channel: custom, character_name: "Héritier".into() }
+    );
+    assert_eq!(
+        client::<ClientChatPassword>(e, "client_password"),
+        ClientChatPassword { channel: custom, password: "nouveau".into() }
+    );
+
+    check(
+        e,
+        "whisper_fail",
+        ServerChatWhisperFail { character_to: "Absent".into(), is_account_whisper: true, chat_message_id: 42 },
+    );
+    check(
+        e,
+        "join_result",
+        ServerChatJoinResult {
+            channel_type: 18,
+            name: "Rôlistes".into(),
+            result: chat_result::TOO_MANY_CUSTOM_CHANNELS,
+        },
+    );
+    check(
+        e,
+        "join",
+        ServerChatJoin {
+            channel: custom,
+            name: "Rôlistes".into(),
+            member_count: 3,
+            flags: member_flags::OWNER | member_flags::MODERATOR,
+            order: 2,
+        },
+    );
+    check(e, "leave", ServerChatLeave { channel: custom, leave: leave_reason::KICKED });
+    check(
+        e,
+        "list",
+        ServerChatList {
+            channel_type: 18,
+            chat_id: 77,
+            members: ChatMembers(vec![("Étoile".into(), member_flags::OWNER), ("Aide".into(), member_flags::MUTED)]),
+        },
+    );
+    check(
+        e,
+        "action",
+        ServerChatAction {
+            channel: custom,
+            name_actor: "Étoile".into(),
+            name_acted_on: "Aide".into(),
+            action: chat_action::ADD_MODERATOR,
+        },
+    );
+    check(e, "zone_change", ServerChatZoneChange { world_zone_id: 0x4ABC });
+}
+
+#[test]
+fn world_who_messages() {
+    use starcore_protocol::messages::who::*;
+    let v = vectors();
+    let e = &v["world_who"];
+
+    let data = bytes(&e["client_who_request"]);
+    let mut r = BitReader::new(&data);
+    let request = <ClientWhoRequest as message::ClientMessage>::read(&mut r).unwrap();
+    assert!(r.bytes_remaining() <= 1, "client_who_request: payload not fully read");
+    assert_eq!(
+        request,
+        ClientWhoRequest {
+            parameters: vec![
+                WhoParameter::Level { bottom: 10, top: 21 },
+                WhoParameter::Race(3),
+                WhoParameter::Path(2),
+                WhoParameter::Class(5),
+                WhoParameter::Zone(0x1234),
+                WhoParameter::Guild("Guilde".into()),
+                WhoParameter::Player("Joueur".into()),
+                WhoParameter::Combo {
+                    search: "rech".into(),
+                    race: 0,
+                    path: NO_PATH,
+                    class: 7,
+                    world_zone_id: 0,
+                    world_zone_id2: 0,
+                },
+                WhoParameter::Faction(166),
+            ],
+            parameter_group_counts: vec![2, 5],
+        }
+    );
+    check(
+        e,
+        "who_response",
+        ServerWhoResponse {
+            players: vec![
+                WhoPlayer {
+                    name: "Étoile".into(),
+                    realm: "StarCore".into(),
+                    level: 50,
+                    race: 16,
+                    class: 4,
+                    sex: 1,
+                    faction: 167,
+                    path: 3,
+                    zone: 0x4ABC,
+                },
+                WhoPlayer { name: "B".into(), level: 1, zone: 1, ..Default::default() },
+            ],
+            result: who_result::PARTIAL,
+        },
+    );
+}

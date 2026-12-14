@@ -195,7 +195,7 @@ pub struct ServerChat {
 }
 
 /// Confirms a chat message to its sender.
-#[derive(Debug, Clone, Default, PartialEq, Message)]
+#[derive(Debug, Clone, PartialEq, Message)]
 #[message(server, opcode = ServerChatAccept)]
 pub struct ServerChatAccept {
     pub chat_message_id: u16,
@@ -210,6 +210,21 @@ pub struct ServerChatAccept {
     pub premium_tier: u8,
 }
 
+/// NexusForever's defaults: no item links, premium tier 1.
+impl Default for ServerChatAccept {
+    fn default() -> Self {
+        Self {
+            chat_message_id: 0,
+            gm: false,
+            formats: Vec::new(),
+            sender_name: String::new(),
+            realm_name: String::new(),
+            unit_id: 0,
+            premium_tier: 1,
+        }
+    }
+}
+
 /// Refuses a chat message (the client removes it from its log).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Message)]
 #[message(server, opcode = ServerChatResult)]
@@ -219,6 +234,229 @@ pub struct ServerChatResult {
     #[field(bits = 5)]
     pub chat_result: u8,
     pub chat_message_id: u16,
+}
+
+/// `ChatResult` values.
+pub mod chat_result {
+    pub const OK: u8 = 0;
+    pub const DOESNT_EXIST: u8 = 1;
+    pub const BAD_PASSWORD: u8 = 2;
+    pub const NO_PERMISSIONS: u8 = 3;
+    pub const NO_SPEAKING: u8 = 4;
+    pub const THROTTLED: u8 = 6;
+    pub const NOT_IN_GROUP: u8 = 8;
+    pub const NOT_IN_GUILD: u8 = 9;
+    pub const NOT_IN_SOCIETY: u8 = 10;
+    pub const NOT_GUILD_OFFICER: u8 = 11;
+    pub const ALREADY_MEMBER: u8 = 12;
+    pub const BAD_NAME: u8 = 13;
+    pub const NOT_MEMBER: u8 = 14;
+    pub const NOT_IN_WAR_PARTY: u8 = 15;
+    pub const NOT_WAR_PARTY_OFFICER: u8 = 16;
+    pub const INVALID_MESSAGE_TEXT: u8 = 17;
+    pub const INVALID_PASSWORD_TEXT: u8 = 18;
+    pub const INVALID_CHARACTER_NAME: u8 = 20;
+    pub const TOO_MANY_CUSTOM_CHANNELS: u8 = 23;
+}
+
+/// `ChatChannelAction` values.
+pub mod chat_action {
+    pub const PASS_OWNER: u8 = 1;
+    pub const ADD_MODERATOR: u8 = 2;
+    pub const REMOVE_MODERATOR: u8 = 3;
+    pub const MUTED: u8 = 4;
+    pub const UNMUTED: u8 = 5;
+    pub const KICKED: u8 = 6;
+    pub const ADD_PASSWORD: u8 = 8;
+    pub const REMOVE_PASSWORD: u8 = 9;
+}
+
+/// `ChatChannelLeaveReason` values.
+pub mod leave_reason {
+    pub const LEAVE: u8 = 0;
+    pub const KICKED: u8 = 1;
+}
+
+/// `ChatChannelMemberFlags`.
+pub mod member_flags {
+    pub const OWNER: u32 = 0x01;
+    pub const MODERATOR: u32 = 0x02;
+    pub const MUTED: u32 = 0x04;
+}
+
+/// A whisper to a character, or to an account friend.
+#[derive(Debug, Clone, Default, PartialEq, Message)]
+#[message(client, opcode = ClientChatWhisper)]
+pub struct ClientChatWhisper {
+    pub to_name: String,
+    pub to_realm_name: String,
+    pub message: String,
+    #[field(count = 5)]
+    pub formats: Vec<ChatFormat>,
+    pub chat_message_id: u16,
+    pub is_account_whisper: bool,
+}
+
+/// A whisper that found nobody to hear it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Message)]
+#[message(server, opcode = ServerChatWhisperFail)]
+pub struct ServerChatWhisperFail {
+    pub character_to: String,
+    pub is_account_whisper: bool,
+    pub chat_message_id: u16,
+}
+
+/// Joining a custom channel, created if it does not exist.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Message)]
+#[message(client, opcode = ClientChatJoin)]
+pub struct ClientChatJoin {
+    /// `ChatChannelType`.
+    #[field(bits = 14)]
+    pub channel_type: u16,
+    pub name: String,
+    pub password: String,
+    pub order: u32,
+}
+
+/// Why a channel could not be joined.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Message)]
+#[message(server, opcode = ServerChatJoinResult)]
+pub struct ServerChatJoinResult {
+    #[field(bits = 14)]
+    pub channel_type: u16,
+    pub name: String,
+    /// [`chat_result`].
+    #[field(bits = 5)]
+    pub result: u8,
+}
+
+/// The character is in a channel.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Message)]
+#[message(server, opcode = ServerChatJoin)]
+pub struct ServerChatJoin {
+    pub channel: Channel,
+    pub name: String,
+    pub member_count: u32,
+    /// [`member_flags`].
+    pub flags: u32,
+    pub order: u32,
+}
+
+/// Leaving a channel.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Message)]
+#[message(client, opcode = ClientChatLeave)]
+pub struct ClientChatLeave {
+    pub channel: Channel,
+}
+
+/// The character is no longer in a channel.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Message)]
+#[message(server, opcode = ServerChatLeave)]
+pub struct ServerChatLeave {
+    pub channel: Channel,
+    /// [`leave_reason`].
+    #[field(bits = 2)]
+    pub leave: u8,
+}
+
+/// Asking for the members of a channel.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Message)]
+#[message(client, opcode = ClientChatList)]
+pub struct ClientChatList {
+    pub channel: Channel,
+}
+
+/// The members of a channel: their names, then their flags.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChatMembers(pub Vec<(String, u32)>);
+
+impl Field for ChatMembers {
+    fn write_field(&self, w: &mut BitWriter, _bits: Option<u32>) {
+        w.write_bits(self.0.len() as u64, 32);
+        self.0.iter().for_each(|(name, _)| w.write_wide_string(name));
+        self.0.iter().for_each(|(_, flags)| w.write_bits(u64::from(*flags), 32));
+    }
+    fn read_field(r: &mut BitReader<'_>, _bits: Option<u32>) -> Result<Self, ReadError> {
+        let count = r.read_bits(32)? as usize;
+        if count > 10_000 {
+            return Err(ReadError::InvalidValue("chat member count"));
+        }
+        let names = (0..count).map(|_| r.read_wide_string()).collect::<Result<Vec<_>, _>>()?;
+        let flags = (0..count).map(|_| r.read_bits(32).map(|f| f as u32)).collect::<Result<Vec<_>, _>>()?;
+        Ok(Self(names.into_iter().zip(flags).collect()))
+    }
+}
+
+/// The members of a channel (NexusForever's `More` is not sent).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Message)]
+#[message(server, opcode = ServerChatList)]
+pub struct ServerChatList {
+    #[field(bits = 14)]
+    pub channel_type: u16,
+    pub chat_id: u64,
+    pub members: ChatMembers,
+}
+
+/// Kicking a member of a custom channel.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Message)]
+#[message(client, opcode = ClientChatKick)]
+pub struct ClientChatKick {
+    pub channel: Channel,
+    pub character_name: String,
+}
+
+/// Making a member a moderator of a custom channel, or no longer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Message)]
+#[message(client, opcode = ClientChatModerator)]
+pub struct ClientChatModerator {
+    pub channel: Channel,
+    pub character_name: String,
+    pub make_moderator: bool,
+}
+
+/// Muting a member of a custom channel, or no longer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Message)]
+#[message(client, opcode = ClientChatMute)]
+pub struct ClientChatMute {
+    pub channel: Channel,
+    pub character_name: String,
+    pub muted: bool,
+}
+
+/// Handing a custom channel over to another member.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Message)]
+#[message(client, opcode = ClientChatOwner)]
+pub struct ClientChatOwner {
+    pub channel: Channel,
+    pub character_name: String,
+}
+
+/// Setting or clearing the password of a custom channel.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Message)]
+#[message(client, opcode = ClientChatPassword)]
+pub struct ClientChatPassword {
+    pub channel: Channel,
+    pub password: String,
+}
+
+/// What a member did to a channel or to another member, for every member.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Message)]
+#[message(server, opcode = ServerChatAction)]
+pub struct ServerChatAction {
+    pub channel: Channel,
+    pub name_actor: String,
+    pub name_acted_on: String,
+    /// [`chat_action`].
+    #[field(bits = 4)]
+    pub action: u8,
+}
+
+/// The zone of the zone channel.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Message)]
+#[message(server, opcode = ServerChatZoneChange)]
+pub struct ServerChatZoneChange {
+    #[field(bits = 15)]
+    pub world_zone_id: u16,
 }
 
 #[cfg(test)]

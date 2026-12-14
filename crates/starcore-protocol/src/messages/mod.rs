@@ -12,6 +12,7 @@ pub mod quest;
 pub mod shared;
 pub mod spell;
 pub mod vendor;
+pub mod who;
 pub mod world;
 
 /// Client language, as sent in `ClientHelloAuth` (NexusForever's `Language` enum).

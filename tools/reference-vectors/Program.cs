@@ -1435,6 +1435,123 @@ string StsReply(uint statusCode, string status, StsWritable message, uint sequen
     };
 }
 
+// ---------------------------------------------------------------- chat channels and whispers
+{
+    var chatServices = new ServiceCollection();
+    chatServices.AddNetworkWorldChat();
+    var chatProvider = chatServices.BuildServiceProvider();
+    T ReadClient<T>(byte[] data) where T : IReadable, new()
+    {
+        var message = new T();
+        using var reader = new GamePacketReader(new MemoryStream(data));
+        message.Read(reader);
+        return message;
+    }
+    void Channel(GamePacketWriter w, uint type, ulong chatId) { w.Write(type, 14u); w.Write(chatId); }
+
+    byte[] clientWhisper = Bits(w =>
+    {
+        w.WriteStringWide("Étoile Filante"); w.WriteStringWide(""); w.WriteStringWide("Psst !");
+        w.Write(0u, 5u); w.Write((ushort)42); w.Write(true);
+    });
+    var whisperRead = new W.Chat.ClientChatWhisper(chatProvider);
+    using (var reader = new GamePacketReader(new MemoryStream(clientWhisper)))
+        whisperRead.Read(reader);
+    if (whisperRead.ToName != "Étoile Filante" || whisperRead.Message != "Psst !" || whisperRead.ChatMessageId != 42 || !whisperRead.IsAccountWhisper)
+        throw new Exception("ClientChatWhisper");
+    byte[] clientJoin = Bits(w => { w.Write(18u, 14u); w.WriteStringWide("Rôlistes"); w.WriteStringWide("secret"); w.Write(3u); });
+    var joinRead = ReadClient<W.Chat.ClientChatJoin>(clientJoin);
+    if ((uint)joinRead.Type != 18u || joinRead.Name != "Rôlistes" || joinRead.Password != "secret" || joinRead.Order != 3u)
+        throw new Exception("ClientChatJoin");
+    byte[] clientLeave = Bits(w => Channel(w, 18u, 0x0102030405060708ul));
+    if (ReadClient<W.Chat.ClientChatLeave>(clientLeave).Channel.ChatId != 0x0102030405060708ul)
+        throw new Exception("ClientChatLeave");
+    byte[] clientList = Bits(w => Channel(w, 18u, 77ul));
+    if (ReadClient<W.Chat.ClientChatList>(clientList).Channel.ChatId != 77ul)
+        throw new Exception("ClientChatList");
+    byte[] clientKick = Bits(w => { Channel(w, 18u, 77ul); w.WriteStringWide("Gêneur"); });
+    if (ReadClient<W.Chat.ClientChatKick>(clientKick).CharacterName != "Gêneur")
+        throw new Exception("ClientChatKick");
+    byte[] clientModerator = Bits(w => { Channel(w, 18u, 77ul); w.WriteStringWide("Aide"); w.Write(true); });
+    var moderatorRead = ReadClient<W.Chat.ClientChatModerator>(clientModerator);
+    if (moderatorRead.CharacterName != "Aide" || !moderatorRead.MakeModerator)
+        throw new Exception("ClientChatModerator");
+    byte[] clientMute = Bits(w => { Channel(w, 18u, 77ul); w.WriteStringWide("Bavard"); w.Write(true); });
+    var muteRead = ReadClient<W.Chat.ClientChatMute>(clientMute);
+    if (muteRead.CharacterName != "Bavard" || !muteRead.Muted)
+        throw new Exception("ClientChatMute");
+    byte[] clientOwner = Bits(w => { Channel(w, 18u, 77ul); w.WriteStringWide("Héritier"); });
+    if (ReadClient<W.Chat.ClientChatOwner>(clientOwner).CharacterName != "Héritier")
+        throw new Exception("ClientChatOwner");
+    byte[] clientPassword = Bits(w => { Channel(w, 18u, 77ul); w.WriteStringWide("nouveau"); });
+    if (ReadClient<W.Chat.ClientChatPassword>(clientPassword).Password != "nouveau")
+        throw new Exception("ClientChatPassword");
+
+    var custom = new W.Chat.Channel { ChatChannelId = GS.Chat.ChatChannelType.Custom, ChatId = 77ul };
+    root["world_chat"] = new JsonObject
+    {
+        ["client_whisper"] = Hex(clientWhisper),
+        ["client_join"] = Hex(clientJoin),
+        ["client_leave"] = Hex(clientLeave),
+        ["client_list"] = Hex(clientList),
+        ["client_kick"] = Hex(clientKick),
+        ["client_moderator"] = Hex(clientModerator),
+        ["client_mute"] = Hex(clientMute),
+        ["client_owner"] = Hex(clientOwner),
+        ["client_password"] = Hex(clientPassword),
+        ["whisper_fail"] = Hex(Bits(new W.Chat.ServerChatWhisperFail { CharacterTo = "Absent", IsAccountWhisper = true, ChatMessageId = 42 }.Write)),
+        ["join_result"] = Hex(Bits(new W.Chat.ServerChatJoinResult { ChatChannelId = GS.Chat.ChatChannelType.Custom, Name = "Rôlistes", Result = GS.Chat.ChatResult.TooManyCustomChannels }.Write)),
+        ["join"] = Hex(Bits(new W.Chat.ServerChatJoin { Channel = custom, Name = "Rôlistes", MemberCount = 3, Flags = GS.Chat.ChatChannelMemberFlags.Owner | GS.Chat.ChatChannelMemberFlags.Moderator, Order = 2 }.Write)),
+        ["leave"] = Hex(Bits(new W.Chat.ServerChatLeave { Channel = custom, Leave = GS.Chat.ChatChannelLeaveReason.Kicked }.Write)),
+        ["list"] = Hex(Bits(new W.Chat.ServerChatList
+        {
+            Type = GS.Chat.ChatChannelType.Custom, ChannelId = 77ul, Names = ["Étoile", "Aide"],
+            Flags = [GS.Chat.ChatChannelMemberFlags.Owner, GS.Chat.ChatChannelMemberFlags.Muted]
+        }.Write)),
+        ["action"] = Hex(Bits(new W.Chat.ServerChatAction { Channel = custom, NameActor = "Étoile", NameActedOn = "Aide", Action = GS.Chat.ChatChannelAction.AddModerator }.Write)),
+        ["zone_change"] = Hex(Bits(new W.Chat.ServerChatZoneChange { WorldZoneId = 0x4ABC }.Write)),
+    };
+
+    byte[] clientWho = Bits(w =>
+    {
+        w.Write(9u);
+        w.Write(0u, 4u); w.Write(10u); w.Write(21u);
+        w.Write(1u, 4u); w.Write(3u, 14u);
+        w.Write(2u, 4u); w.Write(2u, 3u);
+        w.Write(3u, 4u); w.Write(5u, 14u);
+        w.Write(4u, 4u); w.Write(0x1234u, 15u);
+        w.Write(5u, 4u); w.WriteStringWide("Guilde");
+        w.Write(6u, 4u); w.WriteStringWide("Joueur");
+        w.Write(7u, 4u); w.WriteStringWide("rech"); w.Write(0u, 14u); w.Write(4u, 3u); w.Write(7u, 14u); w.Write(0u, 15u); w.Write(0u, 14u);
+        w.Write(8u, 4u); w.Write(166u, 14u);
+        w.Write(2u); w.Write(2u); w.Write(5u);
+    });
+    var whoRead = ReadClient<W.Who.ClientWhoRequest>(clientWho);
+    if (whoRead.Parameters.Count != 9 || whoRead.ParameterGroupCounts.Count != 2 || whoRead.ParameterGroupCounts[1] != 5u
+        || ((W.Who.Parameter.WhoParameterLevel)whoRead.Parameters[0].Data).TopLevel != 21u
+        || ((W.Who.Parameter.WhoParameterCombo)whoRead.Parameters[7].Data).SearchString != "rech"
+        || (uint)((W.Who.Parameter.WhoParameterCombo)whoRead.Parameters[7].Data).ClassId != 7u
+        || (uint)((W.Who.Parameter.WhoParameterFaction)whoRead.Parameters[8].Data).Faction2Id != 166u)
+        throw new Exception("ClientWhoRequest");
+    root["world_who"] = new JsonObject
+    {
+        ["client_who_request"] = Hex(clientWho),
+        ["who_response"] = Hex(Bits(new W.Who.ServerWhoResponse
+        {
+            Result = GS.Who.WhoResult.Partial,
+            Players =
+            [
+                new W.Who.ServerWhoResponse.WhoPlayer
+                {
+                    Name = "Étoile", Realm = "StarCore", Level = 50, Race = GS.Entity.Race.Mordesh, Class = GS.Entity.Class.Medic,
+                    Sex = GS.Entity.Sex.Female, Faction = GS.Reputation.Faction.Exile, Path = GS.PlayerPath.Path.Explorer, Zone = 0x4ABC
+                },
+                new W.Who.ServerWhoResponse.WhoPlayer { Name = "B", Realm = "", Level = 1, Zone = 1 },
+            ]
+        }.Write)),
+    };
+}
+
 // ---------------------------------------------------------------- password provider (account creation)
 {
     byte[] s = Pattern(16, 17, 3);
