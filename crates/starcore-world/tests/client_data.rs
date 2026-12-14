@@ -209,34 +209,38 @@ fn every_class_fights_with_its_level_one_abilities() {
         let mut hits = 0;
         for &(base, tier) in &player.spells {
             assert!(game.spells.spell(base, tier).is_some(), "class {}: spell {base} tier {tier}", entry.class_id);
-            let players = Players::new();
-            let (spawned, left_out) = spawns(&game, std::slice::from_ref(&creature));
-            assert!(left_out.is_empty());
-            players.add_world(870, spawned);
-            let (outbox, _inbox) = tokio::sync::mpsc::unbounded_channel();
-            let arrival = Arrival {
-                account_id: 1,
-                character_id: 1,
-                world_id: 870,
-                path: 1,
-                entity: player.entity(0, 1),
-                movement: Movement::new([0.0; 3], [0.0; 3]),
-                outbox,
-                unit: player_unit(&game, &player.spells),
-            };
-            let (guid, _) = players.enter(arrival);
-            let target = players.seen_entities(guid)[0];
-            let full = players.unit_status(target).unwrap().0;
-            assert!(full > 0);
-            let mut now = Instant::now();
-            players.cast_ability_at(&game, guid, base, now);
-            // Cast times, then proxies, run over a few updates.
-            for _ in 0..20 {
-                now += Duration::from_millis(500);
-                players.tick(&game, now);
-            }
-            if players.unit_status(target).unwrap().0 < full {
-                hits += 1;
+            // A hit can be deflected: an ability has a few tries, each in a world of its own.
+            for _ in 0..5 {
+                let players = Players::new();
+                let (spawned, left_out) = spawns(&game, std::slice::from_ref(&creature));
+                assert!(left_out.is_empty());
+                players.add_world(870, spawned);
+                let (outbox, _inbox) = tokio::sync::mpsc::unbounded_channel();
+                let arrival = Arrival {
+                    account_id: 1,
+                    character_id: 1,
+                    world_id: 870,
+                    path: 1,
+                    entity: player.entity(0, 1),
+                    movement: Movement::new([0.0; 3], [0.0; 3]),
+                    outbox,
+                    unit: player_unit(&game, &player.spells),
+                };
+                let (guid, _) = players.enter(arrival);
+                let target = players.seen_entities(guid)[0];
+                let full = players.unit_status(target).unwrap().0;
+                assert!(full > 0);
+                let mut now = Instant::now();
+                players.cast_ability_at(&game, guid, base, now);
+                // Cast times, then proxies, run over a few updates.
+                for _ in 0..20 {
+                    now += Duration::from_millis(500);
+                    players.tick(&game, now);
+                }
+                if players.unit_status(target).unwrap().0 < full {
+                    hits += 1;
+                    break;
+                }
             }
         }
         classes.insert(entry.class_id, (player.spells.len(), hits));
