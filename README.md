@@ -19,9 +19,10 @@ swapped on the same data.
 > world, moves, sees the other players and the creatures of NexusForever's world database, talks to them (say, yell,
 > emote), types commands in the chat, moves, wears, splits and destroys its items (worn items add their stats and
 > show on the character), fights the creatures, which attack, chase and hit back, gains experience and levels for
-> them, dies and wakes up again, logs out and finds itself back where it left. They are checked byte for byte
-> against NexusForever and tested end to end with a headless client, on a real MariaDB carrying NexusForever's schema;
-> the world itself has not yet been tried with the real game client. No loot, vendors or quests yet.
+> them, takes their loot (credits and equipment), sells to vendors and buys from them, dies and wakes up again, logs
+> out and finds itself back where it left. They are checked byte for byte against NexusForever and tested end to end
+> with a headless client, on a real MariaDB carrying NexusForever's schema; the world itself has not yet been tried
+> with the real game client. No quests yet.
 
 ## Goals
 
@@ -47,7 +48,7 @@ The plan, phase by phase, is in [`docs/roadmap.md`](docs/roadmap.md); the study 
 | `crates/starcore-database` | NexusForever's auth, character and world databases (sqlx), schema check, in-memory stores |
 | `crates/starcore-sts` | STS server (port 6600): SRP6 login, game tokens |
 | `crates/starcore-auth` | Auth server (port 23115): game token check, realm hand-off |
-| `crates/starcore-world` | World server (port 24000): realm login, character screen, character creation and deletion, realm list; in the world: entry, creatures of the world database, visibility, movement, local chat, chat commands, inventory and equipment (item stats), spells and combat, creature behaviour, death and resurrection, experience and levels, logout and save |
+| `crates/starcore-world` | World server (port 24000): realm login, character screen, character creation and deletion, realm list; in the world: entry, creatures of the world database, visibility, movement, local chat, chat commands, inventory and equipment (item stats), spells and combat, creature behaviour, death and resurrection, experience and levels, loot, vendors and currencies, logout and save |
 | `crates/starcore-locale` | translations of the server's messages (Fluent): `en-US`, `fr-FR` |
 | `crates/starcore-command` | server commands (NexusForever's): RBAC permissions, parameters, help, shutdown, items |
 | `crates/starcore-soap` | SOAP remote commands, compatible with TrinityCore's and AzerothCore's `executeCommand` |
@@ -117,7 +118,8 @@ allowed): `account create someone@example.com Password GameMaster`, `account del
 (`fr-FR`). In the game, a chat line starting with `!` runs a command with the permissions of the player's account
 (`!help`), answered in the system channel in the language of `[world]`; there, as on NexusForever,
 `!item add <itemId> [quantity] [charges]` puts items in the player's inventory, `!character xp <amount>` grants
-experience and `!character level <level>` raises the player to a level.
+experience, `!character level <level>` raises the player to a level and `!currency character add <currencyId>
+<amount>` gives currencies (`currency character list` lists them; credits are 1).
 
 With `[soap] enabled = true`, the same commands are open to other programs the way TrinityCore and AzerothCore open
 theirs: SOAP 1.1 over HTTP on port 7878, one operation `executeCommand(command) → result`, HTTP Basic credentials of

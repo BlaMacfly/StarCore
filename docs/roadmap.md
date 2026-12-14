@@ -386,7 +386,49 @@ follow the ground of the map without avoiding obstacles.
 Not yet: the creatures' own spells and patrols, other resurrection choices (at a holocrypt, by another player),
 death penalties, group experience sharing beyond those who fought.
 
-Next steps: step 5, loot and vendors.
+Status (2026-12-14), step 5 done — loot and vendors:
+
+- `starcore-protocol`: the loot messages (`ServerLootNotify`, `ServerLootGrant`, `ServerLootRemove`,
+  `ServerLootCanLoot`, `ClientLootItem`, `ClientLootVacuum`), the vendor messages (`ClientEntityInteract`,
+  `ServerVendorItemsUpdated`, `ClientVendorPurchase`, `ClientVendorSell`, `ClientBuybackItemFromVendor`, the buyback
+  list and its updates, `ServerGenericError`) and the currency updates (`ServerCombatReward`,
+  `ServerChannelUpdateLoot`), checked against NexusForever (new reference vectors).
+- `starcore-database`: `WorldStore` reads the vendors' categories and items (`entity_vendor_category`,
+  `entity_vendor_item`) and the loot tables (`loot_group`, `loot_item`, `entity_loot`); the logout save writes the
+  character's currencies (`character_currency`).
+- `starcore-world`: currencies as NexusForever's `CurrencyManager` (caps of `CurrencyType`, the client told each new
+  amount, loot shown in the loot channel); prices as `ItemInfo` calculates them (the item's own prices, or the
+  calculated price from its power level, quality and the vendor multipliers of its category, family and type, of which
+  vendors pay a share). A creature's death leaves each player who fought it loot of their own, drawn from the world
+  database's loot groups as NexusForever draws them (groups within groups, chances, minimum and maximum counts, class
+  conditions); the player takes it piece by piece or all at once, and it goes when taken or after ten minutes. Talking
+  to a vendor opens its list; buying, selling, and buying back what was sold during thirty minutes (`BuybackManager`,
+  kept by character until the server stops, sent at login).
+- `starcore-command`: `currency character add <currencyId> <amount>` and `currency character list`.
+- Tests: currencies, prices, loot draws, purchases, sales and buybacks (unit); over TCP, a creature leaving loot, the
+  player taking it, selling it to a vendor, buying it back, buying, and finding the buyback list at the next login;
+  vendors, loot and currencies on MariaDB; on the real client's tables, the prices of every item and the equipment
+  creatures drop at every level.
+
+Deliberate differences: NexusForever's world database has no loot and no vendor lists (its tables are empty), so
+NexusForever's creatures leave nothing and its vendors throw. A creature linked to no loot group leaves StarCore's own
+loot: credits worth a tenth of what its level's equipment sells for (times two by rank above standard, halved by rank
+below, times its group size, give or take a quarter), and once in ten kills (by the same factors) a piece of equipment
+of its level or of the four below, average or good (good once in three) — equippable items with stats that need no
+class, race, faction, quest or prerequisite. Every vendor opens, with its list or an empty one, where items can still
+be sold and bought back. NexusForever draws a loot item when the roll is above its chance (a 100% item never drops):
+StarCore when it is below, with counts from the minimum to the maximum included. Vendor lists carry their items'
+circuit and glyph data (NexusForever leaves them unset and cannot send them). A purchase checks the room in the
+inventory before anything is paid, and a purchase or buyback the player cannot afford is answered with
+`VendorNotEnoughCash` (NexusForever: nothing). An item is paid once at its own sell price or the calculated one
+(NexusForever pays an item with its own price both); part of a stack can be sold; only items of the inventory bag are
+sold. Loot that cannot be delivered yet (quest items, account currencies) is not offered, nothing is sent for a
+creature that left a player nothing, and a player's loot goes when they leave the game.
+
+Not yet: items as a price, loot for groups (master loot, rolls), account currencies as loot, the account currency
+commands, durability and repairs.
+
+Next steps: step 6, quests.
 
 ### Phase 5 — Social
 
