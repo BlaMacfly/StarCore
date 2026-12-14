@@ -151,7 +151,7 @@ impl<A: AuthStore, C: CharacterStore> World<A, C> {
             .find(|realm| u16::from(realm.id) == config.realm_id)
             .map(|realm| realm.name)
             .unwrap_or_default();
-        let social = Social::new(config.realm_id, realm_name.clone());
+        let social = Social::new(config.realm_id, realm_name.clone(), game.chat_channel_flags.clone());
         let friends = Friends::new(config.realm_id, realm_name, social.ignores());
         Ok(Self {
             auth,

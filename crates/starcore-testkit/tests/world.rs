@@ -300,6 +300,10 @@ fn game_data() -> GameData {
         creatures: HashMap::from([(900, CreatureEntry::default())]),
         // `BaseHealth`: a character without health would die as it enters.
         unit_properties: HashMap::from([(7, UnitProperty { default_value: 200.0, ..Default::default() })]),
+        // `ChatChannel.flags`: the server keeps custom channels; party lines show over the speaker's head. The trade
+        // and nexus channels, which the real table also has the server keep, are left out: their `ServerChatJoin`
+        // at every login would come in the way of the other tests.
+        chat_channel_flags: HashMap::from([(18, 0x84), (7, 0x1c)]),
         ..Default::default()
     }
 }

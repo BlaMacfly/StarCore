@@ -10,6 +10,11 @@
 //! - the zone channel, StarCore's own: the characters in the same main zone (Algoroc, Thayd...), told which one by
 //!   `ServerChatZoneChange`. NexusForever answers "not implemented" to it.
 //!
+//! As with NexusForever, the client's `ChatChannel` table decides two things per type of channel: whether the server
+//! keeps it (`ServerSide`: trade, nexus and custom channels), in which case a member is told it joined
+//! (`ServerChatJoin`) and lines carry the channel's chat id; and whether lines show over the speaker's head
+//! (`ShowChatBubble`: the party channel), in which case they carry its unit when the listener sees it.
+//!
 //! The state lives in memory; the chat database is written behind it, in order, by one task ([`Social::attach`]).
 //!
 //! Deliberate differences with NexusForever:
@@ -48,6 +53,9 @@ use tokio::sync::{mpsc, oneshot};
 pub const MAX_CHANNELS: usize = 20;
 /// `ChatChannelReferenceType.Realm`.
 const REFERENCE_REALM: u8 = 0;
+/// `ChatChannelEntryFlags`.
+const SHOW_CHAT_BUBBLE: u32 = 0x10;
+const SERVER_SIDE: u32 = 0x80;
 /// NexusForever's `Who` options: 50 characters at most, 10 requests a minute.
 pub const WHO_MAX_RESULTS: usize = 50;
 const WHO_PERMITS: u32 = 10;
@@ -136,12 +144,38 @@ struct State {
     names: HashMap<ChatCharacter, String>,
     last_chat_id: u64,
     writes: Option<mpsc::UnboundedSender<Op>>,
+    /// `ChatChannel.flags` by channel type.
+    channel_flags: HashMap<u32, u32>,
 }
 
 /// Why a channel request failed, with the channel to name in the answer.
 type Refusal = u8;
 
 impl State {
+    fn has_flag(&self, channel_type: u16, flag: u32) -> bool {
+        self.channel_flags.get(&u32::from(channel_type)).is_some_and(|flags| flags & flag != 0)
+    }
+
+    /// The server keeps channels of this type (`ChatChannelEntryFlags.ServerSide`).
+    fn server_side(&self, channel_type: u16) -> bool {
+        self.has_flag(channel_type, SERVER_SIDE)
+    }
+
+    /// `ChatChannelMemberAddedHandler`: a member of a channel the server keeps is told it is in it.
+    fn joined(&self, chat_id: u64, character: ChatCharacter) -> Option<Vec<u8>> {
+        let channel = self.channels.get(&chat_id)?;
+        let member = channel.member(character)?;
+        self.server_side(channel.channel_type).then(|| {
+            packet(&ServerChatJoin {
+                channel: NetChannel { channel_type: channel.channel_type, chat_id },
+                name: channel.name.clone().unwrap_or_default(),
+                member_count: channel.members.len() as u32,
+                flags: member.flags,
+                order: 0,
+            })
+        })
+    }
+
     fn write(&self, write: ChatWrite) {
         if let Some(writes) = &self.writes {
             drop(writes.send(Op::Write(write)));
@@ -397,7 +431,7 @@ pub struct Social {
 impl Social {
     /// No channel but the realm's, which are made in memory: without a chat database, custom channels last until the
     /// server stops.
-    pub fn new(realm_id: u16, realm_name: String) -> Self {
+    pub fn new(realm_id: u16, realm_name: String, channel_flags: HashMap<u32, u32>) -> Self {
         let mut state = State {
             realm_id,
             realm_name,
@@ -406,6 +440,7 @@ impl Social {
             names: HashMap::new(),
             last_chat_id: 0,
             writes: None,
+            channel_flags,
         };
         state.ensure_realm_channels();
         Self { state: Mutex::new(state), ignores: Arc::default() }
@@ -485,7 +520,8 @@ impl Social {
     }
 
     /// A character enters the world (NexusForever's `PlayerLoggedInHandler`): it is marked online, told of the
-    /// custom channels it is in, joins the realm's channels and its zone's. Returns what its client must receive.
+    /// channels it is in that the server keeps, joins the realm's channels (told of those the server keeps) and its
+    /// zone's. Returns what its client must receive.
     pub fn login(&self, character_id: u64, online: Online, main_zone: Option<u32>) -> Vec<Vec<u8>> {
         let mut state = self.state();
         let character = state.character(character_id);
@@ -498,22 +534,11 @@ impl Social {
         });
         state.names.insert(character, online.name.clone());
         state.present.insert(character_id, Present { online, zone_channel: None, who: (Instant::now(), 0) });
-        let mut own = Vec::new();
-        for (&chat_id, channel) in &state.channels {
-            let Some(member) = channel.member(character) else { continue };
-            // `ChatChannelMemberAddedHandler`: only for the channels the server keeps (custom ones).
-            if channel.is_custom() {
-                own.push(packet(&ServerChatJoin {
-                    channel: NetChannel { channel_type: channel.channel_type, chat_id },
-                    name: channel.name.clone().unwrap_or_default(),
-                    member_count: channel.members.len() as u32,
-                    flags: member.flags,
-                    order: 0,
-                }));
-            }
-        }
+        let mut own: Vec<Vec<u8>> = state.channels.keys().filter_map(|&id| state.joined(id, character)).collect();
         for chat_id in state.realm_channels() {
-            state.add_member(chat_id, character);
+            if state.add_member(chat_id, character).is_some() {
+                own.extend(state.joined(chat_id, character));
+            }
         }
         if let Some(main_zone) = main_zone {
             own.extend(Self::change_zone(&mut state, character_id, main_zone));
@@ -602,8 +627,16 @@ impl Social {
     }
 
     /// A chat line for a shared channel (`ChatChannelTextRequestHandler`, `ChatChannel.SendTextAsync`): the sender
-    /// gets `ServerChatAccept` or `ServerChatResult`, the other members in the game the line.
-    pub fn text(&self, character_id: u64, chat: ClientChat, formats: Vec<ChatFormat>, filter: &NameFilter) -> Vec<u8> {
+    /// gets `ServerChatAccept` or `ServerChatResult`, the other members in the game the line (`ChatChannelTextHandler`),
+    /// with the sender's unit if the channel shows chat bubbles and `sees(listener, sender)`, by guid.
+    pub fn text(
+        &self,
+        character_id: u64,
+        chat: ClientChat,
+        formats: Vec<ChatFormat>,
+        filter: &NameFilter,
+        sees: &dyn Fn(u32, u32) -> bool,
+    ) -> Vec<u8> {
         let state = self.state();
         let refuse = |result| {
             packet(&ServerChatResult {
@@ -649,11 +682,15 @@ impl Social {
                 return refuse(chat_result::INVALID_MESSAGE_TEXT);
             }
             // `ChatChannelTextHandler`: the chat id only for the channels the server keeps.
-            let message = packet(&line(if channel.is_custom() { chat_id } else { 0 }));
+            let line = line(if state.server_side(channel_type) { chat_id } else { 0 });
+            let bubble = state.has_flag(channel_type, SHOW_CHAT_BUBBLE);
+            let (message, with_unit) =
+                (packet(&line), packet(&ServerChat { unit_id: sender.online.guid.into(), ..line }));
             let hears = |m: &&Member| m.character != character && !self.ignored(m.character.character_id, character_id);
             for member in channel.members.iter().filter(hears) {
                 if let Some(present) = state.present(member.character) {
-                    present.send(&message);
+                    let shown = bubble && sees(present.online.guid, sender.online.guid);
+                    present.send(if shown { &with_unit } else { &message });
                 }
             }
         }
@@ -1066,11 +1103,27 @@ mod tests {
         NetChannel { channel_type: channel::CUSTOM, chat_id }
     }
 
+    /// The flags of the client's `ChatChannel` table for the channels these tests use.
+    fn flags() -> HashMap<u32, u32> {
+        [(channel::SAY, 0x1d), (channel::PARTY, 0x1c), (channel::ZONE, 0x68c), (channel::TRADE, 0x68c)]
+            .into_iter()
+            .chain([(channel::CUSTOM, 0x84), (channel::NEXUS, 0x8ac)])
+            .map(|(channel_type, flags)| (u32::from(channel_type), flags))
+            .collect()
+    }
+
     #[test]
     fn realm_channels_are_joined_at_login_and_left_at_logout() {
-        let social = Social::new(REALM, "StarCore".into());
+        let social = Social::new(REALM, "StarCore".into(), flags());
         let (alice, _inbox) = online(1, "Alice", 166);
-        assert!(social.login(10, alice, None).is_empty(), "nothing to tell for the realm channels");
+        let joined: Vec<ServerChatJoin> = social.login(10, alice, None).iter().map(|p| decode(p)).collect();
+        let channels: Vec<(NetChannel, u32)> = joined.iter().map(|j| (j.channel, j.member_count)).collect();
+        let trade = NetChannel { channel_type: channel::TRADE, chat_id: 1 };
+        let nexus = NetChannel { channel_type: channel::NEXUS, chat_id: 2 };
+        assert_eq!(channels, [(trade, 1), (nexus, 1)], "the server keeps both");
+        let (bob, _inbox) = online(2, "Bob", 166);
+        assert_eq!(decode::<ServerChatJoin>(&social.login(20, bob, None)[0]).member_count, 2);
+        social.logout(20);
         assert_eq!(social.members(1), [(10, 0)], "trade");
         assert_eq!(social.members(2), [(10, 0)], "nexus");
         social.logout(10);
@@ -1079,7 +1132,7 @@ mod tests {
 
     #[test]
     fn custom_channels_are_created_joined_listed_and_handed_over() {
-        let social = Social::new(REALM, "StarCore".into());
+        let social = Social::new(REALM, "StarCore".into(), flags());
         let (alice, mut alice_inbox) = online(1, "Alice", 166);
         let (bob, mut bob_inbox) = online(2, "Bob", 166);
         social.login(10, alice, None);
@@ -1126,7 +1179,7 @@ mod tests {
 
     #[test]
     fn channel_text_reaches_the_other_members_unless_muted() {
-        let social = Social::new(REALM, "StarCore".into());
+        let social = Social::new(REALM, "StarCore".into(), flags());
         let (alice, mut alice_inbox) = online(1, "Alice", 166);
         let (bob, mut bob_inbox) = online(2, "Bob", 166);
         social.login(10, alice, Some(13));
@@ -1136,36 +1189,51 @@ mod tests {
         social.join(20, join("Rôlistes", ""), &filter);
         social.join(10, join("Autre", ""), &filter);
         inbox(&mut bob_inbox);
+        // Nobody sees anybody: no chat bubble.
+        let unseen = |_: u32, _: u32| false;
 
         let chat =
             |channel, text: &str| ClientChat { channel, message: text.into(), formats: vec![], chat_message_id: 5 };
         // The channel named, not Alice's first custom one.
-        let accepted: ServerChatAccept = decode(&social.text(10, chat(custom(3), "Salut"), vec![], &filter));
+        let accepted: ServerChatAccept = decode(&social.text(10, chat(custom(3), "Salut"), vec![], &filter, &unseen));
         assert_eq!((accepted.sender_name.as_str(), accepted.unit_id, accepted.chat_message_id), ("Alice", 1, 5));
         let heard: ServerChat = decode(&inbox(&mut bob_inbox)[0]);
         assert_eq!((heard.channel, heard.from_name.as_str(), heard.text.as_str()), (custom(3), "Alice", "Salut"));
-        social.text(10, chat(custom(4), "Seule"), vec![], &filter);
+        social.text(10, chat(custom(4), "Seule"), vec![], &filter, &unseen);
         assert!(inbox(&mut bob_inbox).is_empty(), "Bob is not in the other channel");
 
-        // The realm and zone channels carry no chat id.
-        social.text(10, chat(NetChannel { channel_type: channel::TRADE, chat_id: 0 }, "À vendre"), vec![], &filter);
+        // The realm channels carry their chat id, as the server keeps them; the zone channel none.
+        let trade = NetChannel { channel_type: channel::TRADE, chat_id: 0 };
+        social.text(10, chat(trade, "À vendre"), vec![], &filter, &unseen);
         let heard: ServerChat = decode(&inbox(&mut bob_inbox)[0]);
-        assert_eq!(heard.channel, NetChannel { channel_type: channel::TRADE, chat_id: 0 });
-        social.text(10, chat(NetChannel { channel_type: channel::ZONE, chat_id: 0 }, "Algoroc"), vec![], &filter);
+        assert_eq!(heard.channel, NetChannel { channel_type: channel::TRADE, chat_id: 1 });
+        social.text(
+            10,
+            chat(NetChannel { channel_type: channel::ZONE, chat_id: 0 }, "Algoroc"),
+            vec![],
+            &filter,
+            &unseen,
+        );
         assert_eq!(decode::<ServerChat>(&inbox(&mut bob_inbox)[0]).channel.channel_type, channel::ZONE);
         social.zone(20, 200, 16);
-        social.text(10, chat(NetChannel { channel_type: channel::ZONE, chat_id: 0 }, "Encore"), vec![], &filter);
+        social.text(
+            10,
+            chat(NetChannel { channel_type: channel::ZONE, chat_id: 0 }, "Encore"),
+            vec![],
+            &filter,
+            &unseen,
+        );
         assert!(inbox(&mut bob_inbox).is_empty(), "Bob went to another main zone");
 
         // Alice mutes Bob, who may no longer speak; filtered text is refused; no party yet.
         social.mute(10, custom(3), "Bob", true);
         assert_eq!(opcodes(&inbox(&mut bob_inbox)), [Opcode::ServerChatAction], "Bob is told");
-        let muted: ServerChatResult = decode(&social.text(20, chat(custom(3), "Hé"), vec![], &filter));
+        let muted: ServerChatResult = decode(&social.text(20, chat(custom(3), "Hé"), vec![], &filter, &unseen));
         assert_eq!(muted.chat_result, chat_result::NO_SPEAKING);
-        let filtered: ServerChatResult = decode(&social.text(10, chat(custom(3), "heck"), vec![], &filter));
+        let filtered: ServerChatResult = decode(&social.text(10, chat(custom(3), "heck"), vec![], &filter, &unseen));
         assert_eq!(filtered.chat_result, chat_result::INVALID_MESSAGE_TEXT);
         let party = NetChannel { channel_type: channel::PARTY, chat_id: 0 };
-        let party: ServerChatResult = decode(&social.text(10, chat(party, "Groupe"), vec![], &filter));
+        let party: ServerChatResult = decode(&social.text(10, chat(party, "Groupe"), vec![], &filter, &unseen));
         assert_eq!(party.chat_result, chat_result::NOT_IN_GROUP);
         inbox(&mut alice_inbox);
 
@@ -1178,7 +1246,7 @@ mod tests {
 
     #[test]
     fn whispers_need_someone_of_the_same_faction_in_the_game() {
-        let social = Social::new(REALM, "StarCore".into());
+        let social = Social::new(REALM, "StarCore".into(), flags());
         let (alice, _alice_inbox) = online(1, "Alice", 166);
         let (bob, mut bob_inbox) = online(2, "Bob", 166);
         let (carl, _carl_inbox) = online(3, "Carl", 167);
@@ -1207,7 +1275,7 @@ mod tests {
 
     #[test]
     fn who_lists_by_groups_of_criteria_and_limits_the_rate() {
-        let social = Social::new(REALM, "StarCore".into());
+        let social = Social::new(REALM, "StarCore".into(), flags());
         let (alice, _a) = online(1, "Alice", 166);
         let (mut bob, _b) = online(2, "Bobby", 167);
         bob.level = 30;
@@ -1271,7 +1339,7 @@ mod tests {
             owner: Some(other_realm),
             members: vec![ChatMemberRow { character: other_realm, flags: member_flags::OWNER, name: String::new() }],
         });
-        let social = Social::new(REALM, "StarCore".into());
+        let social = Social::new(REALM, "StarCore".into(), flags());
         let (custom, writer) = social.attach(store.chat_channels().await.unwrap(), store.clone());
         assert_eq!(custom, 1);
         let writer = tokio::spawn(writer);

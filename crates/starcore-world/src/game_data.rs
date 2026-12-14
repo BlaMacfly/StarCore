@@ -250,6 +250,8 @@ pub struct GameData {
     pub creature_tiers: HashMap<u32, Vec<f32>>,
     /// `Emotes` by id: the `StandState` the emote puts its performer in, when it changes it (`ChangesStandState`).
     pub emote_stand_states: HashMap<u32, Option<u32>>,
+    /// `ChatChannel.flags` by `ChatChannelType` (`ChatChannelEntryFlags`: 0x10 chat bubble, 0x80 kept by the server).
+    pub chat_channel_flags: HashMap<u32, u32>,
     pub customisation: Customisation,
     pub names: NameFilter,
     pub spells: SpellData,
@@ -627,6 +629,10 @@ impl GameData {
         let (changes, stand_state) = (table.column::<bool>("ChangesStandState")?, table.column::<u32>("StandState")?);
         data.emote_stand_states =
             table.rows().map(|row| (row.id(), row.get(changes).then(|| row.get(stand_state)))).collect();
+
+        let table = open("ChatChannel")?;
+        let flags = table.column::<u32>("flags")?;
+        data.chat_channel_flags = table.rows().map(|row| (row.id(), row.get(flags))).collect();
 
         data.customisation = Customisation::load(tbl_dir)?;
         data.names = NameFilter::load(tbl_dir)?;

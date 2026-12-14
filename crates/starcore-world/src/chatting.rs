@@ -109,7 +109,8 @@ where
     }
     let formats = local_formats(&in_game.player, chat.formats.clone());
     let character_id = in_game.player.details.character.id;
-    let answer = world.social.text(character_id, chat, formats, &world.game.names);
+    let sees = |viewer: u32, speaker: u32| world.players.sees(viewer, speaker);
+    let answer = world.social.text(character_id, chat, formats, &world.game.names, &sees);
     connection.send_packets(&[answer]).await?;
     Ok(true)
 }

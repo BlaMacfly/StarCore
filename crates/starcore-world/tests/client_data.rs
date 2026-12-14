@@ -374,6 +374,18 @@ fn every_zone_of_the_client_has_a_main_zone_for_its_channel() {
     assert!(game.world_zones.len() > 10 * main_zones.len());
 }
 
+#[test]
+#[ignore = "needs client data: set STARCORE_TEST_DATA and run with --include-ignored"]
+fn the_server_keeps_the_realm_and_custom_channels_and_party_lines_show_bubbles() {
+    let game = GameData::load(&tbl_dir()).unwrap();
+    let flags = |channel_type: u32| game.chat_channel_flags.get(&channel_type).copied().unwrap_or_default();
+    // `ChatChannelEntryFlags.ServerSide`: trade (11), custom (18), nexus (33); not party (7) nor say (4).
+    for (channel_type, server_side) in [(11, true), (18, true), (33, true), (7, false), (4, false)] {
+        assert_eq!(flags(channel_type) & 0x80 != 0, server_side, "channel type {channel_type}");
+    }
+    assert!(flags(7) & 0x10 != 0, "party lines show over the speaker's head");
+}
+
 /// The packet a client would read: written, then read back as the client's test double does.
 fn sent_and_read(create: &ServerEntityCreate) -> ServerEntityCreate {
     let inner = inner_packet(create);

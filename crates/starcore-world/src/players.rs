@@ -582,6 +582,11 @@ impl Players {
         self.state().players.get(&guid).map(|p| (p.world_id, p.movement.clone()))
     }
 
+    /// Whether a player sees a unit (itself included).
+    pub fn sees(&self, viewer: u32, guid: u32) -> bool {
+        self.state().sees(viewer, guid)
+    }
+
     /// A unit's health and shield as combat left them.
     pub fn vitals(&self, guid: u32) -> Option<(u32, u32)> {
         let state = self.state();
