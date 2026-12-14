@@ -213,6 +213,33 @@ pub struct CharacterDetails {
     pub path_activated: Option<NaiveDateTime>,
     /// `character.lastOnline` (UTC): none before the first logout.
     pub last_online: Option<NaiveDateTime>,
+    /// `character_quest` with its objectives, by quest id.
+    pub quests: Vec<CharacterQuest>,
+}
+
+/// A `character_quest` row with its `character_quest_objective` rows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CharacterQuest {
+    pub quest_id: u16,
+    /// `QuestState`.
+    pub state: u8,
+    /// `QuestStateFlags`.
+    pub flags: u8,
+    /// Milliseconds left to a timed quest.
+    pub timer: Option<u32>,
+    /// UTC time a completed repeatable quest can be taken again.
+    pub reset: Option<NaiveDateTime>,
+    /// (index, progress), by index.
+    pub objectives: Vec<(u8, u32)>,
+}
+
+/// What happened to a character's quests while it played (NexusForever's `QuestManager.Save`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuestChanges {
+    /// Quests written whole, inserted or updated, with their objectives.
+    pub saved: Vec<CharacterQuest>,
+    /// Quests deleted with their objectives.
+    pub deleted: Vec<u16>,
 }
 
 /// Where a character is in the world, as NexusForever saves it.
@@ -259,6 +286,8 @@ pub struct LogoutSave {
     pub rest_bonus_xp: u32,
     /// `CurrencyManager.Save`: every currency the character has, as (currency id, amount), by currency id.
     pub currencies: Vec<(u8, u64)>,
+    /// `QuestManager.Save`: the quests changed or dropped.
+    pub quests: QuestChanges,
 }
 
 /// A `property_base` row: a base value of a player property, for every player (`kind` 0) or one class (`kind` 1,

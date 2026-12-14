@@ -11,10 +11,10 @@ use starcore_crypto::srp6::generate_salt_and_verifier;
 use starcore_database::rbac::{permission, role};
 use starcore_database::schema::SchemaStatus;
 use starcore_database::{
-    ActionShortcut, AuthDatabase, AuthStore, BaseProperty, CharacterDatabase, CharacterPosition, CharacterStore,
-    DatabaseConfig, DbError, DeletionBlockers, EquippedItem, ExtraCost, ItemChanges, LogoutSave, LootGroup, LootItem,
-    LootTables, NewCharacter, NewItem, Realm, Vendor, VendorCategory, VendorItem, WorldDatabase, WorldEntity,
-    WorldStore,
+    ActionShortcut, AuthDatabase, AuthStore, BaseProperty, CharacterDatabase, CharacterPosition, CharacterQuest,
+    CharacterStore, DatabaseConfig, DbError, DeletionBlockers, EquippedItem, ExtraCost, ItemChanges, LogoutSave,
+    LootGroup, LootItem, LootTables, NewCharacter, NewItem, QuestChanges, Realm, Vendor, VendorCategory, VendorItem,
+    WorldDatabase, WorldEntity, WorldStore,
 };
 use starcore_protocol::messages::auth::LoginResult;
 use starcore_protocol::messages::world::AccountTier;
@@ -411,6 +411,26 @@ async fn world_database_and_character_list_on_mariadb() {
         rest_bonus_xp: 120,
         // Credits updated, war coins new; elder gems (3) as they were.
         currencies: vec![(1, 4_000_000_000_000), (3, 7), (15, 12)],
+        // A quest under way with two objectives, a completed daily one; a quest that is not there to delete.
+        quests: QuestChanges {
+            saved: vec![
+                CharacterQuest {
+                    quest_id: 5123,
+                    state: 1,
+                    flags: 2,
+                    timer: Some(90_000),
+                    objectives: vec![(0, 3), (1, 1000)],
+                    ..Default::default()
+                },
+                CharacterQuest {
+                    quest_id: 12,
+                    state: 3,
+                    reset: chrono::NaiveDate::from_ymd_opt(2026, 12, 14).unwrap().and_hms_opt(10, 0, 0),
+                    ..Default::default()
+                },
+            ],
+            deleted: vec![77],
+        },
     };
     characters.save_logout(41, &save).await.unwrap();
     let details = characters.character_details(id, 41).await.unwrap().unwrap();
@@ -435,10 +455,24 @@ async fn world_database_and_character_list_on_mariadb() {
     assert_eq!(details.last_online, Some(save.last_online));
     assert!(details.character.stats.contains(&(10, 4.0)), "the Level stat, created");
     assert_eq!(details.currencies, [(1, 4_000_000_000_000), (3, 7), (15, 12)]);
-    // Once more, a level up, the items as they are.
-    let save = LogoutSave { level: 5, items: ItemChanges::default(), ..save };
+    assert_eq!(details.quests, [save.quests.saved[1].clone(), save.quests.saved[0].clone()], "by quest id");
+    // Once more, a level up, the items as they are; the quest under way moves on, the completed one is dropped.
+    let moved_on =
+        CharacterQuest { state: 2, flags: 0, timer: None, objectives: vec![(0, 5)], ..save.quests.saved[0].clone() };
+    let quests = QuestChanges { saved: vec![moved_on], deleted: vec![12] };
+    let save = LogoutSave { level: 5, items: ItemChanges::default(), quests, ..save };
     characters.save_logout(41, &save).await.unwrap();
     let details = characters.character_details(id, 41).await.unwrap().unwrap();
+    assert_eq!(
+        details.quests,
+        [CharacterQuest { quest_id: 5123, state: 2, objectives: vec![(0, 5), (1, 1000)], ..Default::default() }],
+        "objectives updated one by one, the deleted quest gone with its objectives"
+    );
+    let (objectives,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM character_quest_objective WHERE id = 41")
+        .fetch_one(characters.pool())
+        .await
+        .unwrap();
+    assert_eq!(objectives, 2);
     assert_eq!(details.character.stats.iter().filter(|(stat, _)| *stat == 10).count(), 1);
     assert!(details.character.stats.contains(&(10, 5.0)), "the Level stat, updated");
 

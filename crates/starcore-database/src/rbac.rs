@@ -34,10 +34,17 @@ pub mod permission {
     pub const CURRENCY_CHARACTER_ADD: u32 = 28;
     pub const CURRENCY_CHARACTER_LIST: u32 = 29;
     pub const ITEM: u32 = 59;
+    pub const QUEST: u32 = 76;
+    pub const QUEST_ADD: u32 = 77;
+    pub const QUEST_ACHIEVE: u32 = 78;
+    pub const QUEST_ACHIEVE_OBJECTIVE: u32 = 79;
+    pub const QUEST_OBJECTIVE: u32 = 80;
+    pub const QUEST_KILL: u32 = 81;
     pub const REALM: u32 = 82;
     pub const REALM_SHUTDOWN: u32 = 107;
     pub const REALM_SHUTDOWN_START: u32 = 108;
     pub const REALM_SHUTDOWN_CANCEL: u32 = 109;
+    pub const QUEST_LIST: u32 = 110;
     /// Logging out of the game takes no time (no 30 second countdown).
     pub const INSTANT_LOGOUT: u32 = 10000;
     /// Signature (subscriber) account tier.
@@ -46,7 +53,7 @@ pub mod permission {
     pub const GM_FLAG: u32 = 10003;
 
     /// Every permission above except [`NONE`] (NexusForever seeds them all in its `permission` table).
-    pub const ALL: [u32; 20] = [
+    pub const ALL: [u32; 27] = [
         ACCOUNT,
         ACCOUNT_CREATE,
         ACCOUNT_DELETE,
@@ -60,10 +67,17 @@ pub mod permission {
         CURRENCY_CHARACTER_ADD,
         CURRENCY_CHARACTER_LIST,
         ITEM,
+        QUEST,
+        QUEST_ADD,
+        QUEST_ACHIEVE,
+        QUEST_ACHIEVE_OBJECTIVE,
+        QUEST_OBJECTIVE,
+        QUEST_KILL,
         REALM,
         REALM_SHUTDOWN,
         REALM_SHUTDOWN_START,
         REALM_SHUTDOWN_CANCEL,
+        QUEST_LIST,
         INSTANT_LOGOUT,
         SIGNATURE,
         GM_FLAG,

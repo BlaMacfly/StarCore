@@ -141,6 +141,28 @@ CREATE TABLE `character_currency` (
   CONSTRAINT `FK__character_currency_id__character_id` FOREIGN KEY (`id`) REFERENCES `character` (`id`) ON DELETE CASCADE
 );
 
+CREATE TABLE `character_quest` (
+  `id` bigint(20) unsigned NOT NULL DEFAULT 0,
+  `questId` smallint(5) unsigned NOT NULL DEFAULT 0,
+  `flags` tinyint(3) unsigned NOT NULL DEFAULT 0,
+  `reset` datetime NULL,
+  `state` tinyint(3) unsigned NOT NULL DEFAULT 0,
+  `timer` int(10) unsigned NULL,
+  PRIMARY KEY (`id`, `questId`),
+  CONSTRAINT `FK__character_quest_id__character_id` FOREIGN KEY (`id`) REFERENCES `character` (`id`) ON DELETE CASCADE
+);
+
+CREATE TABLE `character_quest_objective` (
+  `id` bigint(20) unsigned NOT NULL DEFAULT 0,
+  `questId` smallint(5) unsigned NOT NULL DEFAULT 0,
+  `index` tinyint(3) unsigned NOT NULL DEFAULT 0,
+  `progress` int(10) unsigned NOT NULL DEFAULT 0,
+  `timer` int(10) unsigned NULL,
+  PRIMARY KEY (`id`, `questId`, `index`),
+  CONSTRAINT `FK__character_quest_objective_id__character_id` FOREIGN KEY (`id`, `questId`)
+    REFERENCES `character_quest` (`id`, `questId`) ON DELETE CASCADE
+);
+
 CREATE TABLE `character_mail` (
   `id` bigint(20) unsigned NOT NULL DEFAULT 0,
   `createTime` datetime NOT NULL DEFAULT current_timestamp(),

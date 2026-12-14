@@ -1,8 +1,8 @@
 //! In-memory stores, for tests and for running the servers without a database.
 
 use crate::model::{
-    Account, AccountData, BaseProperty, CharacterDetails, CharacterSummary, DeletionBlockers, EquippedItem, LogoutSave,
-    LootTables, NewCharacter, Realm, RealmMessageRow, StartLocation, Suspension, WorldEntity,
+    Account, AccountData, BaseProperty, CharacterDetails, CharacterQuest, CharacterSummary, DeletionBlockers,
+    EquippedItem, LogoutSave, LootTables, NewCharacter, Realm, RealmMessageRow, StartLocation, Suspension, WorldEntity,
 };
 use crate::rbac::{self, RoleDefinition, effective_permissions, permission, role};
 use crate::{AuthStore, CharacterStore, DbError, WorldStore};
@@ -282,6 +282,8 @@ struct CharacterState {
     online: HashSet<u64>,
     /// The last logout save of each character.
     saves: HashMap<u64, LogoutSave>,
+    /// The quests of each character, as its saves left them, by quest id.
+    quests: HashMap<u64, std::collections::BTreeMap<u16, CharacterQuest>>,
 }
 
 impl MemoryCharacterStore {
@@ -395,6 +397,7 @@ impl CharacterStore for MemoryCharacterStore {
             details.last_online = Some(save.last_online);
             details.currencies = save.currencies.clone();
         }
+        details.quests = state.quests.get(&character_id).map(|q| q.values().cloned().collect()).unwrap_or_default();
         Ok(Some(details))
     }
 
@@ -490,6 +493,19 @@ impl CharacterStore for MemoryCharacterStore {
                 }
             }
             items.extend(save.items.created.iter().cloned());
+        }
+        let quests = state.quests.entry(character_id).or_default();
+        for quest_id in &save.quests.deleted {
+            quests.remove(quest_id);
+        }
+        for quest in &save.quests.saved {
+            let kept = quests
+                .entry(quest.quest_id)
+                .or_insert_with(|| CharacterQuest { quest_id: quest.quest_id, ..Default::default() });
+            // Objective rows are upserted one by one, as in the database.
+            let mut objectives: std::collections::BTreeMap<u8, u32> = kept.objectives.iter().copied().collect();
+            objectives.extend(quest.objectives.iter().copied());
+            *kept = CharacterQuest { objectives: objectives.into_iter().collect(), ..quest.clone() };
         }
         let max_item = save.items.created.iter().map(|i| i.id).max().unwrap_or(0);
         state.max_item_id = state.max_item_id.max(max_item);

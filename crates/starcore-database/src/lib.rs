@@ -20,9 +20,9 @@ pub use config::DatabaseConfig;
 pub use memory::{MemoryAuthStore, MemoryCharacterStore, MemoryWorldStore};
 pub use model::{
     Account, AccountData, AccountSummary, ActionShortcut, BaseProperty, CharacterDetails, CharacterPosition,
-    CharacterSummary, DeletionBlockers, EquippedItem, ExtraCost, ItemChanges, LogoutSave, LootGroup, LootItem,
-    LootTables, NewCharacter, NewItem, Realm, RealmMessageRow, StartLocation, Suspension, Vendor, VendorCategory,
-    VendorItem, WorldEntity,
+    CharacterQuest, CharacterSummary, DeletionBlockers, EquippedItem, ExtraCost, ItemChanges, LogoutSave, LootGroup,
+    LootItem, LootTables, NewCharacter, NewItem, QuestChanges, Realm, RealmMessageRow, StartLocation, Suspension,
+    Vendor, VendorCategory, VendorItem, WorldEntity,
 };
 pub use mysql::{AuthDatabase, CharacterDatabase, WorldDatabase};
 

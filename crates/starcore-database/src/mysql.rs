@@ -1,9 +1,10 @@
 //! MariaDB implementations, on NexusForever's `nexus_forever_auth` and `nexus_forever_character` schemas.
 
 use crate::model::{
-    Account, AccountData, AccountSummary, ActionShortcut, BaseProperty, CharacterDetails, CharacterSummary,
-    DeletionBlockers, EquippedItem, ExtraCost, LogoutSave, LootGroup, LootItem, LootTables, NewCharacter, NewItem,
-    Realm, RealmMessageRow, StartLocation, Suspension, Vendor, VendorCategory, VendorItem, WorldEntity,
+    Account, AccountData, AccountSummary, ActionShortcut, BaseProperty, CharacterDetails, CharacterQuest,
+    CharacterSummary, DeletionBlockers, EquippedItem, ExtraCost, LogoutSave, LootGroup, LootItem, LootTables,
+    NewCharacter, NewItem, Realm, RealmMessageRow, StartLocation, Suspension, Vendor, VendorCategory, VendorItem,
+    WorldEntity,
 };
 use crate::rbac::{RoleDefinition, effective_permissions};
 use crate::schema::{self, SchemaStatus};
@@ -314,6 +315,38 @@ impl CharacterDatabase {
     pub async fn check_schema(&self) -> Result<SchemaStatus, DbError> {
         Ok(schema::check(&self.pool, schema::CHARACTER_MIGRATION).await?)
     }
+
+    /// A character's quests with their objectives (`QuestManager`'s constructor), by quest id.
+    async fn quests(&self, id: u64) -> Result<Vec<CharacterQuest>, DbError> {
+        type QuestRow = (u16, u8, u8, Option<u32>, Option<NaiveDateTime>);
+        let rows: Vec<QuestRow> = sqlx::query_as(
+            "SELECT questId, state, flags, timer, reset FROM character_quest WHERE id = ? ORDER BY questId",
+        )
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await?;
+        let objectives: Vec<(u16, u8, u32)> = sqlx::query_as(
+            "SELECT questId, `index`, progress FROM character_quest_objective WHERE id = ? ORDER BY questId, `index`",
+        )
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(quest_id, state, flags, timer, reset)| CharacterQuest {
+                quest_id,
+                state,
+                flags,
+                timer,
+                reset,
+                objectives: objectives
+                    .iter()
+                    .filter(|(quest, ..)| *quest == quest_id)
+                    .map(|&(_, index, progress)| (index, progress))
+                    .collect(),
+            })
+            .collect())
+    }
 }
 
 /// Rows of a child table (alias `t`, keyed by `$key`) for one account's live characters, ordered by character.
@@ -437,6 +470,7 @@ impl CharacterStore for CharacterDatabase {
                 .bind(id)
                 .fetch_all(&self.pool)
                 .await?;
+        let quests = self.quests(id).await?;
         let active_path = row.active_path;
         Ok(Some(CharacterDetails {
             character: NewCharacter {
@@ -498,6 +532,7 @@ impl CharacterStore for CharacterDatabase {
             path_xp: paths.iter().map(|&(path, _, xp)| (path, xp)).collect(),
             path_activated: Some(row.path_activated_timestamp),
             last_online: row.last_online,
+            quests,
         }))
     }
 
@@ -824,6 +859,41 @@ impl CharacterStore for CharacterDatabase {
             .bind(amount)
             .execute(&mut *tx)
             .await?;
+        }
+        // `QuestManager.Save`: a deleted quest takes its objectives along (the foreign key cascades).
+        for &quest_id in &save.quests.deleted {
+            sqlx::query("DELETE FROM character_quest WHERE id = ? AND questId = ?")
+                .bind(character_id)
+                .bind(quest_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        for quest in &save.quests.saved {
+            sqlx::query(
+                "INSERT INTO character_quest (id, questId, state, flags, timer, reset) VALUES (?, ?, ?, ?, ?, ?) \
+                 ON DUPLICATE KEY UPDATE state = VALUES(state), flags = VALUES(flags), timer = VALUES(timer), \
+                 reset = VALUES(reset)",
+            )
+            .bind(character_id)
+            .bind(quest.quest_id)
+            .bind(quest.state)
+            .bind(quest.flags)
+            .bind(quest.timer)
+            .bind(quest.reset)
+            .execute(&mut *tx)
+            .await?;
+            for &(index, progress) in &quest.objectives {
+                sqlx::query(
+                    "INSERT INTO character_quest_objective (id, questId, `index`, progress) VALUES (?, ?, ?, ?) \
+                     ON DUPLICATE KEY UPDATE progress = VALUES(progress)",
+                )
+                .bind(character_id)
+                .bind(quest.quest_id)
+                .bind(index)
+                .bind(progress)
+                .execute(&mut *tx)
+                .await?;
+            }
         }
         // The `Level` stat, created if the character has none yet.
         sqlx::query(

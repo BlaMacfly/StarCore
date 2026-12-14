@@ -584,5 +584,6 @@ async fn logout_save(
         total_xp: player.total_xp,
         rest_bonus_xp: player.rest_bonus_xp,
         currencies: player.wallet.saved(),
+        quests: Default::default(),
     }
 }
