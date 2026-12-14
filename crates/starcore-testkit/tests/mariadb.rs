@@ -1,5 +1,6 @@
-//! StarCore against a real MariaDB carrying NexusForever's auth, character and world schemas: every query of
-//! `AuthDatabase`, `CharacterDatabase` and `WorldDatabase`, then the whole login (STS, Auth, World) backed by them.
+//! StarCore against a real MariaDB carrying NexusForever's auth, character, world and chat schemas: every query of
+//! `AuthDatabase`, `CharacterDatabase`, `WorldDatabase` and `ChatDatabase`, then the whole login (STS, Auth, World)
+//! backed by them.
 //!
 //! Needs MariaDB binaries: set `STARCORE_TEST_MARIADB_BIN` (e.g. `..\Server\Database\mariadb\bin`) and run
 //! `cargo test -p starcore-testkit --test mariadb -- --include-ignored`. The server is a disposable instance on an
@@ -12,9 +13,10 @@ use starcore_database::rbac::{permission, role};
 use starcore_database::schema::SchemaStatus;
 use starcore_database::{
     ActionShortcut, AuthDatabase, AuthStore, BaseProperty, CharacterDatabase, CharacterPosition, CharacterQuest,
-    CharacterStore, DatabaseConfig, DbError, DeletionBlockers, EquippedItem, ExtraCost, ItemChanges, LogoutSave,
-    LootGroup, LootItem, LootTables, NewCharacter, NewItem, QuestChanges, Realm, Vendor, VendorCategory, VendorItem,
-    WorldDatabase, WorldEntity, WorldStore,
+    CharacterStore, ChatChannelRow, ChatCharacter, ChatDatabase, ChatMemberRow, ChatStore, ChatWrite, DatabaseConfig,
+    DbError, DeletionBlockers, EquippedItem, ExtraCost, ItemChanges, LogoutSave, LootGroup, LootItem, LootTables,
+    NewCharacter, NewItem, QuestChanges, Realm, Vendor, VendorCategory, VendorItem, WorldDatabase, WorldEntity,
+    WorldStore,
 };
 use starcore_protocol::messages::auth::LoginResult;
 use starcore_protocol::messages::world::AccountTier;
@@ -644,4 +646,119 @@ async fn world_entities_on_mariadb() {
     assert_eq!(world.entity_count().await.unwrap(), 3, "every world, without the event's");
 
     world.pool().close().await;
+}
+
+#[tokio::test]
+#[ignore = "needs MariaDB binaries: set STARCORE_TEST_MARIADB_BIN and run with --include-ignored"]
+async fn chat_channels_on_mariadb() {
+    let server = start_server().await;
+    server.create_chat_database("nexus_forever_chat").unwrap();
+    let chat = ChatDatabase::connect(&config(&server, "nexus_forever_chat")).await.unwrap();
+    assert_eq!(chat.check_schema().await.unwrap(), SchemaStatus::Expected);
+    assert!(chat.chat_channels().await.unwrap().is_empty());
+
+    let (a, b) = (ChatCharacter { character_id: 7, realm_id: 1 }, ChatCharacter { character_id: 9, realm_id: 1 });
+    let character = |character, name: &str| ChatWrite::Character {
+        character,
+        name: name.into(),
+        realm_name: "StarCore".into(),
+        faction: 166,
+        online: true,
+    };
+    let writes = [
+        character(a, "Étoile"),
+        character(b, "Bavard"),
+        ChatWrite::CreateChannel { chat_id: 1, channel_type: 11, name: None, password: None, reference: Some((0, 1)) },
+        ChatWrite::CreateChannel {
+            chat_id: 5,
+            channel_type: 18,
+            name: Some("Rôlistes".into()),
+            password: Some("secret".into()),
+            reference: None,
+        },
+        ChatWrite::AddMember { chat_id: 5, character: a, flags: 1 },
+        ChatWrite::SetOwner { chat_id: 5, owner: Some(a) },
+        ChatWrite::AddMember { chat_id: 5, character: b, flags: 0 },
+        ChatWrite::SetFlags { chat_id: 5, character: b, flags: 2 | 4 },
+        ChatWrite::SetPassword { chat_id: 5, password: None },
+        ChatWrite::Offline { character: b },
+    ];
+    for write in &writes {
+        chat.write(write).await.unwrap();
+    }
+    let online: Vec<(u64, bool)> = sqlx::query_as("SELECT characterId, isOnline FROM `character` ORDER BY characterId")
+        .fetch_all(chat.pool())
+        .await
+        .unwrap();
+    assert_eq!(online, [(7, true), (9, false)]);
+    let member = |character, flags, name: &str| ChatMemberRow { character, flags, name: name.into() };
+    let realm_channel = ChatChannelRow {
+        chat_id: 1,
+        channel_type: 11,
+        name: None,
+        password: None,
+        reference: Some((0, 1)),
+        owner: None,
+        members: vec![],
+    };
+    assert_eq!(
+        chat.chat_channels().await.unwrap(),
+        [
+            realm_channel.clone(),
+            ChatChannelRow {
+                chat_id: 5,
+                channel_type: 18,
+                name: Some("Rôlistes".into()),
+                password: None,
+                reference: None,
+                owner: Some(a),
+                members: vec![member(a, 1, "Étoile"), member(b, 6, "Bavard")],
+            },
+        ]
+    );
+    let custom: i64 = chat.custom_channel_count().await.unwrap();
+    assert_eq!(custom, 1);
+    let pool = chat.pool().clone();
+    let rows = |table: &'static str| {
+        let pool = pool.clone();
+        async move {
+            let sql = match table {
+                "character_chat_channel" => "SELECT COUNT(*) FROM character_chat_channel",
+                "chat_channel_owner" => "SELECT COUNT(*) FROM chat_channel_owner",
+                "chat_channel_member" => "SELECT COUNT(*) FROM chat_channel_member",
+                _ => unreachable!(),
+            };
+            sqlx::query_scalar::<_, i64>(sql).fetch_one(&pool).await.unwrap()
+        }
+    };
+    assert_eq!(rows("character_chat_channel").await, 2);
+
+    // The owner leaves: its rows go, the owner row with them, and the next owner takes over.
+    chat.write(&ChatWrite::RemoveMember { chat_id: 5, character: a }).await.unwrap();
+    assert_eq!((rows("character_chat_channel").await, rows("chat_channel_owner").await), (1, 0));
+    chat.write(&ChatWrite::SetFlags { chat_id: 5, character: b, flags: 1 | 2 | 4 }).await.unwrap();
+    chat.write(&ChatWrite::SetOwner { chat_id: 5, owner: Some(b) }).await.unwrap();
+    assert_eq!(chat.chat_channels().await.unwrap()[1].owner, Some(b));
+    // A name is unique among the channels of a type (ignoring case, like the database compares).
+    let same = ChatWrite::CreateChannel {
+        chat_id: 6,
+        channel_type: 18,
+        name: Some("RÔLISTES".into()),
+        password: None,
+        reference: None,
+    };
+    assert!(chat.write(&same).await.is_err(), "duplicate name");
+    // Deleting the channel takes its members and owner with it.
+    chat.write(&ChatWrite::DeleteChannel { chat_id: 5 }).await.unwrap();
+    assert_eq!(chat.chat_channels().await.unwrap(), [realm_channel]);
+    assert_eq!(
+        (rows("chat_channel_member").await, rows("character_chat_channel").await, rows("chat_channel_owner").await),
+        (0, 0, 0)
+    );
+
+    chat.realm_offline(1).await.unwrap();
+    let online: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM `character` WHERE isOnline = 1").fetch_one(chat.pool()).await.unwrap();
+    assert_eq!(online, 0);
+    chat.pool().close().await;
 }

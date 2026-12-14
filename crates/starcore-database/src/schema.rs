@@ -11,6 +11,8 @@ pub const AUTH_MIGRATION: &str = "20241129224234_AccountExternalReferenceMultipl
 pub const CHARACTER_MIGRATION: &str = "20260726061619_StatData";
 /// Latest migration of the world database at the same commit.
 pub const WORLD_MIGRATION: &str = "20261006101007_LootTableGenerationUpdates";
+/// Latest migration of the chat database (NexusForever's chat server) at the same commit.
+pub const CHAT_MIGRATION: &str = "20250804092512_HelloWorld";
 
 /// Result of a schema check.
 #[derive(Debug, Clone, PartialEq, Eq)]

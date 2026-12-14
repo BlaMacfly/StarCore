@@ -1,11 +1,12 @@
 //! In-memory stores, for tests and for running the servers without a database.
 
 use crate::model::{
-    Account, AccountData, BaseProperty, CharacterDetails, CharacterQuest, CharacterSummary, DeletionBlockers,
-    EquippedItem, LogoutSave, LootTables, NewCharacter, Realm, RealmMessageRow, StartLocation, Suspension, WorldEntity,
+    Account, AccountData, BaseProperty, CharacterDetails, CharacterQuest, CharacterSummary, ChatChannelRow,
+    ChatCharacter, ChatMemberRow, ChatWrite, DeletionBlockers, EquippedItem, LogoutSave, LootTables, NewCharacter,
+    Realm, RealmMessageRow, StartLocation, Suspension, WorldEntity,
 };
 use crate::rbac::{self, RoleDefinition, effective_permissions, permission, role};
-use crate::{AuthStore, CharacterStore, DbError, WorldStore};
+use crate::{AuthStore, CharacterStore, ChatStore, DbError, WorldStore};
 use chrono::NaiveDateTime;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -510,6 +511,159 @@ impl CharacterStore for MemoryCharacterStore {
         let max_item = save.items.created.iter().map(|i| i.id).max().unwrap_or(0);
         state.max_item_id = state.max_item_id.max(max_item);
         state.saves.insert(character_id, save.clone());
+        Ok(())
+    }
+}
+
+/// A character of the chat database in memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryChatCharacter {
+    pub name: String,
+    pub realm_name: String,
+    pub faction: u32,
+    pub online: bool,
+}
+
+#[derive(Debug, Default)]
+struct ChatTables {
+    channels: Vec<ChatChannelRow>,
+    characters: HashMap<ChatCharacter, MemoryChatCharacter>,
+}
+
+/// The chat database in memory, for tests: it applies the writes like the MariaDB one, foreign keys included.
+#[derive(Debug, Clone, Default)]
+pub struct MemoryChatStore {
+    tables: Arc<Mutex<ChatTables>>,
+}
+
+impl MemoryChatStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn tables(&self) -> MutexGuard<'_, ChatTables> {
+        self.tables.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The channels as stored, by id.
+    pub fn channels(&self) -> Vec<ChatChannelRow> {
+        let mut channels = self.tables().channels.clone();
+        channels.sort_by_key(|c| c.chat_id);
+        channels
+    }
+
+    /// A character as stored.
+    pub fn character(&self, character: ChatCharacter) -> Option<MemoryChatCharacter> {
+        self.tables().characters.get(&character).cloned()
+    }
+
+    /// Adds a channel as if a previous run had made it.
+    pub fn add_channel(&self, channel: ChatChannelRow) {
+        self.tables().channels.push(channel);
+    }
+}
+
+impl ChatStore for MemoryChatStore {
+    async fn chat_channels(&self) -> Result<Vec<ChatChannelRow>, DbError> {
+        let tables = self.tables();
+        let mut channels = tables.channels.clone();
+        channels.sort_by_key(|c| c.chat_id);
+        for channel in &mut channels {
+            channel.members.sort_by_key(|m| m.character);
+            for member in &mut channel.members {
+                member.name = tables.characters.get(&member.character).map(|c| c.name.clone()).unwrap_or_default();
+            }
+        }
+        Ok(channels)
+    }
+
+    async fn realm_offline(&self, realm_id: u16) -> Result<(), DbError> {
+        for (key, character) in &mut self.tables().characters {
+            if key.realm_id == realm_id {
+                character.online = false;
+            }
+        }
+        Ok(())
+    }
+
+    async fn write(&self, write: &ChatWrite) -> Result<(), DbError> {
+        let mut tables = self.tables();
+        let integrity = |what: &str| Err(DbError::Integrity(what.into()));
+        let find = |tables: &mut ChatTables, chat_id: u64| tables.channels.iter().position(|c| c.chat_id == chat_id);
+        match write.clone() {
+            ChatWrite::Character { character, name, realm_name, faction, online } => {
+                tables.characters.insert(character, MemoryChatCharacter { name, realm_name, faction, online });
+            }
+            ChatWrite::Offline { character } => {
+                if let Some(c) = tables.characters.get_mut(&character) {
+                    c.online = false;
+                }
+            }
+            ChatWrite::CreateChannel { chat_id, channel_type, name, password, reference } => {
+                if find(&mut tables, chat_id).is_some() {
+                    return integrity("duplicate chat channel id");
+                }
+                let same_name = |c: &ChatChannelRow| {
+                    c.channel_type == channel_type
+                        && name.is_some()
+                        && c.name.as_deref().map(str::to_lowercase) == name.as_deref().map(str::to_lowercase)
+                };
+                if tables.channels.iter().any(same_name) {
+                    return integrity("duplicate chat channel name");
+                }
+                let channel = ChatChannelRow {
+                    chat_id,
+                    channel_type,
+                    name,
+                    password,
+                    reference,
+                    owner: None,
+                    members: Vec::new(),
+                };
+                tables.channels.push(channel);
+            }
+            ChatWrite::DeleteChannel { chat_id } => tables.channels.retain(|c| c.chat_id != chat_id),
+            ChatWrite::AddMember { chat_id, character, flags } => {
+                if !tables.characters.contains_key(&character) {
+                    return integrity("chat member without a character row");
+                }
+                let Some(at) = find(&mut tables, chat_id) else { return integrity("member of no chat channel") };
+                let channel = &mut tables.channels[at];
+                if channel.members.iter().any(|m| m.character == character) {
+                    return integrity("duplicate chat channel member");
+                }
+                channel.members.push(ChatMemberRow { character, flags, name: String::new() });
+            }
+            ChatWrite::RemoveMember { chat_id, character } => {
+                if let Some(at) = find(&mut tables, chat_id) {
+                    let channel = &mut tables.channels[at];
+                    channel.members.retain(|m| m.character != character);
+                    if channel.owner == Some(character) {
+                        channel.owner = None;
+                    }
+                }
+            }
+            ChatWrite::SetFlags { chat_id, character, flags } => {
+                let member = find(&mut tables, chat_id)
+                    .and_then(|at| tables.channels[at].members.iter_mut().find(|m| m.character == character));
+                if let Some(member) = member {
+                    member.flags = flags;
+                }
+            }
+            ChatWrite::SetOwner { chat_id, owner } => {
+                let Some(at) = find(&mut tables, chat_id) else { return Ok(()) };
+                let channel = &mut tables.channels[at];
+                if owner.is_some_and(|o| !channel.members.iter().any(|m| m.character == o)) {
+                    return integrity("chat channel owner is not a member");
+                }
+                channel.owner = owner;
+            }
+            ChatWrite::SetPassword { chat_id, password } => {
+                if let Some(at) = find(&mut tables, chat_id) {
+                    tables.channels[at].password = password;
+                }
+            }
+        }
         Ok(())
     }
 }

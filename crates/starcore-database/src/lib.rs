@@ -7,7 +7,8 @@
 //! The login servers depend on the [`AuthStore`] trait rather than on MariaDB directly, so that they can be tested
 //! against [`MemoryAuthStore`]. [`AuthDatabase`] is the MariaDB implementation. The world server likewise uses
 //! [`CharacterStore`] ([`CharacterDatabase`] or [`MemoryCharacterStore`]) and [`WorldStore`] ([`WorldDatabase`] or
-//! [`MemoryWorldStore`]), which it only reads.
+//! [`MemoryWorldStore`]), which it only reads, and [`ChatStore`] ([`ChatDatabase`] or [`MemoryChatStore`]) for its chat
+//! channels.
 
 mod config;
 mod memory;
@@ -17,14 +18,14 @@ pub mod rbac;
 pub mod schema;
 
 pub use config::DatabaseConfig;
-pub use memory::{MemoryAuthStore, MemoryCharacterStore, MemoryWorldStore};
+pub use memory::{MemoryAuthStore, MemoryCharacterStore, MemoryChatCharacter, MemoryChatStore, MemoryWorldStore};
 pub use model::{
     Account, AccountData, AccountSummary, ActionShortcut, BaseProperty, CharacterDetails, CharacterPosition,
-    CharacterQuest, CharacterSummary, DeletionBlockers, EquippedItem, ExtraCost, ItemChanges, LogoutSave, LootGroup,
-    LootItem, LootTables, NewCharacter, NewItem, QuestChanges, Realm, RealmMessageRow, StartLocation, Suspension,
-    Vendor, VendorCategory, VendorItem, WorldEntity,
+    CharacterQuest, CharacterSummary, ChatChannelRow, ChatCharacter, ChatMemberRow, ChatWrite, DeletionBlockers,
+    EquippedItem, ExtraCost, ItemChanges, LogoutSave, LootGroup, LootItem, LootTables, NewCharacter, NewItem,
+    QuestChanges, Realm, RealmMessageRow, StartLocation, Suspension, Vendor, VendorCategory, VendorItem, WorldEntity,
 };
-pub use mysql::{AuthDatabase, CharacterDatabase, WorldDatabase};
+pub use mysql::{AuthDatabase, CharacterDatabase, ChatDatabase, WorldDatabase};
 
 use chrono::NaiveDateTime;
 use std::collections::BTreeSet;
@@ -174,4 +175,17 @@ pub trait WorldStore: Clone + Send + Sync + 'static {
 
     /// The loot tables, read once at startup.
     fn loot(&self) -> impl Future<Output = Result<LootTables, DbError>> + Send;
+}
+
+/// What the world server keeps of its chat channels in the chat database (`nexus_forever_chat`, owned by NexusForever's
+/// chat server).
+pub trait ChatStore: Clone + Send + Sync + 'static {
+    /// Every channel, by id, with its owner and members.
+    fn chat_channels(&self) -> impl Future<Output = Result<Vec<ChatChannelRow>, DbError>> + Send;
+
+    /// Marks the realm's characters offline: nobody is in a world that starts.
+    fn realm_offline(&self, realm_id: u16) -> impl Future<Output = Result<(), DbError>> + Send;
+
+    /// Writes one change.
+    fn write(&self, write: &ChatWrite) -> impl Future<Output = Result<(), DbError>> + Send;
 }

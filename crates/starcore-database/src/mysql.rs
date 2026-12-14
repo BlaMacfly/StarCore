@@ -1,14 +1,15 @@
-//! MariaDB implementations, on NexusForever's `nexus_forever_auth` and `nexus_forever_character` schemas.
+//! MariaDB implementations, on NexusForever's `nexus_forever_auth`, `nexus_forever_character`, `nexus_forever_world` and
+//! `nexus_forever_chat` schemas.
 
 use crate::model::{
     Account, AccountData, AccountSummary, ActionShortcut, BaseProperty, CharacterDetails, CharacterQuest,
-    CharacterSummary, DeletionBlockers, EquippedItem, ExtraCost, LogoutSave, LootGroup, LootItem, LootTables,
-    NewCharacter, NewItem, Realm, RealmMessageRow, StartLocation, Suspension, Vendor, VendorCategory, VendorItem,
-    WorldEntity,
+    CharacterSummary, ChatChannelRow, ChatCharacter, ChatMemberRow, ChatWrite, DeletionBlockers, EquippedItem,
+    ExtraCost, LogoutSave, LootGroup, LootItem, LootTables, NewCharacter, NewItem, Realm, RealmMessageRow,
+    StartLocation, Suspension, Vendor, VendorCategory, VendorItem, WorldEntity,
 };
 use crate::rbac::{RoleDefinition, effective_permissions};
 use crate::schema::{self, SchemaStatus};
-use crate::{AuthStore, CharacterStore, DatabaseConfig, DbError, WorldStore};
+use crate::{AuthStore, CharacterStore, ChatStore, DatabaseConfig, DbError, WorldStore};
 use chrono::NaiveDateTime;
 use sqlx::Connection;
 use sqlx::mysql::{MySqlConnection, MySqlPool, MySqlPoolOptions};
@@ -1190,5 +1191,193 @@ impl WorldStore for WorldDatabase {
                 .collect(),
             creatures,
         })
+    }
+}
+
+/// NexusForever's chat database (`nexus_forever_chat`) on MariaDB.
+#[derive(Debug, Clone)]
+pub struct ChatDatabase {
+    pool: MySqlPool,
+}
+
+impl ChatDatabase {
+    /// Opens a connection pool. Fails if the database cannot be reached.
+    pub async fn connect(config: &DatabaseConfig) -> Result<Self, DbError> {
+        Ok(Self { pool: open_pool(config).await? })
+    }
+
+    pub fn pool(&self) -> &MySqlPool {
+        &self.pool
+    }
+
+    /// Checks that the schema is NexusForever's chat schema at the expected migration.
+    pub async fn check_schema(&self) -> Result<SchemaStatus, DbError> {
+        Ok(schema::check(&self.pool, schema::CHAT_MIGRATION).await?)
+    }
+
+    /// How many custom channels players made.
+    pub async fn custom_channel_count(&self) -> Result<i64, DbError> {
+        Ok(sqlx::query_scalar("SELECT COUNT(*) FROM chat_channel WHERE type = 18").fetch_one(&self.pool).await?)
+    }
+}
+
+type ChannelRow = (u64, i32, Option<String>, Option<String>, Option<u8>, Option<u64>);
+
+impl ChatStore for ChatDatabase {
+    async fn chat_channels(&self) -> Result<Vec<ChatChannelRow>, DbError> {
+        let channels: Vec<ChannelRow> = sqlx::query_as(
+            "SELECT chatId, type, name, password, referenceType, referenceValue FROM chat_channel ORDER BY chatId",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut members: HashMap<u64, Vec<ChatMemberRow>> = HashMap::new();
+        let rows: Vec<(u64, u64, u16, i32, Option<String>)> = sqlx::query_as(
+            "SELECT m.chatId, m.characterId, m.realmId, m.flags, c.name FROM chat_channel_member m \
+             LEFT JOIN `character` c ON c.characterId = m.characterId AND c.realmId = m.realmId \
+             ORDER BY m.chatId, m.characterId, m.realmId",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        for (chat_id, character_id, realm_id, flags, name) in rows {
+            members.entry(chat_id).or_default().push(ChatMemberRow {
+                character: ChatCharacter { character_id, realm_id },
+                flags: flags as u32,
+                name: name.unwrap_or_default(),
+            });
+        }
+        let owners: HashMap<u64, ChatCharacter> =
+            sqlx::query_as::<_, (u64, u64, u16)>("SELECT chatId, characterId, realmId FROM chat_channel_owner")
+                .fetch_all(&self.pool)
+                .await?
+                .into_iter()
+                .map(|(chat_id, character_id, realm_id)| (chat_id, ChatCharacter { character_id, realm_id }))
+                .collect();
+        channels
+            .into_iter()
+            .map(|(chat_id, channel_type, name, password, reference_type, reference_value)| {
+                let channel_type = u16::try_from(channel_type)
+                    .map_err(|_| DbError::Integrity(format!("chat channel {chat_id} has type {channel_type}")))?;
+                Ok(ChatChannelRow {
+                    chat_id,
+                    channel_type,
+                    name,
+                    password,
+                    reference: reference_type.zip(reference_value),
+                    owner: owners.get(&chat_id).copied(),
+                    members: members.remove(&chat_id).unwrap_or_default(),
+                })
+            })
+            .collect()
+    }
+
+    async fn realm_offline(&self, realm_id: u16) -> Result<(), DbError> {
+        sqlx::query("UPDATE `character` SET isOnline = 0 WHERE realmId = ? AND isOnline <> 0")
+            .bind(realm_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn write(&self, write: &ChatWrite) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
+        match write {
+            ChatWrite::Character { character, name, realm_name, faction, online } => {
+                sqlx::query(
+                    "INSERT INTO `character` (characterId, realmId, realmName, name, faction, isOnline) \
+                     VALUES (?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE realmName = VALUES(realmName), \
+                     name = VALUES(name), faction = VALUES(faction), isOnline = VALUES(isOnline)",
+                )
+                .bind(character.character_id)
+                .bind(character.realm_id)
+                .bind(realm_name)
+                .bind(name)
+                .bind(faction)
+                .bind(online)
+                .execute(&mut *tx)
+                .await?;
+            }
+            ChatWrite::Offline { character } => {
+                sqlx::query("UPDATE `character` SET isOnline = 0 WHERE characterId = ? AND realmId = ?")
+                    .bind(character.character_id)
+                    .bind(character.realm_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            ChatWrite::CreateChannel { chat_id, channel_type, name, password, reference } => {
+                sqlx::query(
+                    "INSERT INTO chat_channel (chatId, type, name, password, referenceType, referenceValue) \
+                     VALUES (?, ?, ?, ?, ?, ?)",
+                )
+                .bind(chat_id)
+                .bind(i32::from(*channel_type))
+                .bind(name)
+                .bind(password)
+                .bind(reference.map(|(kind, _)| kind))
+                .bind(reference.map(|(_, value)| value))
+                .execute(&mut *tx)
+                .await?;
+            }
+            ChatWrite::DeleteChannel { chat_id } => {
+                // Members, their `character_chat_channel` rows and the owner go by foreign key cascade.
+                sqlx::query("DELETE FROM chat_channel WHERE chatId = ?").bind(chat_id).execute(&mut *tx).await?;
+            }
+            ChatWrite::AddMember { chat_id, character, flags } => {
+                sqlx::query(
+                    "INSERT INTO chat_channel_member (chatId, characterId, realmId, flags) VALUES (?, ?, ?, ?)",
+                )
+                .bind(chat_id)
+                .bind(character.character_id)
+                .bind(character.realm_id)
+                .bind(*flags as i32)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query("INSERT INTO character_chat_channel (characterId, realmId, chatId) VALUES (?, ?, ?)")
+                    .bind(character.character_id)
+                    .bind(character.realm_id)
+                    .bind(chat_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            ChatWrite::RemoveMember { chat_id, character } => {
+                // `character_chat_channel` and the owner row go by foreign key cascade.
+                sqlx::query("DELETE FROM chat_channel_member WHERE chatId = ? AND characterId = ? AND realmId = ?")
+                    .bind(chat_id)
+                    .bind(character.character_id)
+                    .bind(character.realm_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            ChatWrite::SetFlags { chat_id, character, flags } => {
+                sqlx::query(
+                    "UPDATE chat_channel_member SET flags = ? WHERE chatId = ? AND characterId = ? AND realmId = ?",
+                )
+                .bind(*flags as i32)
+                .bind(chat_id)
+                .bind(character.character_id)
+                .bind(character.realm_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+            ChatWrite::SetOwner { chat_id, owner } => {
+                sqlx::query("DELETE FROM chat_channel_owner WHERE chatId = ?").bind(chat_id).execute(&mut *tx).await?;
+                if let Some(owner) = owner {
+                    sqlx::query("INSERT INTO chat_channel_owner (chatId, characterId, realmId) VALUES (?, ?, ?)")
+                        .bind(chat_id)
+                        .bind(owner.character_id)
+                        .bind(owner.realm_id)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+            }
+            ChatWrite::SetPassword { chat_id, password } => {
+                sqlx::query("UPDATE chat_channel SET password = ? WHERE chatId = ?")
+                    .bind(password)
+                    .bind(chat_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
     }
 }

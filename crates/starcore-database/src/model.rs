@@ -425,3 +425,90 @@ pub struct LootItem {
     pub min_count: u32,
     pub max_count: u32,
 }
+
+/// A character as the chat database knows it (`characterId`, `realmId`: NexusForever's `Identity`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ChatCharacter {
+    pub character_id: u64,
+    pub realm_id: u16,
+}
+
+/// A `chat_channel` row, with its owner and members.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatChannelRow {
+    pub chat_id: u64,
+    /// `ChatChannelType`.
+    pub channel_type: u16,
+    pub name: Option<String>,
+    pub password: Option<String>,
+    /// `ChatChannelReferenceType` (0 realm, 1 group, 2 guild) and its value (the realm id for a realm channel).
+    pub reference: Option<(u8, u64)>,
+    /// `chat_channel_owner`.
+    pub owner: Option<ChatCharacter>,
+    /// `chat_channel_member`, by character.
+    pub members: Vec<ChatMemberRow>,
+}
+
+/// A `chat_channel_member` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatMemberRow {
+    pub character: ChatCharacter,
+    /// `ChatChannelMemberFlags`: 1 owner, 2 moderator, 4 muted.
+    pub flags: u32,
+    /// The name in the chat database's `character` table (empty if it has none).
+    pub name: String,
+}
+
+/// A change to the chat database (`nexus_forever_chat`), which the world server makes as its channels change and
+/// writes in the same order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatWrite {
+    /// Creates or updates the chat database's copy of a character (`character`), as NexusForever's chat server does
+    /// when the character logs in.
+    Character {
+        character: ChatCharacter,
+        name: String,
+        realm_name: String,
+        faction: u32,
+        online: bool,
+    },
+    /// The character logged out.
+    Offline {
+        character: ChatCharacter,
+    },
+    CreateChannel {
+        chat_id: u64,
+        channel_type: u16,
+        name: Option<String>,
+        password: Option<String>,
+        reference: Option<(u8, u64)>,
+    },
+    /// Deletes a channel and, with it, its members and owner.
+    DeleteChannel {
+        chat_id: u64,
+    },
+    /// A member joins (`chat_channel_member` and `character_chat_channel`).
+    AddMember {
+        chat_id: u64,
+        character: ChatCharacter,
+        flags: u32,
+    },
+    /// A member leaves (both rows; the owner row with them if it was the owner).
+    RemoveMember {
+        chat_id: u64,
+        character: ChatCharacter,
+    },
+    SetFlags {
+        chat_id: u64,
+        character: ChatCharacter,
+        flags: u32,
+    },
+    SetOwner {
+        chat_id: u64,
+        owner: Option<ChatCharacter>,
+    },
+    SetPassword {
+        chat_id: u64,
+        password: Option<String>,
+    },
+}
