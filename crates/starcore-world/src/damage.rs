@@ -111,6 +111,11 @@ impl Rng {
     pub fn range(&mut self, low: u32, high: u32) -> u32 {
         low + (self.next_u64() % u64::from(high - low)) as u32
     }
+
+    /// `Random.NextDouble`: from 0 to 1 excluded.
+    pub fn unit(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+    }
 }
 
 impl Default for Rng {

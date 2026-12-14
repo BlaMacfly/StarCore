@@ -144,13 +144,21 @@ impl<A: AuthStore, C: CharacterStore> World<A, C> {
         self
     }
 
-    /// Spawns the entities of NexusForever's world database in the worlds players enter.
-    pub fn with_world_store<W: WorldStore>(mut self, store: W) -> Self {
+    /// Spawns the entities of NexusForever's world database in the worlds players enter, and reads its loot.
+    pub async fn with_world_store<W: WorldStore>(mut self, store: W) -> Result<Self, DbError> {
+        let loot = store.loot().await?;
+        tracing::info!(
+            groups = loot.groups.len(),
+            items = loot.items.len(),
+            creatures = loot.creatures.len(),
+            "world database loot read"
+        );
+        self.players.set_loot_tables(crate::loot::LootTables::new(loot));
         self.world_entities = Some(EntitySource(Arc::new(move |world_id| {
             let store = store.clone();
             Box::pin(async move { store.entities(world_id).await })
         })));
-        self
+        Ok(self)
     }
 
     /// Spawns the entities of a world the first time a player enters it (see [`crate::entities`]).

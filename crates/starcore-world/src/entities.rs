@@ -12,7 +12,7 @@ use crate::player::{
 };
 use crate::players::Movement;
 use starcore_data::MapFile;
-use starcore_database::WorldEntity;
+use starcore_database::{Vendor, WorldEntity};
 use starcore_protocol::messages::entity::{
     EntityCommand, EntityModel, PropertyValue, ServerEntityCreate, StatData, StatValue, Tagged, WorldPlacement,
     entity_type,
@@ -43,13 +43,15 @@ pub struct Spawn {
     /// Without properties: those are shared between the entities that have the same.
     entity: ServerEntityCreate,
     properties: Arc<[PropertyValue]>,
+    /// What it sells (`entity_vendor`), for a vendor of the world database.
+    vendor: Option<Arc<Vendor>>,
 }
 
 impl Spawn {
     /// An entity the server makes (a dead player's ghost): its `ServerEntityCreate`, properties included.
     pub fn made(position: [f32; 3], rotation: [f32; 3], mut entity: ServerEntityCreate) -> Self {
         let properties = std::mem::take(&mut entity.properties).into();
-        Self { id: 0, position, rotation, entity, properties }
+        Self { id: 0, position, rotation, entity, properties, vendor: None }
     }
 
     /// `WorldEntity.BuildCreatePacket`: standing at its place, with the commands each movement group starts with
@@ -78,6 +80,11 @@ impl Spawn {
 
     pub fn properties(&self) -> &[PropertyValue] {
         &self.properties
+    }
+
+    /// What it sells, if the world database makes it a vendor.
+    pub fn vendor(&self) -> Option<&Arc<Vendor>> {
+        self.vendor.as_ref()
     }
 
     /// The `Creature2` row of a creature or an object.
@@ -190,8 +197,11 @@ impl<'a> Spawner<'a> {
         }
 
         // `NonPlayerEntity.Initialise`: vendors need an interaction prerequisite.
-        let create_flags =
-            if kind == entity_type::NON_PLAYER && row.vendor.is_some() { CREATE_FLAG_HAS_INTERACTION_PREREQ } else { 0 };
+        let create_flags = if kind == entity_type::NON_PLAYER && row.vendor.is_some() {
+            CREATE_FLAG_HAS_INTERACTION_PREREQ
+        } else {
+            0
+        };
         let world_placement = if row.active_prop_id > 0 || row.world_socket_id > 0 {
             Tagged::Value(WorldPlacement { active_prop_id: row.active_prop_id, socket_id: row.world_socket_id })
         } else {
@@ -213,6 +223,7 @@ impl<'a> Spawner<'a> {
                 ..Default::default()
             },
             properties,
+            vendor: row.vendor.clone().map(Arc::new),
         })
     }
 
@@ -452,7 +463,6 @@ pub fn spawns(game: &GameData, rows: &[WorldEntity]) -> (Vec<Spawn>, Vec<(u32, N
 mod tests {
     use super::*;
     use crate::game_data::UnitProperty;
-    use starcore_database::Vendor;
     use starcore_protocol::messages::entity::EntityCommand;
 
     /// Properties 7 (base health) and 41 (shield) from `CreatureLevel`, 0 for the others.

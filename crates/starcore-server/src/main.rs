@@ -197,7 +197,13 @@ async fn run(config: Config) -> anyhow::Result<()> {
         None
     };
     let shutdown = CancellationToken::new();
-    let commands = Commands::new(database.clone(), config.world.default_role, Shutdown::new(shutdown.clone()));
+    let mut commands = Commands::new(database.clone(), config.world.default_role, Shutdown::new(shutdown.clone()));
+    if let Some((_, _, game)) = &world {
+        let mut currencies: Vec<(u32, String)> =
+            game.currencies.iter().map(|(&id, entry)| (id, entry.description.clone())).collect();
+        currencies.sort_unstable();
+        commands = commands.with_currencies(currencies);
+    }
     let mut servers = tokio::task::JoinSet::new();
     if config.sts.enabled {
         let listener = TcpListener::bind(config.sts.bind)
@@ -224,7 +230,9 @@ async fn run(config: Config) -> anyhow::Result<()> {
         .await
         .context("cannot read the character database")?
         .with_commands(commands.clone())
-        .with_world_store(world_database.clone());
+        .with_world_store(world_database.clone())
+        .await
+        .context("cannot read the world database's loot")?;
         servers.spawn(starcore_world::serve(listener, state, shutdown.clone()));
     }
     if config.soap.enabled {

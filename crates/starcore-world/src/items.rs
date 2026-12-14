@@ -263,7 +263,7 @@ mod tests {
         game.slot_modifiers.insert(SHIELD_SLOT, SlotModifiers { armor: 1.0, item_level: 1.0 });
         game.item_family_flags.extend([(FAMILY_ARMOR, 0), (FAMILY_WEAPON, 0)]);
         game.item_type_flags.extend([(10, 0), (11, SECONDARY_SHIELD)]);
-        game.item_categories.insert(5, ItemCategory { flags: 0, armor_modifier: 3.0 });
+        game.item_categories.insert(5, ItemCategory { flags: 0, armor_modifier: 3.0, ..Default::default() });
         game.item_budgets.insert(1, [0.25, 0.5, 0.0, 0.0, 0.0]);
         // A budgeted property (3), one without the flag (4), a random group and a shield budget.
         game.item_stats.insert(1, [(STAT_TYPE_STANDARD, 3), (2, 9), (STAT_TYPE_STANDARD, 4), (0, 0), (0, 0)]);

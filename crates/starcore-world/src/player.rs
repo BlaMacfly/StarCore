@@ -28,8 +28,11 @@ use starcore_protocol::messages::player::{
     ServerPathInitialise, ServerPetCustomisationList, ServerPhaseVisibilityWorldLocation, ServerPlayerCreate,
     ServerPremiumRewards, ServerQuestInit, ServerResurrectionState, ServerStanceChanged, ServerTimeOfDay, ServerTitles,
 };
+use starcore_protocol::messages::vendor::{BuybackItem, ServerBuybackItems};
 use starcore_protocol::messages::world::{AccountCurrency, ItemVisual};
 use std::collections::HashMap;
+
+use crate::currency::Wallet;
 
 /// `InventoryLocation.Ability`: the spells of the ability book, as items the client keeps (never saved).
 pub const LOCATION_ABILITY: u16 = 4;
@@ -140,6 +143,8 @@ pub struct PlayerState {
     pub total_xp: u32,
     /// `XpManager.RestBonusXp`: none until [`crate::xp::rest_xp_at_login`] sets it.
     pub rest_bonus_xp: u32,
+    /// `CurrencyManager`: credits and the other currencies.
+    pub wallet: Wallet,
     /// The `property_base` rows of every player and of the class, which set the base properties at each level.
     base_rows: Vec<BaseProperty>,
 }
@@ -183,6 +188,7 @@ impl PlayerState {
             })
             .collect();
         let total_xp = details.character.total_xp;
+        let wallet = Wallet::new(&details.currencies);
         let mut player = Self {
             details,
             level,
@@ -195,6 +201,7 @@ impl PlayerState {
             ability_items,
             total_xp,
             rest_bonus_xp: 0,
+            wallet,
             base_rows,
         };
         // `Inventory`'s constructor: the equipped items, by id, add their properties and looks.
@@ -490,6 +497,7 @@ pub fn entry_messages(
     guid: u32,
     now: DateTime<Utc>,
     day_length: u32,
+    buybacks: Vec<BuybackItem>,
 ) -> EntryMessages {
     let details = &player.details;
     let character = &details.character;
@@ -521,6 +529,10 @@ pub fn entry_messages(
         unlocked_mask,
         time_since_last_activate_in_days: -((now - activated).as_seconds_f64() / 86_400.0) as f32,
     }));
+    // `BuybackManager.SendBuybackItems`: what the character sold since the server started, if any.
+    if !buybacks.is_empty() {
+        out.push(packet(&ServerBuybackItems { buyback_items: buybacks }));
+    }
     // No residence: public privacy.
     out.push(packet(&ServerHousingBasics::default()));
     out.push(packet(&ServerHousingNeighbours::default()));
@@ -529,12 +541,7 @@ pub fn entry_messages(
     out.push(packet(&ServerCostumeList::default()));
     out.push(packet(&ServerCostumeItemList::default()));
 
-    let mut money = [0u64; 16];
-    for &(currency, amount) in &details.currencies {
-        if let Some(slot) = usize::from(currency).checked_sub(1).and_then(|i| money.get_mut(i)) {
-            *slot = amount;
-        }
-    }
+    let money = player.wallet.money();
     let inventory = player
         .inventory
         .items()

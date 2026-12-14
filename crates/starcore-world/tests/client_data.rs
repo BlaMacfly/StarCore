@@ -141,7 +141,7 @@ fn every_class_enters_the_world() {
             "class {}",
             entry.class_id
         );
-        let messages = entry_messages(&player, &account, &game, 1, chrono::Utc::now(), 0);
+        let messages = entry_messages(&player, &account, &game, 1, chrono::Utc::now(), 0, Vec::new());
         assert!(messages.after_entities.len() > 30);
         classes.insert(entry.class_id);
     }
@@ -427,4 +427,48 @@ fn every_item_of_the_client_has_its_properties() {
     assert_eq!((not_finite, no_slot), (0, 0), "every value is a number, every equippable item has a slot");
     assert!(with > 50_000 && armor > 25_000 && equippable > 50_000, "{with} with properties, {armor} with armor");
     assert!(bags > 100, "{bags} bags");
+}
+
+#[test]
+#[ignore = "needs client data: set STARCORE_TEST_DATA and run with --include-ignored"]
+fn every_item_of_the_client_has_a_price_and_creatures_drop_equipment() {
+    use starcore_world::damage::Rng;
+    use starcore_world::game_data::CreatureRank;
+    use starcore_world::prices::{buy_price, sell_price};
+
+    let game = GameData::load(&tbl_dir()).unwrap();
+    let (mut sold, mut calculated) = (0, 0);
+    for &id in game.items.keys() {
+        let (Some(buy), Some(sell)) = (buy_price(&game, id), sell_price(&game, id)) else { panic!("item {id}") };
+        if sell[0].1 > 0 {
+            sold += 1;
+        }
+        if game.items[&id].sell_price == [(0, 0); 2] && sell[0].1 > 0 {
+            calculated += 1;
+        }
+        assert!(buy[0].0 != 0 || buy[0].1 == 0, "item {id}: a price needs a currency");
+    }
+    assert!(sold > 40_000 && calculated > 30_000, "{sold} items vendors buy, {calculated} at a calculated price");
+    assert!(game.currencies.contains_key(&1) && game.currencies.len() > 10, "{} currencies", game.currencies.len());
+
+    // Equipment to drop at every level from 3, worth more and more.
+    let drops = &game.drops;
+    for level in 3..=50 {
+        assert!(drops.count(level) > 0, "level {level}");
+    }
+    assert!(drops.value(1) > 0 && drops.value(3) < drops.value(20) && drops.value(20) < drops.value(50));
+    let mut rng = Rng::seeded(11);
+    let standard = CreatureRank { rank: 0, group: 1 };
+    for level in 1..=50 {
+        for _ in 0..20 {
+            for loot in drops.draw(level, standard, &mut rng) {
+                assert!(loot.count > 0, "level {level}");
+                if loot.kind == 0 {
+                    let item = &game.items[&loot.static_id];
+                    assert!(item.required_level <= level && (2..=3).contains(&item.quality), "item {}", loot.static_id);
+                    assert!(game.is_equippable(loot.static_id), "item {}", loot.static_id);
+                }
+            }
+        }
+    }
 }

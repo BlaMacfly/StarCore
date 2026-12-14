@@ -376,6 +376,61 @@ impl Inventory {
         0
     }
 
+    /// Whether the inventory bag can take `count` of an item, in the stacks it has and its free slots.
+    pub fn room_for(&self, game: &GameData, item_id: u32, count: u32) -> bool {
+        let (Some(entry), Some(bag)) = (game.items.get(&item_id), self.bags.get(&location::INVENTORY)) else {
+            return false;
+        };
+        let free = u64::from(self.free_slots(location::INVENTORY));
+        if !game.is_stackable(item_id) {
+            return free >= u64::from(count);
+        }
+        let max = u64::from(entry.max_stack_count.max(1));
+        let in_stacks: u64 = bag
+            .items
+            .values()
+            .filter(|i| i.item_id == item_id)
+            .map(|i| max.saturating_sub(u64::from(i.stack_count)))
+            .sum();
+        in_stacks + free * max >= u64::from(count)
+    }
+
+    /// `Inventory.GetInventorySlotsRemaining`.
+    pub fn free_slots(&self, location: u16) -> u32 {
+        self.bags
+            .get(&location)
+            .map_or(0, |bag| (0..bag.capacity).filter(|i| !bag.items.contains_key(i)).count() as u32)
+    }
+
+    /// `ClientVendorSell`: takes `quantity` of the item at a location of the inventory bag (all of it when the
+    /// quantity is 0 or more than the stack). Returns what was sold: the item itself, or a new item for part of a
+    /// stack. NexusForever destroys the whole item whatever the quantity.
+    pub fn sell_item(&mut self, ids: &Ids, at: ItemLocation, quantity: u32) -> Result<(Vec<Event>, NewItem), Refusal> {
+        if at.location != location::INVENTORY {
+            return Err(Refusal::Invalid("only items of the inventory bag are sold"));
+        }
+        let item = *self.get(at)?;
+        if quantity == 0 || quantity >= item.stack_count {
+            self.bag_mut(at.location).items.remove(&at.bag_index);
+            let deleted = ServerItemDelete { item_guid: item.id, reason: reason::VENDOR };
+            return Ok((vec![Event::Message(packet(&deleted))], item));
+        }
+        let left = item.stack_count - quantity;
+        self.set_stack(item.id, left);
+        let update = ServerItemStackCountUpdate { item_guid: item.id, stack_count: left, reason: reason::VENDOR };
+        let sold = NewItem { id: ids.next_item(), stack_count: quantity, ..item };
+        Ok((vec![Event::Message(packet(&update))], sold))
+    }
+
+    /// `Inventory.AddItem` into the inventory bag (bought back): the first free slot, `None` when there is none.
+    pub fn add_back(&mut self, item: NewItem) -> Option<Vec<Event>> {
+        let bag_index = self.lowest_free(location::INVENTORY)?;
+        let item = NewItem { location: location::INVENTORY, bag_index, ..item };
+        let added = ServerItemAdd { item: InventoryItem { item: network_item(&item), reason: reason::NO_REASON } };
+        self.bag_mut(location::INVENTORY).items.insert(bag_index, item);
+        Some(vec![Event::Message(packet(&added))])
+    }
+
     // ------------------------------------------------------------ helpers
 
     fn bag_mut(&mut self, location: u16) -> &mut Bag {

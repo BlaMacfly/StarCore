@@ -1,8 +1,9 @@
 //! A character in the game: entering it (`ClientCharacterSelect`), what its client sends while there (movement,
-//! chat, commands, inventory, logout), and leaving it, which saves where it is.
+//! chat, commands, inventory, loot and vendors, logout), and leaving it, which saves where it is.
 //!
 //! StarCore saves a character when it leaves the game (logout, disconnection, server stop): position, rotation,
-//! world and zone, play time, level, experience and rested experience, items, `isOnline` and `lastOnline`.
+//! world and zone, play time, level, experience and rested experience, items, currencies, `isOnline` and
+//! `lastOnline`.
 //! NexusForever also saves every few minutes. Health is not saved: a character comes back alive.
 
 use crate::equipment::Outcome;
@@ -12,6 +13,8 @@ use crate::player::{PlayerState, entry_messages, packet};
 use crate::players::{Arrival, LOCAL_CHAT_RANGE, Movement};
 use crate::session::{Connection, Session, SessionError, World};
 use crate::spell::{charge_messages, player_unit};
+use crate::trade;
+use crate::vendor::OpenVendor;
 use crate::xp::{Gain, MAX_LEVEL, Progress, rest_xp_at_login};
 use chrono::Utc;
 use starcore_command::{Action, Context as CommandContext, Output};
@@ -26,11 +29,15 @@ use starcore_protocol::messages::chat::{
 use starcore_protocol::messages::combat::ClientEntitySelect;
 use starcore_protocol::messages::entity::ClientEntityCommand;
 use starcore_protocol::messages::item::{ClientItemDelete, ClientItemMove, ClientItemSplit, reason};
+use starcore_protocol::messages::loot::ClientLootItem;
 use starcore_protocol::messages::player::{
     ClientEnteredWorld, ClientLogoutRequest, ClientResurrectAccept, ServerLogout, ServerLogoutUpdate,
     ServerPlayerEnteredWorld, exp_reason,
 };
 use starcore_protocol::messages::spell::{ClientCastSpell, ClientCastSpellContinuous, ClientSpellStopCast};
+use starcore_protocol::messages::vendor::{
+    ClientBuybackItemFromVendor, ClientEntityInteract, ClientVendorPurchase, ClientVendorSell,
+};
 use starcore_protocol::messages::world::{CharacterSelectResult, ServerCharacterSelectFail};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -62,6 +69,8 @@ pub struct InGame {
     since: Instant,
     /// When the logout countdown started, and how long it lasts.
     logout: Option<(Instant, Duration)>,
+    /// The vendor it talked to last (`Player.SelectedVendorInfo`).
+    pub vendor: Option<OpenVendor>,
 }
 
 /// A chat line of the system channel (`GlobalChatManager.SendMessage`, the command context's `SendText`).
@@ -122,7 +131,9 @@ where
         unit,
     });
     tracing::info!(character = character_id, name = %character.name, guid, world = world_id, "entering the world");
-    let mut messages = entry_messages(&player, account, &world.game, guid, Utc::now(), world.config.day_length);
+    let buybacks = world.players.buybacks(character_id);
+    let mut messages =
+        entry_messages(&player, account, &world.game, guid, Utc::now(), world.config.day_length, buybacks);
     messages.before_entities.splice(0..0, charges);
     if !world.config.motd.is_empty() {
         // `Player.OnLogin`, before the guilds.
@@ -130,7 +141,7 @@ where
         let at = messages.after_entities.len().saturating_sub(2);
         messages.after_entities.insert(at, motd);
     }
-    session.game = Some(InGame { guid, player, since: Instant::now(), logout: None });
+    session.game = Some(InGame { guid, player, since: Instant::now(), logout: None, vendor: None });
     connection.send_packets(&messages.before_entities).await?;
     connection.send_packets(&own_entity).await?;
     connection.send_packets(&messages.after_entities).await?;
@@ -248,6 +259,27 @@ where
             let outcome = in_game.player.delete_item(&world.game, guid, request.from);
             deliver(connection, world, in_game, outcome).await?;
         }
+        Some(Opcode::ClientLootItem) => {
+            let (request, _) = packet.decode::<ClientLootItem>()?;
+            trade::loot_item(connection, world, in_game, request).await?;
+        }
+        Some(Opcode::ClientLootVacuum) => trade::loot_vacuum(connection, world, in_game).await?,
+        Some(Opcode::ClientEntityInteract) => {
+            let (request, _) = packet.decode::<ClientEntityInteract>()?;
+            trade::interact(connection, world, in_game, request).await?;
+        }
+        Some(Opcode::ClientVendorPurchase) => {
+            let (request, _) = packet.decode::<ClientVendorPurchase>()?;
+            trade::purchase(connection, world, in_game, request).await?;
+        }
+        Some(Opcode::ClientSellItemToVendor) => {
+            let (request, _) = packet.decode::<ClientVendorSell>()?;
+            trade::sell(connection, world, in_game, request).await?;
+        }
+        Some(Opcode::ClientBuybackItemFromVendor) => {
+            let (request, _) = packet.decode::<ClientBuybackItemFromVendor>()?;
+            trade::buy_back(connection, world, in_game, request).await?;
+        }
         Some(Opcode::ClientLogoutRequest) => {
             let (request, _) = packet.decode::<ClientLogoutRequest>()?;
             if !request.initiated {
@@ -346,7 +378,21 @@ where
             tracing::info!(character = in_game.player.details.character.id, level, "level set by command");
             advance(connection, world, in_game, progress).await
         }
-        Action::CurrencyAdd { .. } => Ok(()),
+        Action::CurrencyAdd { currency, amount } => {
+            let known = u8::try_from(currency).ok().filter(|_| world.game.currencies.contains_key(&currency));
+            let Some(currency) = known else {
+                output.info(tr!(output.language, "currency-unknown"));
+                return Ok(());
+            };
+            let outcome = in_game.player.add_currency(&world.game, currency, u64::from(amount), true);
+            tracing::info!(
+                character = in_game.player.details.character.id,
+                currency,
+                amount,
+                "currency added by command"
+            );
+            deliver(connection, world, in_game, outcome).await
+        }
     }
 }
 
@@ -396,7 +442,7 @@ where
 
 /// Sends what an inventory operation sends: to the client, then to those who see the player, who also get its new
 /// entity when they see it next.
-async fn deliver<S, A, C>(
+pub(crate) async fn deliver<S, A, C>(
     connection: &mut Connection<S>,
     world: &World<A, C>,
     in_game: &InGame,
@@ -537,6 +583,6 @@ async fn logout_save(
         level: player.level,
         total_xp: player.total_xp,
         rest_bonus_xp: player.rest_bonus_xp,
-        currencies: Vec::new(),
+        currencies: player.wallet.saved(),
     }
 }

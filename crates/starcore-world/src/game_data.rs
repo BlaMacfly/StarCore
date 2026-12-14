@@ -3,8 +3,10 @@
 //! Only the columns StarCore uses are kept. NexusForever loads the same tables through its `GameTableManager`.
 
 use crate::customisation::Customisation;
+use crate::loot::Drops;
 use crate::names::NameFilter;
 use crate::spell_data::SpellData;
+use starcore_data::table::Column;
 use starcore_data::{DataError, GameTable};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -25,9 +27,18 @@ pub struct ItemEntry {
     pub item_budget_id: u32,
     pub item_stat_id: u32,
     pub item_imbuement_id: u32,
-    /// `ItemFlags` of the table (0x8000 player versus player).
+    /// `ItemFlags` of the table (0x200 bought for war coins, 0x4000 deprecated, 0x8000 player versus player).
     pub flags: u32,
     pub support_power_percentage: f32,
+    /// `ItemQuality`: 1 inferior, 2 average, 3 good, 4 excellent, 5 superb, 6 legendary, 7 artifact.
+    pub quality: u32,
+    pub required_level: u32,
+    /// How many a purchase from a vendor gives (`buyFromVendorStackCount`).
+    pub buy_stack_count: u32,
+    /// The price at vendors (`currencyTypeId0`/`1`, `currencyAmount0`/`1`); none: calculated.
+    pub buy_price: [(u32, u32); 2],
+    /// What vendors pay for it (`currencyTypeId0SellToVendor`…); none: calculated.
+    pub sell_price: [(u32, u32); 2],
 }
 
 /// An `Item2Category` row.
@@ -36,6 +47,19 @@ pub struct ItemCategory {
     /// `SecondaryItemFlags`.
     pub flags: u32,
     pub armor_modifier: f32,
+    pub vendor_multiplier: f32,
+}
+
+/// The columns of a price of `Item2`: (currency, amount), twice.
+type PriceColumns = [(Column<u32>, Column<u32>); 2];
+
+/// A `CurrencyType` row.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CurrencyEntry {
+    /// The most a character can have (0: no limit).
+    pub cap: u64,
+    /// Its name in the data (`description`), in English.
+    pub description: String,
 }
 
 /// The modifiers of an `ItemSlot` row.
@@ -167,6 +191,15 @@ pub struct GameData {
     pub item_type_flags: HashMap<u32, u32>,
     /// `Item2Category` by id.
     pub item_categories: HashMap<u32, ItemCategory>,
+    /// `Item2Family.vendorMultiplier` by id.
+    pub item_family_vendor_multipliers: HashMap<u32, f32>,
+    /// `Item2Type.vendorMultiplier` by id.
+    pub item_type_vendor_multipliers: HashMap<u32, f32>,
+    /// `CurrencyType` by id.
+    pub currencies: HashMap<u32, CurrencyEntry>,
+    /// The equipment creatures drop when the world database gives them no loot (StarCore's own loot, see
+    /// [`crate::loot`]).
+    pub drops: Drops,
     /// `ItemBudget.budget00` to `04` by id.
     pub item_budgets: HashMap<u32, [f32; 5]>,
     /// `ItemStat` by id: (`itemStatTypeEnum`, `itemStatData`) of its five columns.
@@ -232,9 +265,33 @@ impl GameData {
         let (category_id, budget_id) = (table.column("item2CategoryId")?, table.column("itemBudgetId")?);
         let (stat_id, imbuement_id) = (table.column("itemStatId")?, table.column("itemImbuementId")?);
         let (flags, support) = (table.column("flags")?, table.column("supportPowerPercentage")?);
+        let (quality, required_level) = (table.column("itemQualityId")?, table.column("requiredLevel")?);
+        let buy_stack = table.column("buyFromVendorStackCount")?;
+        let price = |prefix: &str, suffix: &str| -> Result<PriceColumns, DataError> {
+            Ok([
+                (
+                    table.column(&format!("{prefix}TypeId0{suffix}"))?,
+                    table.column(&format!("{prefix}Amount0{suffix}"))?,
+                ),
+                (
+                    table.column(&format!("{prefix}TypeId1{suffix}"))?,
+                    table.column(&format!("{prefix}Amount1{suffix}"))?,
+                ),
+            ])
+        };
+        let (buy_price, sell_price) = (price("currency", "")?, price("currency", "SellToVendor")?);
+        // What makes an item one a creature may drop, as far as its own row tells (see `Drops`).
+        let requirements = ["classRequired", "raceRequired", "faction2IdRequired", "prerequisiteId"]
+            .map(|name| table.column::<u32>(name))
+            .into_iter()
+            .chain(["quest2IdActivation", "quest2IdActivationRequired"].map(|name| table.column::<u32>(name)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let name = table.column::<u32>("localizedTextIdName")?;
+        let mut drop_candidates = Vec::new();
         data.items = table
             .rows()
             .map(|row| {
+                let read = |columns: &PriceColumns| columns.map(|(c, a)| (row.get(c), row.get(a)));
                 let entry = ItemEntry {
                     item2_type_id: row.get(type_id),
                     item_display_id: row.get(display_id),
@@ -248,21 +305,46 @@ impl GameData {
                     item_imbuement_id: row.get(imbuement_id),
                     flags: row.get(flags),
                     support_power_percentage: row.get(support),
+                    quality: row.get(quality),
+                    required_level: row.get(required_level),
+                    buy_stack_count: row.get(buy_stack),
+                    buy_price: read(&buy_price),
+                    sell_price: read(&sell_price),
                 };
+                if row.get(name) != 0 && requirements.iter().all(|&c| row.get(c) == 0) {
+                    drop_candidates.push(row.id());
+                }
                 (row.id(), entry)
             })
             .collect();
 
         let table = open("Item2Type")?;
         let (slot, flags) = (table.column("itemSlotId")?, table.column("flags")?);
+        let vendor = table.column("vendorMultiplier")?;
         data.item_slots = table.rows().map(|row| (row.id(), row.get(slot))).collect();
         data.item_type_flags = table.rows().map(|row| (row.id(), row.get(flags))).collect();
+        data.item_type_vendor_multipliers = table.rows().map(|row| (row.id(), row.get(vendor))).collect();
 
         let table = open("Item2Category")?;
         let (flags, armor) = (table.column("flags")?, table.column("armorModifier")?);
+        let vendor = table.column("vendorMultiplier")?;
         data.item_categories = table
             .rows()
-            .map(|row| (row.id(), ItemCategory { flags: row.get(flags), armor_modifier: row.get(armor) }))
+            .map(|row| {
+                let category = ItemCategory {
+                    flags: row.get(flags),
+                    armor_modifier: row.get(armor),
+                    vendor_multiplier: row.get(vendor),
+                };
+                (row.id(), category)
+            })
+            .collect();
+
+        let table = open("CurrencyType")?;
+        let (cap, description) = (table.column::<u64>("capAmount")?, table.column::<String>("description")?);
+        data.currencies = table
+            .rows()
+            .map(|row| (row.id(), CurrencyEntry { cap: row.get(cap), description: row.get(description) }))
             .collect();
 
         let table = open("ItemBudget")?;
@@ -347,8 +429,9 @@ impl GameData {
         data.entitlement_flags = table.rows().map(|row| (row.id(), row.get(flags))).collect();
 
         let table = open("Item2Family")?;
-        let flags = table.column("flags")?;
+        let (flags, vendor) = (table.column("flags")?, table.column("vendorMultiplier")?);
         data.item_family_flags = table.rows().map(|row| (row.id(), row.get(flags))).collect();
+        data.item_family_vendor_multipliers = table.rows().map(|row| (row.id(), row.get(vendor))).collect();
 
         let table = open("ItemSlot")?;
         let flags = table.column("equippedSlotFlags")?;
@@ -526,6 +609,7 @@ impl GameData {
         data.customisation = Customisation::load(tbl_dir)?;
         data.names = NameFilter::load(tbl_dir)?;
         data.spells = SpellData::load(tbl_dir)?;
+        data.drops = Drops::new(&data, &drop_candidates);
         Ok(data)
     }
 

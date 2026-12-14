@@ -15,6 +15,9 @@
 //!   local chat;
 //! - [`spell`]: casting spells; [`telegraph`]: the shapes they hit; [`damage`]: how much they deal; [`combat`]:
 //!   targets, threat, damage taken, death and regeneration;
+//! - [`currency`]: a character's currencies; [`prices`]: what items cost and sell for; [`loot`]: what creatures
+//!   leave; [`vendor`]: vendor lists, purchases, sales and buybacks; [`trade`]: loot and vendors as a connection
+//!   handles them;
 //! - [`game`]: a character in the world: entry, movement, chat, commands, inventory, spells, logout and save;
 //! - [`session`], [`server`]: connections.
 
@@ -24,6 +27,7 @@ pub mod character_create;
 pub mod character_delete;
 pub mod character_list;
 pub mod combat;
+pub mod currency;
 pub mod customisation;
 pub mod damage;
 pub mod death;
@@ -33,17 +37,21 @@ pub mod game;
 pub mod game_data;
 pub mod inventory;
 pub mod items;
+pub mod loot;
 pub mod maps;
 pub mod names;
 pub mod net_dictionary;
 pub mod player;
 pub mod players;
+pub mod prices;
 pub mod realm_list;
 pub mod server;
 pub mod session;
 pub mod spell;
 pub mod spell_data;
 pub mod telegraph;
+pub mod trade;
+pub mod vendor;
 pub mod xp;
 
 pub use game_data::GameData;

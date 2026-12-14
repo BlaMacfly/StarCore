@@ -228,6 +228,10 @@ pub(crate) struct State {
     pub ghosts: HashMap<u32, Ghost>,
     /// The creatures that fought, until they are back where they spawned.
     pub brains: Brains,
+    /// The loot waiting to be taken.
+    pub loot: crate::loot::Instances,
+    /// What the characters sold, waiting to be bought back.
+    pub buybacks: crate::vendor::Buybacks,
 }
 
 impl State {
@@ -613,6 +617,7 @@ impl Players {
         let mut state = self.state();
         // `Player.Cleanup`: the ghost goes with its owner.
         state.remove_ghost(guid);
+        state.forget_loot(guid);
         state.remove_unit(guid);
         let present = state.players.remove(&guid)?;
         let destroy = shared(packet(&ServerEntityDestroy { guid, unknown0: true }));
@@ -675,6 +680,8 @@ impl Players {
             state.update_creatures(game, now);
         }
         state.respawn(now);
+        state.expire_loot(now);
+        state.expire_buybacks(now);
     }
 }
 

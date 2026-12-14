@@ -134,7 +134,9 @@ impl Servers {
             .await
             .unwrap()
             .with_commands(commands)
-            .with_world_store(world_entities.clone());
+            .with_world_store(world_entities.clone())
+            .await
+            .unwrap();
         tokio::spawn(starcore_world::serve(world_listener, world_state, shutdown.clone()));
         Self { store, characters, world_entities, account_id, other_account_id, sts, auth, world, shutdown }
     }
