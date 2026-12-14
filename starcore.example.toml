@@ -52,6 +52,17 @@ password = ""
 name = "nexus_forever_friendship"
 max_connections = 8
 
+[database.group]
+# NexusForever's group database, where groups, their members, leaders and target markers are kept (StarCore writes
+# them there, like NexusForever's group server). Without this section, StarCore uses the character database's server
+# and credentials, with the name below.
+host = "127.0.0.1"
+port = 3306
+user = "nexusforever"
+password = ""
+name = "nexus_forever_group"
+max_connections = 8
+
 [sts]
 # STS server: password check (SRP6) and game tokens. The client connects to port 6600.
 enabled = true

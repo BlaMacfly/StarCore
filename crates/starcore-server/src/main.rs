@@ -17,7 +17,8 @@ use starcore_command::{Commands, Context as CommandContext, Shutdown};
 use starcore_database::rbac::role;
 use starcore_database::schema::{self, SchemaStatus};
 use starcore_database::{
-    AuthDatabase, AuthStore, CharacterDatabase, CharacterStore, ChatDatabase, FriendDatabase, WorldDatabase,
+    AuthDatabase, AuthStore, CharacterDatabase, CharacterStore, ChatDatabase, FriendDatabase, GroupDatabase,
+    WorldDatabase,
 };
 use starcore_locale::Language;
 use starcore_world::GameData;
@@ -153,6 +154,13 @@ async fn connect_friendship(config: &Config) -> anyhow::Result<FriendDatabase> {
         .with_context(|| format!("cannot connect to the friendship database {} on {}:{}", db.name, db.host, db.port))
 }
 
+async fn connect_group(config: &Config) -> anyhow::Result<GroupDatabase> {
+    let db = config.database.group();
+    GroupDatabase::connect(&db)
+        .await
+        .with_context(|| format!("cannot connect to the group database {} on {}:{}", db.name, db.host, db.port))
+}
+
 /// A schema older than expected is an error; a newer one only a warning.
 fn require_schema(what: &str, expected: &str, status: SchemaStatus) -> anyhow::Result<()> {
     match status {
@@ -205,12 +213,20 @@ async fn connect_friendship_checked(config: &Config) -> anyhow::Result<FriendDat
     Ok(database)
 }
 
+async fn connect_group_checked(config: &Config) -> anyhow::Result<GroupDatabase> {
+    let database = connect_group(config).await?;
+    let status = database.check_schema().await.context("cannot read the group database migrations")?;
+    require_schema("group", schema::GROUP_MIGRATION, status)?;
+    Ok(database)
+}
+
 /// What the world server needs besides the auth database.
 struct WorldResources {
     characters: CharacterDatabase,
     world: WorldDatabase,
     chat: ChatDatabase,
     friendship: FriendDatabase,
+    group: GroupDatabase,
     game: Arc<GameData>,
 }
 
@@ -235,6 +251,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
             world: connect_world_checked(&config).await?,
             chat: connect_chat_checked(&config).await?,
             friendship: connect_friendship_checked(&config).await?,
+            group: connect_group_checked(&config).await?,
             game: Arc::new(load_game_data(&config)?),
         })
     } else {
@@ -282,7 +299,10 @@ async fn run(config: Config) -> anyhow::Result<()> {
         .context("cannot read the chat database")?
         .with_friend_store(resources.friendship.clone())
         .await
-        .context("cannot read the friendship database")?;
+        .context("cannot read the friendship database")?
+        .with_group_store(resources.group.clone())
+        .await
+        .context("cannot read the group database")?;
         servers.spawn(starcore_world::serve(listener, state, shutdown.clone()));
     }
     if config.soap.enabled {
@@ -310,6 +330,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
         resources.world.pool().close().await;
         resources.chat.pool().close().await;
         resources.friendship.pool().close().await;
+        resources.group.pool().close().await;
     }
     Ok(())
 }
@@ -401,6 +422,12 @@ async fn check(config: &Config) -> anyhow::Result<()> {
         println!(
             "  friendships (friendship): {friendships}; account friendships (friendship_account): {account_friendships}"
         );
+        let group = connect_group(config).await?;
+        let db = config.database.group();
+        println!("Group database {} on {}:{}: connected.", db.name, db.host, db.port);
+        print_schema(schema::GROUP_MIGRATION, group.check_schema().await?)?;
+        let (groups, members) = group.group_counts().await?;
+        println!("  groups (group): {groups}; members (group_member): {members}");
         let game = load_game_data(config)?;
         println!("Game tables in {}: loaded ({} items).", config.world.data_directory.display(), game.items.len());
     }
