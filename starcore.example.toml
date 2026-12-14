@@ -30,6 +30,17 @@ password = ""
 name = "nexus_forever_world"
 max_connections = 8
 
+[database.chat]
+# NexusForever's chat database, where the custom chat channels are kept (StarCore writes their members, owners and
+# passwords there, like NexusForever's chat server). Without this section, StarCore uses the character database's
+# server and credentials, with the name below.
+host = "127.0.0.1"
+port = 3306
+user = "nexusforever"
+password = ""
+name = "nexus_forever_chat"
+max_connections = 8
+
 [sts]
 # STS server: password check (SRP6) and game tokens. The client connects to port 6600.
 enabled = true

@@ -16,7 +16,7 @@ use config::Config;
 use starcore_command::{Commands, Context as CommandContext, Shutdown};
 use starcore_database::rbac::role;
 use starcore_database::schema::{self, SchemaStatus};
-use starcore_database::{AuthDatabase, AuthStore, CharacterDatabase, CharacterStore, WorldDatabase};
+use starcore_database::{AuthDatabase, AuthStore, CharacterDatabase, CharacterStore, ChatDatabase, WorldDatabase};
 use starcore_locale::Language;
 use starcore_world::GameData;
 use std::collections::BTreeSet;
@@ -137,6 +137,13 @@ async fn connect_world(config: &Config) -> anyhow::Result<WorldDatabase> {
         .with_context(|| format!("cannot connect to the world database {} on {}:{}", db.name, db.host, db.port))
 }
 
+async fn connect_chat(config: &Config) -> anyhow::Result<ChatDatabase> {
+    let db = config.database.chat();
+    ChatDatabase::connect(&db)
+        .await
+        .with_context(|| format!("cannot connect to the chat database {} on {}:{}", db.name, db.host, db.port))
+}
+
 /// A schema older than expected is an error; a newer one only a warning.
 fn require_schema(what: &str, expected: &str, status: SchemaStatus) -> anyhow::Result<()> {
     match status {
@@ -175,6 +182,13 @@ async fn connect_world_checked(config: &Config) -> anyhow::Result<WorldDatabase>
     Ok(database)
 }
 
+async fn connect_chat_checked(config: &Config) -> anyhow::Result<ChatDatabase> {
+    let database = connect_chat(config).await?;
+    let status = database.check_schema().await.context("cannot read the chat database migrations")?;
+    require_schema("chat", schema::CHAT_MIGRATION, status)?;
+    Ok(database)
+}
+
 fn load_game_data(config: &Config) -> anyhow::Result<GameData> {
     let tbl = config.world.data_directory.join("tbl");
     let started = std::time::Instant::now();
@@ -192,13 +206,15 @@ async fn run(config: Config) -> anyhow::Result<()> {
     let database = connect_checked(&config).await?;
     let world = if config.world.enabled {
         let characters = connect_character_checked(&config).await?;
-        Some((characters, connect_world_checked(&config).await?, Arc::new(load_game_data(&config)?)))
+        let world_database = connect_world_checked(&config).await?;
+        let chat = connect_chat_checked(&config).await?;
+        Some((characters, world_database, chat, Arc::new(load_game_data(&config)?)))
     } else {
         None
     };
     let shutdown = CancellationToken::new();
     let mut commands = Commands::new(database.clone(), config.world.default_role, Shutdown::new(shutdown.clone()));
-    if let Some((_, _, game)) = &world {
+    if let Some((_, _, _, game)) = &world {
         let mut currencies: Vec<(u32, String)> =
             game.currencies.iter().map(|(&id, entry)| (id, entry.description.clone())).collect();
         currencies.sort_unstable();
@@ -217,7 +233,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
             .with_context(|| format!("cannot listen on {}", config.auth.bind))?;
         servers.spawn(starcore_auth::serve(listener, database.clone(), config.auth.server_config(), shutdown.clone()));
     }
-    if let Some((characters, world_database, game)) = &world {
+    if let Some((characters, world_database, chat, game)) = &world {
         let listener = TcpListener::bind(config.world.bind)
             .await
             .with_context(|| format!("cannot listen on {}", config.world.bind))?;
@@ -232,7 +248,10 @@ async fn run(config: Config) -> anyhow::Result<()> {
         .with_commands(commands.clone())
         .with_world_store(world_database.clone())
         .await
-        .context("cannot read the world database's loot")?;
+        .context("cannot read the world database's loot")?
+        .with_chat_store(chat.clone())
+        .await
+        .context("cannot read the chat database")?;
         servers.spawn(starcore_world::serve(listener, state, shutdown.clone()));
     }
     if config.soap.enabled {
@@ -255,9 +274,10 @@ async fn run(config: Config) -> anyhow::Result<()> {
     shutdown.cancel();
     while servers.join_next().await.is_some() {}
     database.pool().close().await;
-    if let Some((characters, world_database, _)) = world {
+    if let Some((characters, world_database, chat, _)) = world {
         characters.pool().close().await;
         world_database.pool().close().await;
+        chat.pool().close().await;
     }
     Ok(())
 }
@@ -336,6 +356,11 @@ async fn check(config: &Config) -> anyhow::Result<()> {
         if entities == 0 {
             println!("  warning: the worlds will be empty (apply NexusForever.WorldDatabase's files)");
         }
+        let chat = connect_chat(config).await?;
+        let db = config.database.chat();
+        println!("Chat database {} on {}:{}: connected.", db.name, db.host, db.port);
+        print_schema(schema::CHAT_MIGRATION, chat.check_schema().await?)?;
+        println!("  custom chat channels (chat_channel): {}", chat.custom_channel_count().await?);
         let game = load_game_data(config)?;
         println!("Game tables in {}: loaded ({} items).", config.world.data_directory.display(), game.items.len());
     }
