@@ -473,12 +473,47 @@ Not yet: quests shared with a group, path missions, public events, contracts' da
 scripted events, the objectives NexusForever does not count either (escorts, scripted challenges); a call is checked
 again only when the character enters, levels or changes a quest's state.
 
-Next steps: the real client test of phases 2 to 4, then phase 5, social.
+Next steps: the real client test of phases 2 to 4; phase 5, social.
 
-### Phase 5 — Social
+### Phase 5 — Social *(in progress)*
 
 Chat channels and whispers, friends, groups, guilds, mail. NF's ChatServer, Friendship and GroupServer are folded into
 StarCore as modules, on their existing databases.
+
+Steps: (1) whispers, chat channels and `/who`; (2) friends; (3) groups; (4) guilds; (5) mail.
+
+Status (2026-12-14), step 1 done — whispers, chat channels and `/who`:
+
+- `starcore-protocol`: the chat channel messages (`ClientChatWhisper`, `ServerChatWhisperFail`, `ClientChatJoin`,
+  `ServerChatJoinResult`, `ServerChatJoin`, `ClientChatLeave`, `ServerChatLeave`, `ClientChatList`, `ServerChatList`,
+  `ClientChatKick`, `ClientChatModerator`, `ClientChatMute`, `ClientChatOwner`, `ClientChatPassword`,
+  `ServerChatAction`, `ServerChatZoneChange`) and `/who` (`ClientWhoRequest` with its criteria,
+  `ServerWhoResponse`), checked against NexusForever (new reference vectors).
+- `starcore-database`: `ChatStore` on NexusForever's chat database (`nexus_forever_chat`: `character`,
+  `chat_channel`, its members and owner); `[database.chat]` in `starcore.toml`, by default on the character database's
+  server; `starcore check` reports it.
+- `starcore-world`: the social side of the world (`social`), NexusForever's chat server folded in. Whispers to a
+  character of the same faction in the game; the realm's trade and nexus channels, joined on entering the world (and
+  created in the chat database when missing); custom channels created by joining them, with a password, an owner
+  (handed over to the first moderator, else the first member, when the owner leaves; disbanded when empty),
+  moderators, muted members, kicks and the member list, kept in the chat database, which a single task writes in the
+  order of the changes; NexusForever's answers to channels a character is not in (party, guild...), checks of names,
+  passwords and text; `/who` over the characters in the game (level, race, class, path, zone, name, faction, the
+  search box; groups of criteria; 50 at most, 10 requests a minute).
+- Tests: the channels, whispers and `/who` (unit); over TCP, a whisper, a custom channel with a password, its text and
+  the trade channel's, the member list, `/who`, a kick, the channel kept in the chat database and found again at the
+  next login; the chat database on MariaDB.
+
+Deliberate differences: the zone channel, StarCore's own (the characters in the same main zone, Algoroc, Thayd...,
+told by `ServerChatZoneChange` as they move; NexusForever answers that it is not implemented); members who leave a
+channel or are kicked are told (`ServerChatLeave`; NexusForever never sends it); text goes to the custom channel the
+client names (NexusForever: the character's first custom channel); `ServerChatJoin` carries the member's flags;
+names typed by players are compared ignoring case; the realm channels' members stay in memory (NexusForever writes
+them to the chat database at each login and logout); an empty `/who` criteria group matches nothing (NexusForever
+fails on it). Also fixed: `ServerChatAccept` carries NexusForever's premium tier (1) instead of 0.
+
+Not yet: friends, groups, guilds and the like (their channels answer that the character is not in one), mail, other
+realms (whispers and channels stay within this realm).
 
 ### Phase 6 — Content
 

@@ -17,7 +17,9 @@ serveurs peuvent se relayer sur les mêmes données.
 > **État : début du développement.** Les serveurs de connexion (STS et Auth), l'écran des personnages du serveur de
 > monde (connexion au royaume, liste, création et suppression des personnages, liste des royaumes) et les premiers pas
 > dans le monde fonctionnent : un personnage entre dans le monde, se déplace, voit les autres joueurs et les créatures
-> de la base monde de NexusForever, leur parle (dire, crier, emote), tape des commandes dans la discussion, déplace,
+> de la base monde de NexusForever, leur parle (dire, crier, emote), chuchote aux autres joueurs, discute dans les
+> canaux (les siens, commerce, nexus, celui de sa zone), trouve des joueurs avec `/who`, tape des commandes dans la
+> discussion, déplace,
 > porte, divise et détruit ses objets (les objets portés ajoutent leurs statistiques et se voient sur le personnage),
 > combat les créatures, qui attaquent, poursuivent et ripostent, gagne de l'expérience et des niveaux en les tuant,
 > ramasse leur butin (crédits et équipement), vend aux marchands et leur achète, prend des quêtes auprès de ceux qui les
@@ -91,9 +93,10 @@ cargo test -p starcore-data -p starcore-world --test client_data -- --include-ig
 
 ## Utilisation
 
-Copiez `starcore.example.toml` en `starcore.toml`, renseignez les connexions aux bases auth, personnages et monde de
-NexusForever (créées et migrées par NexusForever ; StarCore vérifie leur version de migration mais ne modifie jamais
-leur schéma ; sans section `[database.world]`, la base monde est cherchée sur le serveur de la base personnages) et
+Copiez `starcore.example.toml` en `starcore.toml`, renseignez les connexions aux bases auth, personnages, monde et
+discussion de NexusForever (créées et migrées par NexusForever ; StarCore vérifie leur version de migration mais ne
+modifie jamais leur schéma ; sans section `[database.world]` ou `[database.chat]`, ces bases sont cherchées sur le
+serveur de la base personnages) et
 `data_directory`, le dossier des données de jeu extraites. Puis :
 
 ```powershell
@@ -115,7 +118,9 @@ les migrations de NexusForever). Les mondes sont peuplés d'après la base monde
 [NexusForever.WorldDatabase](https://github.com/NexusForever/NexusForever.WorldDatabase) ; StarCore ne fait que la
 lire. Comme NexusForever, StarCore numérote les nouveaux personnages et objets à la suite
 des plus grands identifiants trouvés au démarrage : il doit donc être le seul serveur à créer des personnages dans
-cette base.
+cette base. Les canaux de discussion personnalisés (`/join nom [mot de passe]`) sont conservés dans la base de
+discussion de NexusForever, que StarCore lit au démarrage et met à jour quand les joueurs s'en servent, comme le
+serveur de discussion de NexusForever.
 
 ### Commandes : console et SOAP
 

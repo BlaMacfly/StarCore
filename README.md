@@ -17,7 +17,8 @@ swapped on the same data.
 > **Status: early development.** The login servers (STS and Auth), the world server's character screen (realm login,
 > character list, creation and deletion, realm list) and the first steps in the world work: a character enters the
 > world, moves, sees the other players and the creatures of NexusForever's world database, talks to them (say, yell,
-> emote), types commands in the chat, moves, wears, splits and destroys its items (worn items add their stats and
+> emote), whispers to other players, talks in chat channels (its own, trade, nexus, its zone's), finds players with
+> `/who`, types commands in the chat, moves, wears, splits and destroys its items (worn items add their stats and
 > show on the character), fights the creatures, which attack, chase and hit back, gains experience and levels for
 > them, takes their loot (credits and equipment), sells to vendors and buys from them, takes quests from those who
 > give them or from communicator calls, does them and hands them in for their rewards, dies and wakes up again, logs
@@ -87,9 +88,10 @@ cargo test -p starcore-data -p starcore-world --test client_data -- --include-ig
 
 ## Running
 
-Copy `starcore.example.toml` to `starcore.toml`, set the connections to NexusForever's auth, character and world
-databases (created and migrated by NexusForever; StarCore checks their migration version but never changes their
-schema; without `[database.world]`, the world database is looked for on the character database's server) and
+Copy `starcore.example.toml` to `starcore.toml`, set the connections to NexusForever's auth, character, world and
+chat databases (created and migrated by NexusForever; StarCore checks their migration version but never changes their
+schema; without `[database.world]` or `[database.chat]`, these databases are looked for on the character database's
+server) and
 `data_directory`, the folder of extracted game data. Then:
 
 ```powershell
@@ -109,7 +111,9 @@ New characters start where the `character_create` table of the character databas
 fill it). The worlds are peopled from the world database, filled by
 [NexusForever.WorldDatabase](https://github.com/NexusForever/NexusForever.WorldDatabase)'s files; StarCore only
 reads it. Like NexusForever, StarCore numbers new characters and items after the highest ids it finds at startup, so
-it must be the only server creating characters in that database.
+it must be the only server creating characters in that database. Custom chat channels (`/join name [password]`) are
+kept in NexusForever's chat database, which StarCore reads at startup and writes as players use them, as
+NexusForever's chat server does.
 
 ### Commands: console and SOAP
 
