@@ -10,6 +10,7 @@ use crate::inventory::{Creation, location};
 use crate::player::{PlayerState, entry_messages, packet};
 use crate::players::{Arrival, LOCAL_CHAT_RANGE, Movement};
 use crate::session::{Connection, Session, SessionError, World};
+use crate::spell::{charge_messages, player_unit};
 use chrono::Utc;
 use starcore_command::{Action, Context as CommandContext, Output};
 use starcore_database::rbac::permission;
@@ -20,11 +21,13 @@ use starcore_protocol::message::Packet;
 use starcore_protocol::messages::chat::{
     Channel, ChatFormat, ChatFormatModel, ClientChat, ServerChat, ServerChatAccept, ServerChatResult,
 };
+use starcore_protocol::messages::combat::ClientEntitySelect;
 use starcore_protocol::messages::entity::ClientEntityCommand;
 use starcore_protocol::messages::item::{ClientItemDelete, ClientItemMove, ClientItemSplit, reason};
 use starcore_protocol::messages::player::{
     ClientEnteredWorld, ClientLogoutRequest, ServerLogout, ServerLogoutUpdate, ServerPlayerEnteredWorld,
 };
+use starcore_protocol::messages::spell::{ClientCastSpell, ClientCastSpellContinuous, ClientSpellStopCast};
 use starcore_protocol::messages::world::{CharacterSelectResult, ServerCharacterSelectFail};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -100,6 +103,9 @@ where
     world.characters.set_online(character_id).await?;
     let player = PlayerState::new(&world.game, &world.base_properties, details, &world.ids);
     let character = &player.details.character;
+    let unit = player_unit(&world.game, &player.spells);
+    // `CharacterSpell.InitialiseAbilityCharges`, as the spells load: before anything else.
+    let charges = charge_messages(&unit);
     let (guid, own_entity) = world.players.enter(Arrival {
         account_id: account.id,
         character_id,
@@ -108,9 +114,11 @@ where
         entity: player.entity(0, world.config.realm_id),
         movement: Movement::new(character.location, player.details.rotation),
         outbox: session.outbox.clone(),
+        unit,
     });
     tracing::info!(character = character_id, name = %character.name, guid, world = world_id, "entering the world");
     let mut messages = entry_messages(&player, account, &world.game, guid, Utc::now(), world.config.day_length);
+    messages.before_entities.splice(0..0, charges);
     if !world.config.motd.is_empty() {
         // `Player.OnLogin`, before the guilds.
         let motd = packet(&chat_line(channel::REALM, "MOTD", &world.config.motd, 0));
@@ -181,6 +189,26 @@ where
             }
             local_chat(connection, world, account.is_game_master(), in_game, chat).await?;
         }
+        Some(Opcode::ClientCastSpell) => {
+            let (cast, _) = packet.decode::<ClientCastSpell>()?;
+            cast_ability(world, in_game, cast.bag_index);
+        }
+        Some(Opcode::ClientCastSpellContinuous) => {
+            let (cast, _) = packet.decode::<ClientCastSpellContinuous>()?;
+            // `CharacterSpell.Cast(buttonPressed)`: holding the button does not cast again yet.
+            if cast.button_pressed {
+                cast_ability(world, in_game, cast.bag_index);
+            }
+        }
+        Some(Opcode::ClientSpellStopCast) => {
+            let (stop, _) = packet.decode::<ClientSpellStopCast>()?;
+            // The client only sends cancelled and interrupted; NexusForever cancels either way.
+            world.players.cancel_cast(guid, stop.server_unique_id);
+        }
+        Some(Opcode::ClientEntitySelect) => {
+            let (select, _) = packet.decode::<ClientEntitySelect>()?;
+            world.players.select(guid, (select.guid > 0).then_some(select.guid));
+        }
         Some(Opcode::ClientItemMove) => {
             let (request, _) = packet.decode::<ClientItemMove>()?;
             let outcome = in_game.player.move_item(&world.game, guid, request.from, request.to);
@@ -237,6 +265,22 @@ where
         _ => tracing::debug!(opcode = format_args!("0x{:04X}", packet.opcode), "ignoring packet in game"),
     }
     Ok(())
+}
+
+/// A cast from the action bar: the ability item in that slot of the ability book (`ClientCastSpellHandler`). The
+/// target the client names is ignored, as NexusForever does.
+fn cast_ability<A, C>(world: &World<A, C>, in_game: &InGame, bag_index: u16)
+where
+    A: AuthStore,
+    C: CharacterStore,
+{
+    let item = in_game.player.ability_items.iter().find(|item| item.location.bag_index == u32::from(bag_index));
+    let Some(item) = item else {
+        // NexusForever logs an invalid packet.
+        tracing::debug!(bag_index, "cast from an empty ability slot");
+        return;
+    };
+    world.players.cast_ability(&world.game, in_game.guid, item.item2_id);
 }
 
 /// Carries out what a command asked for the player who typed it.

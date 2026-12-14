@@ -67,6 +67,15 @@ impl Spawn {
     pub fn property(&self, property: u8) -> Option<f32> {
         self.properties.iter().find(|p| p.property == property).map(|p| p.value)
     }
+
+    pub fn properties(&self) -> &[PropertyValue] {
+        &self.properties
+    }
+
+    /// `Faction1`, which decides whom it may attack.
+    pub fn faction1(&self) -> u16 {
+        self.entity.faction1
+    }
 }
 
 /// Why a world database entity was not spawned.
@@ -307,6 +316,23 @@ impl WorldEntities {
                         spawned.spawn.position.iter().zip(position).map(|(a, b)| (a - b) * (a - b)).sum();
                     if squared < range * range {
                         found.insert(spawned.guid);
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// The entities standing on the ground between `low` (included) and `high` (excluded), as (x, z).
+    pub fn within(&self, low: [f32; 2], high: [f32; 2]) -> Vec<(u32, &Spawn)> {
+        let mut found = Vec::new();
+        for cell_x in cell(low[0])..=cell(high[0]) {
+            for cell_z in cell(low[1])..=cell(high[1]) {
+                for &i in self.cells.get(&(cell_x, cell_z)).into_iter().flatten() {
+                    let spawned = &self.entities[i];
+                    let [x, _, z] = spawned.spawn.position;
+                    if x >= low[0] && x < high[0] && z >= low[1] && z < high[1] {
+                        found.push((spawned.guid, &spawned.spawn));
                     }
                 }
             }

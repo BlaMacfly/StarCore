@@ -153,6 +153,98 @@ fn every_class_enters_the_world() {
     assert!(found >= 100, "{found} worlds have a base map");
 }
 
+/// A level 1 character of each class casts each of its abilities, one world each, at a level 1 creature standing in
+/// front of it, as the world updates: every ability resolves, and each class has some that hit.
+#[test]
+#[ignore = "needs client data: set STARCORE_TEST_DATA and run with --include-ignored"]
+fn every_class_fights_with_its_level_one_abilities() {
+    use starcore_database::{CharacterDetails, StartLocation};
+    use starcore_protocol::messages::world::ClientCharacterCreate;
+    use starcore_world::character_create::{Ids, build, start_locations};
+    use starcore_world::entities::spawns;
+    use starcore_world::player::PlayerState;
+    use starcore_world::players::{Arrival, Movement, Players};
+    use starcore_world::spell::player_unit;
+    use std::time::{Duration, Instant};
+
+    let game = GameData::load(&tbl_dir()).unwrap();
+    let rows = game
+        .creation
+        .values()
+        .map(|e| StartLocation {
+            race: e.race_id as u8,
+            faction: e.faction_id as u16,
+            creation_start: e.start as u8,
+            ..Default::default()
+        })
+        .collect();
+    let starts = start_locations(rows);
+    let ids = Ids::default();
+    // A creature of no faction (neutral to everyone), 3 in front of the player.
+    let mut creatures: Vec<u32> = game.creatures.keys().copied().collect();
+    creatures.sort_unstable();
+    let creature = WorldEntity {
+        id: 1,
+        entity_type: entity_type::NON_PLAYER,
+        creature: creatures[creatures.len() / 2],
+        world: 870,
+        position: [0.0, 0.0, -3.0],
+        stats: vec![(10, 1.0)],
+        ..Default::default()
+    };
+    let mut classes = std::collections::BTreeMap::new();
+    for (&id, entry) in game.creation.iter().filter(|(_, e)| e.start == 4) {
+        if classes.contains_key(&entry.class_id) {
+            continue;
+        }
+        let request = ClientCharacterCreate {
+            character_creation_id: id,
+            name: "Jean Dupont".into(),
+            path: 1,
+            ..Default::default()
+        };
+        let Ok(character) = build(&game, &starts, &ids, 1, &request, entry) else { continue };
+        let details = CharacterDetails { character, active_costume_index: -1, ..Default::default() };
+        let player = PlayerState::new(&game, &[], details, &ids);
+        let mut hits = 0;
+        for &(base, tier) in &player.spells {
+            assert!(game.spells.spell(base, tier).is_some(), "class {}: spell {base} tier {tier}", entry.class_id);
+            let players = Players::new();
+            let (spawned, left_out) = spawns(&game, std::slice::from_ref(&creature));
+            assert!(left_out.is_empty());
+            players.add_world(870, spawned);
+            let (outbox, _inbox) = tokio::sync::mpsc::unbounded_channel();
+            let arrival = Arrival {
+                account_id: 1,
+                character_id: 1,
+                world_id: 870,
+                path: 1,
+                entity: player.entity(0, 1),
+                movement: Movement::new([0.0; 3], [0.0; 3]),
+                outbox,
+                unit: player_unit(&game, &player.spells),
+            };
+            let (guid, _) = players.enter(arrival);
+            let target = players.seen_entities(guid)[0];
+            let full = players.unit_status(target).unwrap().0;
+            assert!(full > 0);
+            let mut now = Instant::now();
+            players.cast_ability_at(&game, guid, base, now);
+            // Cast times, then proxies, run over a few updates.
+            for _ in 0..20 {
+                now += Duration::from_millis(500);
+                players.tick(&game, now);
+            }
+            if players.unit_status(target).unwrap().0 < full {
+                hits += 1;
+            }
+        }
+        classes.insert(entry.class_id, (player.spells.len(), hits));
+    }
+    assert_eq!(classes.len(), game.classes.len(), "a level 1 character of every class");
+    assert!(classes.values().all(|&(_, hits)| hits > 0), "abilities that hit, by class: {classes:?}");
+}
+
 /// The packet a client would read: written, then read back as the client's test double does.
 fn sent_and_read(create: &ServerEntityCreate) -> ServerEntityCreate {
     let inner = inner_packet(create);

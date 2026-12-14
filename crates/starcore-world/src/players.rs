@@ -6,15 +6,19 @@
 //! ([`WorldEntities`]), which gives the same result. Everything one connection sends another goes through the other's
 //! [`Outbox`] as an inner packet, which that connection encrypts with its own keys.
 
+use crate::combat::{REGEN_INTERVAL, Unit, keep_combat_stats};
+use crate::damage::Rng;
 use crate::entities::{Spawn, WorldEntities};
+use crate::game_data::GameData;
 use crate::player::packet;
+use crate::spell::Spell;
 use starcore_protocol::messages::entity::{
     EntityCommand, PackedF32, PackedVector3, ServerEntityCommand, ServerEntityCreate, ServerEntityDestroy,
     ServerPlayerChanged, ServerSetUnitPathType,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 /// `BaseMap.DefaultVisionRange`.
@@ -137,26 +141,28 @@ pub struct Arrival {
     pub entity: ServerEntityCreate,
     pub movement: Movement,
     pub outbox: Outbox,
+    /// Its spells and charges ([`crate::spell::player_unit`]).
+    pub unit: Unit,
 }
 
 #[derive(Debug)]
-struct Present {
-    account_id: u32,
-    character_id: u64,
-    world_id: u16,
-    path: u8,
-    entity: ServerEntityCreate,
-    movement: Movement,
+pub(crate) struct Present {
+    pub account_id: u32,
+    pub character_id: u64,
+    pub world_id: u16,
+    pub path: u8,
+    pub entity: ServerEntityCreate,
+    pub movement: Movement,
     /// The entity's time counts from here (`TimeCommandGroup`, reset when the entity is created).
-    entered: Instant,
+    pub entered: Instant,
     /// The players it sees.
-    visible: HashSet<u32>,
+    pub visible: HashSet<u32>,
     /// The world entities it sees.
-    seen_entities: HashSet<u32>,
-    outbox: Outbox,
+    pub seen_entities: HashSet<u32>,
+    pub outbox: Outbox,
     /// While the player enters: what it is sent, which [`Players::enter`] returns instead of the outbox, so that the
     /// entities it sees come before the rest of the entry, as with NexusForever.
-    held: Option<Vec<Packet>>,
+    pub held: Option<Vec<Packet>>,
 }
 
 impl Present {
@@ -170,7 +176,7 @@ impl Present {
         ServerEntityCreate { guid, time: self.time(), commands: self.movement.commands(), ..self.entity.clone() }
     }
 
-    fn send(&mut self, packet: &Packet) {
+    pub(crate) fn send(&mut self, packet: &Packet) {
         match &mut self.held {
             Some(held) => held.push(packet.clone()),
             // A connection that has gone has nobody left to tell.
@@ -180,11 +186,22 @@ impl Present {
 }
 
 #[derive(Debug, Default)]
-struct State {
-    last_guid: u32,
-    players: HashMap<u32, Present>,
+pub(crate) struct State {
+    pub last_guid: u32,
+    pub players: HashMap<u32, Present>,
     /// The entities of the worlds loaded so far.
-    worlds: HashMap<u16, WorldEntities>,
+    pub worlds: HashMap<u16, WorldEntities>,
+    /// The combat state of the players, and of the creatures combat touched.
+    pub units: HashMap<u32, Unit>,
+    /// The spells being cast, in the order they started.
+    pub spells: Vec<Spell>,
+    /// `GlobalSpellManager`'s counters.
+    pub last_casting_id: u32,
+    pub last_effect_id: u32,
+    pub rng: Rng,
+    pub last_tick: Option<Instant>,
+    /// Time towards the next regeneration.
+    pub regen: Duration,
 }
 
 impl State {
@@ -243,6 +260,7 @@ impl State {
         appearing.sort_unstable();
         leaving.sort_unstable();
         for other in leaving {
+            self.lose_sight(guid, other);
             self.hide(guid, other);
             self.hide(other, guid);
         }
@@ -256,20 +274,29 @@ impl State {
     /// The world entities a player sees: `Player.AddVisible` sends their `ServerEntityCreate`, `RemoveVisible` a
     /// `ServerEntityDestroy`.
     fn update_entity_visibility(&mut self, guid: u32) {
-        let State { players, worlds, .. } = self;
-        let Some(me) = players.get_mut(&guid) else { return };
-        let Some(world) = worlds.get(&me.world_id) else { return };
+        let Some(me) = self.players.get(&guid) else { return };
+        let Some(world) = self.worlds.get(&me.world_id) else { return };
         let now = world.in_range(me.movement.position, VISION_RANGE);
         let mut leaving: Vec<u32> = me.seen_entities.difference(&now).copied().collect();
         let mut appearing: Vec<u32> = now.difference(&me.seen_entities).copied().collect();
         leaving.sort_unstable();
         appearing.sort_unstable();
         for entity in leaving {
-            me.seen_entities.remove(&entity);
-            me.send(&shared(packet(&ServerEntityDestroy { guid: entity, unknown0: true })));
+            self.lose_sight(guid, entity);
+            if let Some(me) = self.players.get_mut(&guid) {
+                me.seen_entities.remove(&entity);
+                me.send(&shared(packet(&ServerEntityDestroy { guid: entity, unknown0: true })));
+            }
         }
+        let State { players, worlds, units, .. } = self;
+        let Some(me) = players.get_mut(&guid) else { return };
+        let Some(world) = worlds.get(&me.world_id) else { return };
         for entity in appearing {
-            if let Some(create) = world.create(entity) {
+            if let Some(mut create) = world.create(entity) {
+                // As combat left it.
+                if let Some(stats) = units.get(&entity).and_then(|u| u.stats.as_ref()) {
+                    create.stats.clone_from(stats);
+                }
                 me.send(&shared(packet(&create)));
                 me.seen_entities.insert(entity);
             }
@@ -288,7 +315,7 @@ impl Players {
         Self::default()
     }
 
-    fn state(&self) -> MutexGuard<'_, State> {
+    pub(crate) fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
@@ -360,6 +387,7 @@ impl Players {
             outbox: arrival.outbox,
             held: Some(Vec::new()),
         };
+        state.units.insert(guid, arrival.unit);
         let mut own: Vec<Packet> = vec![
             shared(packet(&present.create(guid))),
             shared(packet(&ServerSetUnitPathType { unit_id: guid, path: present.path })),
@@ -434,6 +462,8 @@ impl Players {
     pub fn update(&self, guid: u32, entity: ServerEntityCreate, messages: Vec<Vec<u8>>) {
         let mut state = self.state();
         let Some(me) = state.players.get_mut(&guid) else { return };
+        let mut entity = entity;
+        keep_combat_stats(&me.entity.stats, &mut entity.stats);
         me.entity = entity;
         let viewers: Vec<u32> = me.visible.iter().copied().collect();
         for message in messages.into_iter().map(shared) {
@@ -453,6 +483,7 @@ impl Players {
     /// Takes a player out of the game; those who saw it are told. Returns where it was.
     pub fn leave(&self, guid: u32) -> Option<(u16, Movement)> {
         let mut state = self.state();
+        state.remove_unit(guid);
         let present = state.players.remove(&guid)?;
         let destroy = shared(packet(&ServerEntityDestroy { guid, unknown0: true }));
         for other in &present.visible {
@@ -462,6 +493,52 @@ impl Players {
             }
         }
         Some((present.world_id, present.movement))
+    }
+
+    /// A player casts one of its abilities, by `Spell4Base` id.
+    pub fn cast_ability(&self, game: &GameData, guid: u32, base: u32) {
+        self.cast_ability_at(game, guid, base, Instant::now());
+    }
+
+    /// [`Self::cast_ability`] at a given time, for tests that run the clock themselves.
+    pub fn cast_ability_at(&self, game: &GameData, guid: u32, base: u32, now: Instant) {
+        self.state().cast_ability(game, guid, base, now);
+    }
+
+    /// A player stops one of its casts.
+    pub fn cancel_cast(&self, guid: u32, casting_id: u32) {
+        self.state().cancel_cast(guid, casting_id);
+    }
+
+    /// A player selects a target, or none.
+    pub fn select(&self, guid: u32, target: Option<u32>) {
+        self.state().set_target(guid, target);
+    }
+
+    /// Health, shields and threat as they stand, for tests and commands: (health, shield, in combat, dead).
+    pub fn unit_status(&self, guid: u32) -> Option<(u32, u32, bool, bool)> {
+        let state = self.state();
+        state.kind(guid)?;
+        let unit = state.units.get(&guid);
+        let in_combat = unit.is_some_and(|u| u.in_combat);
+        Some((state.health(guid), state.shield(guid), in_combat, !state.is_alive(guid)))
+    }
+
+    /// The world's update (NexusForever's map and entity updates): spells whose cast time is over execute, health and
+    /// shields come back, charges too, and dead creatures nobody sees come back after a while.
+    pub fn tick(&self, game: &GameData, now: Instant) {
+        let mut state = self.state();
+        let elapsed = state.last_tick.map_or(Duration::ZERO, |last| now.saturating_duration_since(last));
+        state.last_tick = Some(now);
+        state.execute_due(game, now);
+        state.recharge(elapsed);
+        state.regen += elapsed;
+        // `UpdateTimer.Reset`: what went past the interval is lost.
+        if state.regen >= REGEN_INTERVAL {
+            state.regen = Duration::ZERO;
+            state.regenerate();
+        }
+        state.respawn(now);
     }
 }
 
@@ -482,6 +559,7 @@ mod tests {
             entity: ServerEntityCreate::default(),
             movement: Movement::new(position, [0.0; 3]),
             outbox,
+            unit: Unit::default(),
         };
         let (guid, own) = players.enter(arrival);
         assert_eq!(

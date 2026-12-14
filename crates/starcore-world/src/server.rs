@@ -3,14 +3,19 @@
 use crate::session::{self, World};
 use starcore_database::{AuthStore, CharacterStore};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
+use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::Instrument;
 
 /// The port the auth server sends clients to by default (`server` table).
 pub const DEFAULT_PORT: u16 = 24000;
+
+/// How often the world updates: spells, regeneration, charges. NexusForever updates as fast as it can, with a
+/// millisecond's sleep in between.
+pub const UPDATE_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Accepts world connections until `shutdown` is cancelled, then waits for the open connections to close.
 pub async fn serve<A: AuthStore, C: CharacterStore>(
@@ -23,6 +28,20 @@ pub async fn serve<A: AuthStore, C: CharacterStore>(
     if let Ok(address) = listener.local_addr() {
         tracing::info!(%address, realm = world.config.realm_id, "world server listening");
     }
+    let updates = {
+        let (world, shutdown) = (world.clone(), shutdown.clone());
+        async move {
+            let mut interval = tokio::time::interval(UPDATE_INTERVAL);
+            interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    () = shutdown.cancelled() => break,
+                    _ = interval.tick() => world.players.tick(&world.game, Instant::now()),
+                }
+            }
+        }
+    };
+    tracker.spawn(updates.instrument(tracing::info_span!("world update")));
     loop {
         tokio::select! {
             () = shutdown.cancelled() => break,

@@ -13,14 +13,16 @@
 //! - [`entities`]: what the maps spawn from the world database (creatures, doors, mailboxes...);
 //! - [`players`]: the characters in the world and the entities around them, who sees whom and what, movement and
 //!   local chat;
-//! - [`telegraph`]: the shapes spells hit; [`damage`]: how much they deal;
-//! - [`game`]: a character in the world: entry, movement, chat, commands, inventory, logout and save;
+//! - [`spell`]: casting spells; [`telegraph`]: the shapes they hit; [`damage`]: how much they deal; [`combat`]:
+//!   targets, threat, damage taken, death and regeneration;
+//! - [`game`]: a character in the world: entry, movement, chat, commands, inventory, spells, logout and save;
 //! - [`session`], [`server`]: connections.
 
 pub mod account;
 pub mod character_create;
 pub mod character_delete;
 pub mod character_list;
+pub mod combat;
 pub mod customisation;
 pub mod damage;
 pub mod entities;
@@ -37,6 +39,7 @@ pub mod players;
 pub mod realm_list;
 pub mod server;
 pub mod session;
+pub mod spell;
 pub mod spell_data;
 pub mod telegraph;
 
