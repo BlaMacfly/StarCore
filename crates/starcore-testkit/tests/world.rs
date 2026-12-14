@@ -1,21 +1,24 @@
 //! The whole login down to the character screen, over TCP on ephemeral ports: STS, Auth, then the world server;
 //! then character creation and deletion, two players meeting in the game, the creatures of the world database, a
 //! player's items, a fight, creatures fighting back, death and resurrection, experience and levels, loot and vendors,
-//! quests.
+//! quests, whispers, chat channels and `/who`.
 
 use starcore_auth::AuthConfig;
 use starcore_command::{Commands, Shutdown};
 use starcore_crypto::srp6::generate_salt_and_verifier;
 use starcore_database::rbac::{permission, role};
 use starcore_database::{
-    AuthStore, CharacterSummary, DeletionBlockers, LogoutSave, LootGroup, LootItem, LootTables, MemoryAuthStore,
-    MemoryCharacterStore, MemoryWorldStore, Realm, RealmMessageRow, StartLocation, Vendor, VendorItem, WorldEntity,
+    AuthStore, CharacterSummary, ChatCharacter, DeletionBlockers, LogoutSave, LootGroup, LootItem, LootTables,
+    MemoryAuthStore, MemoryCharacterStore, MemoryChatStore, MemoryWorldStore, Realm, RealmMessageRow, StartLocation,
+    Vendor, VendorItem, WorldEntity,
 };
 use starcore_protocol::Opcode;
 use starcore_protocol::message::{Packet, ServerMessageRead};
 use starcore_protocol::messages::auth::ServerRealmInfo;
 use starcore_protocol::messages::chat::{
-    Channel, ChatFormatModel, ClientChat, ServerChat, ServerChatAccept, ServerChatResult,
+    Channel, ChatFormatModel, ClientChat, ClientChatJoin, ClientChatKick, ClientChatList, ClientChatWhisper,
+    ServerChat, ServerChatAccept, ServerChatAction, ServerChatJoin, ServerChatJoinResult, ServerChatLeave,
+    ServerChatList, ServerChatResult, ServerChatWhisperFail, chat_action, chat_result, leave_reason, member_flags,
 };
 use starcore_protocol::messages::combat::{
     ClientEntitySelect, ServerEntityAggroSwitch, ServerEntityDeathState, ServerPlayerHealthUpdate,
@@ -47,6 +50,7 @@ use starcore_protocol::messages::vendor::{
     ServerBuybackItemRemoved, ServerBuybackItemUpdated, ServerBuybackItems, ServerChannelUpdateLoot,
     ServerCombatReward, ServerGenericError, ServerVendorItemsUpdated, generic_error, interaction,
 };
+use starcore_protocol::messages::who::{ClientWhoRequest, ServerWhoResponse, WhoParameter, who_result};
 use starcore_protocol::messages::world::{
     AccountTier, CharacterModifyResult, CharacterSelectResult, ClientCharacterCreate, Customisations, RealmStatus,
 };
@@ -83,6 +87,8 @@ struct Servers {
     characters: MemoryCharacterStore,
     /// The world database: empty until a test fills it, before the first player enters.
     world_entities: MemoryWorldStore,
+    /// The chat database.
+    chat: MemoryChatStore,
     account_id: u32,
     other_account_id: u32,
     sts: SocketAddr,
@@ -156,15 +162,19 @@ impl Servers {
         let commands = Commands::new(store.clone(), role::PLAYER, Shutdown::new(shutdown.clone()));
         let world_entities = MemoryWorldStore::new();
         world_entities.set_loot(loot);
+        let chat = MemoryChatStore::new();
         let world_state = World::new(store.clone(), characters.clone(), Arc::new(game), config)
             .await
             .unwrap()
             .with_commands(commands)
             .with_world_store(world_entities.clone())
             .await
+            .unwrap()
+            .with_chat_store(chat.clone())
+            .await
             .unwrap();
         tokio::spawn(starcore_world::serve(world_listener, world_state, shutdown.clone()));
-        Self { store, characters, world_entities, account_id, other_account_id, sts, auth, world, shutdown }
+        Self { store, characters, world_entities, chat, account_id, other_account_id, sts, auth, world, shutdown }
     }
 
     /// STS then Auth: the realm hand-off.
@@ -597,6 +607,142 @@ async fn two_players_meet_in_the_world() {
     // A client that disconnects leaves the game too, saved where it was.
     drop(second);
     assert_eq!(saved(&servers.characters, 2).await.position.location, moved);
+}
+
+fn custom(chat_id: u64) -> Channel {
+    Channel { channel_type: channel::CUSTOM, chat_id }
+}
+
+fn chat(channel: Channel, text: &str, chat_message_id: u16) -> ClientChat {
+    ClientChat { channel, message: text.into(), chat_message_id, ..Default::default() }
+}
+
+fn join(name: &str, password: &str) -> ClientChatJoin {
+    ClientChatJoin { channel_type: channel::CUSTOM, name: name.into(), password: password.into(), order: 1 }
+}
+
+/// What the chat database knows of a character, once the world has written it.
+async fn chat_online(chat: &MemoryChatStore, character_id: u64, online: bool) {
+    let character = ChatCharacter { character_id, realm_id: 1 };
+    for _ in 0..250 {
+        if chat.character(character).is_some_and(|c| c.online == online) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("character {character_id} not written online: {online}");
+}
+
+#[tokio::test]
+async fn players_whisper_share_channels_and_find_each_other() {
+    let servers = Servers::start().await;
+    let mut first = servers.world_client().await;
+    first.create_character(&create(1, "Étoile Filante")).await.unwrap();
+    let mut second = servers.world_client_for(OTHER_EMAIL).await;
+    second.create_character(&create(1, "Gamma Ray")).await.unwrap();
+    first.enter_world(1).await.unwrap();
+    first.send(&ClientEnteredWorld { world_zone_id: 0 }).await.unwrap();
+    first.expect::<ServerPlayerEnteredWorld>().await.unwrap();
+    second.enter_world(2).await.unwrap();
+    second_arrival(&mut first).await;
+    second.send(&ClientEnteredWorld { world_zone_id: 0 }).await.unwrap();
+    second.expect::<ServerPlayerEnteredWorld>().await.unwrap();
+    chat_online(&servers.chat, 2, true).await;
+    let realm_channels: Vec<(u64, u16)> = servers.chat.channels().iter().map(|c| (c.chat_id, c.channel_type)).collect();
+    assert_eq!(realm_channels, [(1, channel::TRADE), (2, channel::NEXUS)], "created as the world started");
+
+    // A whisper, named after its recipient; nobody of that name.
+    let whisper = |to: &str| ClientChatWhisper {
+        to_name: to.into(),
+        message: "Psst !".into(),
+        chat_message_id: 4,
+        ..Default::default()
+    };
+    second.send(&whisper("étoile filante")).await.unwrap();
+    let accepted: ServerChatAccept = second.expect().await.unwrap();
+    assert_eq!((accepted.sender_name.as_str(), accepted.chat_message_id), ("Étoile Filante", 4));
+    let heard: ServerChat = first.expect().await.unwrap();
+    assert_eq!(
+        (heard.channel.channel_type, heard.from_name.as_str(), heard.text.as_str()),
+        (channel::WHISPER, "Gamma Ray", "Psst !")
+    );
+    second.send(&whisper("Personne")).await.unwrap();
+    let failed: ServerChatWhisperFail = second.expect().await.unwrap();
+    assert_eq!((failed.character_to.as_str(), failed.chat_message_id), ("Personne", 4));
+
+    // A custom channel with a password: created by the first player, who owns it.
+    first.send(&join("Rôlistes", "secret")).await.unwrap();
+    let joined: ServerChatJoin = first.expect().await.unwrap();
+    assert_eq!(
+        (joined.channel, joined.flags, joined.member_count, joined.order),
+        (custom(3), member_flags::OWNER, 1, 1)
+    );
+    second.send(&join("rôlistes", "faux")).await.unwrap();
+    let refused: ServerChatJoinResult = second.expect().await.unwrap();
+    assert_eq!(refused.result, chat_result::BAD_PASSWORD);
+    second.send(&join("rôlistes", "secret")).await.unwrap();
+    let joined: ServerChatJoin = second.expect().await.unwrap();
+    assert_eq!((joined.channel, joined.name.as_str(), joined.member_count), (custom(3), "Rôlistes", 2));
+
+    // Its text, then the trade channel's, reach the other player.
+    first.send(&chat(custom(3), "Bonjour", 5)).await.unwrap();
+    assert_eq!(first.expect::<ServerChatAccept>().await.unwrap().chat_message_id, 5);
+    let heard: ServerChat = second.expect().await.unwrap();
+    assert_eq!(
+        (heard.channel, heard.from_name.as_str(), heard.text.as_str()),
+        (custom(3), "Étoile Filante", "Bonjour")
+    );
+    second.send(&chat(Channel { channel_type: channel::TRADE, chat_id: 0 }, "À vendre", 6)).await.unwrap();
+    second.expect::<ServerChatAccept>().await.unwrap();
+    let heard: ServerChat = first.expect().await.unwrap();
+    assert_eq!((heard.channel.channel_type, heard.text.as_str()), (channel::TRADE, "À vendre"));
+    // No map here, so no zone channel; and no party yet.
+    for (channel_type, result) in
+        [(channel::ZONE, chat_result::DOESNT_EXIST), (channel::PARTY, chat_result::NOT_IN_GROUP)]
+    {
+        first.send(&chat(Channel { channel_type, chat_id: 0 }, "Hé", 7)).await.unwrap();
+        assert_eq!(first.expect::<ServerChatResult>().await.unwrap().chat_result, result);
+    }
+
+    // The members, then `/who`: everyone, then the level 1 characters whose name has "gamma".
+    first.send(&ClientChatList { channel: custom(3) }).await.unwrap();
+    let list: ServerChatList = first.expect().await.unwrap();
+    assert_eq!(list.members.0, [("Étoile Filante".into(), member_flags::OWNER), ("Gamma Ray".into(), 0)]);
+    first.send(&ClientWhoRequest::default()).await.unwrap();
+    let who: ServerWhoResponse = first.expect().await.unwrap();
+    let found: Vec<(&str, &str, u32)> =
+        who.players.iter().map(|p| (p.name.as_str(), p.realm.as_str(), p.level)).collect();
+    assert_eq!(
+        (who.result, found),
+        (who_result::OK, vec![("Étoile Filante", "StarCore", 1), ("Gamma Ray", "StarCore", 1)])
+    );
+    let request = ClientWhoRequest {
+        parameters: vec![WhoParameter::Level { bottom: 1, top: 2 }, WhoParameter::Player("GAMMA".into())],
+        parameter_group_counts: vec![],
+    };
+    first.send(&request).await.unwrap();
+    let who: ServerWhoResponse = first.expect().await.unwrap();
+    assert_eq!(who.players.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Gamma Ray"]);
+
+    // The owner kicks the second player, who is told.
+    first.send(&ClientChatKick { channel: custom(3), character_name: "gamma ray".into() }).await.unwrap();
+    let kicked: ServerChatAction = first.expect().await.unwrap();
+    assert_eq!((kicked.action, kicked.name_acted_on.as_str()), (chat_action::KICKED, "Gamma Ray"));
+    assert_eq!(second.expect::<ServerChatLeave>().await.unwrap().leave, leave_reason::KICKED);
+
+    // The chat database keeps the channel; the first player leaves and comes back into it.
+    drop(first);
+    chat_online(&servers.chat, 1, false).await;
+    let channels = servers.chat.channels();
+    let kept = channels.iter().find(|c| c.chat_id == 3).unwrap();
+    assert_eq!((kept.name.as_deref(), kept.password.as_deref()), (Some("Rôlistes"), Some("secret")));
+    assert_eq!(kept.owner.map(|o| o.character_id), Some(1));
+    assert_eq!(kept.members.iter().map(|m| m.character.character_id).collect::<Vec<_>>(), [1]);
+    assert!(channels.iter().filter(|c| c.channel_type != channel::CUSTOM).all(|c| c.members.is_empty()));
+    let mut first = servers.world_client().await;
+    first.enter_world(1).await.unwrap();
+    let rejoined: ServerChatJoin = first.expect().await.unwrap();
+    assert_eq!((rejoined.channel, rejoined.flags, rejoined.member_count), (custom(3), member_flags::OWNER, 1));
 }
 
 /// What the first player receives when the second one arrives: its entity, then its path.
