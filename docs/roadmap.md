@@ -357,7 +357,36 @@ tier of the spell it knows (NexusForever casts the first tier of the spells it l
 Not yet: creature behaviour, buffs and the effects other than damage and proxies (property modifiers, teleports,
 mounts...), missiles, player against player, resurrection, rewards for a kill.
 
-Next steps: step 4, creature behaviour, experience and levels.
+Status (2026-12-14), step 4 done — creature behaviour, experience and levels:
+
+- `starcore-protocol`: `ServerEntityAggroSwitch`, `ServerPlayerHealthUpdate`, `ServerSpellUpdate`, the resurrection
+  messages (`ServerResurrectionShow`, `ServerResurrectionUpdate`, `ClientResurrectAccept`), `ServerExperienceGained`
+  and the ghost's entity model, checked against NexusForever (new reference vectors).
+- `starcore-world`: creatures behave as StarCore designs it, in the manner of TrinityCore (NexusForever's creatures do
+  nothing, and the client's tables do not say which spells they cast): a creature hostile to a player attacks it when
+  it comes within 15 units, give or take a unit by level of difference (5 to 25); a creature attacked fights back; it
+  runs to its most hated enemy on the ground of the map, hits it with the creatures' auto attack (`Spell4` 5649, every
+  two seconds, at its primary target as NexusForever's `Spell.SelectTargets` aims it), and goes home, health and shield
+  full again, when drawn 40 units away from it or left without enemies. Players take damage: a player at no health
+  dies as NexusForever's `Player.OnDeath` has it (its ghost, which the client moves, the resurrection offer) and wakes
+  up where it fell with half its health (`ResurrectionManager`, wake here). Experience: `XpManager` ported (rest
+  experience at login, signature bonus, levels, the spells of the new level, `!character xp` and `!character level`);
+  a kill rewards the players who fought the creature with StarCore's own formula on the client's tables (the quest
+  experience of the creature's level, its rank and group, the level difference). Level, experience and rest
+  experience are saved at logout.
+- Tests: the formulas, the behaviour and death (unit); over TCP, a hostile creature running to a player and killing
+  it, the player waking up, and a kill bringing a level; on the real client's tables, a hostile creature hitting a
+  level 1 player, and the kill experience at every level.
+
+Deliberate differences: creatures attack, chase and fight back (NexusForever's stand still); kills give experience
+(NexusForever: none; quests only); health and shield are not saved at logout (NexusForever saves them with the other
+stats), so a character comes back with the health it was created or last saved with; creature paths
+follow the ground of the map without avoiding obstacles.
+
+Not yet: the creatures' own spells and patrols, other resurrection choices (at a holocrypt, by another player),
+death penalties, group experience sharing beyond those who fought.
+
+Next steps: step 5, loot and vendors.
 
 ### Phase 5 — Social
 
