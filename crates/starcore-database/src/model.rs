@@ -211,6 +211,8 @@ pub struct CharacterDetails {
     pub path_xp: Vec<(u8, u32)>,
     /// `character.pathActivatedTimestamp` (UTC); `None` where the store keeps none (taken as now).
     pub path_activated: Option<NaiveDateTime>,
+    /// `character.lastOnline` (UTC): none before the first logout.
+    pub last_online: Option<NaiveDateTime>,
 }
 
 /// Where a character is in the world, as NexusForever saves it.
@@ -250,6 +252,11 @@ pub struct LogoutSave {
     /// UTC time of the logout (`lastOnline`).
     pub last_online: NaiveDateTime,
     pub items: ItemChanges,
+    /// The `Level` stat (`character_stats`, which NexusForever's `StatValue.SaveCharacter` writes).
+    pub level: u32,
+    /// `XpManager.Save`: `totalXp` and `restBonusXp`.
+    pub total_xp: u32,
+    pub rest_bonus_xp: u32,
 }
 
 /// A `property_base` row: a base value of a player property, for every player (`kind` 0) or one class (`kind` 1,

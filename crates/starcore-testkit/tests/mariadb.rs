@@ -405,6 +405,9 @@ async fn world_database_and_character_list_on_mariadb() {
             changed: vec![item(4, 100, 1, 0, 1), item(7, 300, 1, 5, 1)],
             deleted: vec![5, 7],
         },
+        level: 4,
+        total_xp: 3210,
+        rest_bonus_xp: 120,
     };
     characters.save_logout(41, &save).await.unwrap();
     let details = characters.character_details(id, 41).await.unwrap().unwrap();
@@ -425,6 +428,15 @@ async fn world_database_and_character_list_on_mariadb() {
             .await
             .unwrap();
     assert_eq!((online, last_online), (0, Some(save.last_online)));
+    assert_eq!((details.character.total_xp, details.rest_bonus_xp), (3210, 120));
+    assert_eq!(details.last_online, Some(save.last_online));
+    assert!(details.character.stats.contains(&(10, 4.0)), "the Level stat, created");
+    // Once more, a level up, the items as they are.
+    let save = LogoutSave { level: 5, items: ItemChanges::default(), ..save };
+    characters.save_logout(41, &save).await.unwrap();
+    let details = characters.character_details(id, 41).await.unwrap().unwrap();
+    assert_eq!(details.character.stats.iter().filter(|(stat, _)| *stat == 10).count(), 1);
+    assert!(details.character.stats.contains(&(10, 5.0)), "the Level stat, updated");
 
     // Account currencies are spent only when there is enough.
     assert!(auth.spend_currency(id, 11, 3).await.unwrap());

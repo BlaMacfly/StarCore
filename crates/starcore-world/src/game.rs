@@ -450,5 +450,8 @@ async fn logout_save(
         time_played_level: details.time_played_level.saturating_add(played),
         last_online: Utc::now().naive_utc(),
         items: Default::default(),
+        level: u32::from(details.level),
+        total_xp: details.character.total_xp,
+        rest_bonus_xp: details.rest_bonus_xp,
     }
 }

@@ -10,6 +10,9 @@ use chrono::NaiveDateTime;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+/// `Stat.Level`.
+const STAT_LEVEL: u8 = 10;
+
 #[derive(Debug)]
 struct State {
     accounts: Vec<(Account, Vec<Suspension>)>,
@@ -365,7 +368,7 @@ fn summary(c: &NewCharacter) -> CharacterSummary {
         last_online: None,
         appearance,
         bones: c.bones.clone(),
-        level_stat: c.stats.iter().find(|(stat, _)| *stat == 10).map(|&(_, value)| value),
+        level_stat: c.stats.iter().find(|(stat, _)| *stat == STAT_LEVEL).map(|&(_, value)| value),
         equipped,
     }
 }
@@ -388,6 +391,8 @@ impl CharacterStore for MemoryCharacterStore {
             details.world_zone_id = save.position.world_zone_id;
             details.time_played_total = save.time_played_total;
             details.time_played_level = save.time_played_level;
+            details.rest_bonus_xp = save.rest_bonus_xp;
+            details.last_online = Some(save.last_online);
         }
         Ok(Some(details))
     }
@@ -471,6 +476,11 @@ impl CharacterStore for MemoryCharacterStore {
         let mut state = self.state();
         state.online.remove(&character_id);
         if let Some(character) = state.created.get_mut(&character_id) {
+            character.total_xp = save.total_xp;
+            match character.stats.iter_mut().find(|(stat, _)| *stat == STAT_LEVEL) {
+                Some(level) => level.1 = save.level as f32,
+                None => character.stats.push((STAT_LEVEL, save.level as f32)),
+            }
             let items = &mut character.items;
             items.retain(|item| !save.items.deleted.contains(&item.id));
             for changed in &save.items.changed {

@@ -14,6 +14,9 @@ use sqlx::mysql::{MySqlConnection, MySqlPool, MySqlPoolOptions};
 use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
 
+/// `Stat.Level`.
+const STAT_LEVEL: u8 = 10;
+
 /// `SELECT` of the account columns StarCore uses, with a static `WHERE` clause (sqlx only takes static SQL).
 macro_rules! select_account {
     ($condition:literal) => {
@@ -367,6 +370,7 @@ struct DetailsRow {
     time_played_total: u32,
     time_played_level: u32,
     path_activated_timestamp: NaiveDateTime,
+    last_online: Option<NaiveDateTime>,
 }
 
 impl CharacterStore for CharacterDatabase {
@@ -374,7 +378,7 @@ impl CharacterStore for CharacterDatabase {
         let row: Option<DetailsRow> = sqlx::query_as(
             "SELECT name, race, sex, class, factionId, level, activePath, activeSpec, innateIndex, activeCostumeIndex, \
              inputKeySet, flags, title, totalXp, restBonusXp, locationX, locationY, locationZ, rotationX, rotationY, \
-             rotationZ, worldId, worldZoneId, timePlayedTotal, timePlayedLevel, pathActivatedTimestamp \
+             rotationZ, worldId, worldZoneId, timePlayedTotal, timePlayedLevel, pathActivatedTimestamp, lastOnline \
              FROM `character` WHERE id = ? AND accountId = ? AND deleteTime IS NULL",
         )
         .bind(character_id)
@@ -493,6 +497,7 @@ impl CharacterStore for CharacterDatabase {
             currencies,
             path_xp: paths.iter().map(|&(path, _, xp)| (path, xp)).collect(),
             path_activated: Some(row.path_activated_timestamp),
+            last_online: row.last_online,
         }))
     }
 
@@ -791,7 +796,7 @@ impl CharacterStore for CharacterDatabase {
         sqlx::query(
             "UPDATE `character` SET worldId = ?, worldZoneId = ?, locationX = ?, locationY = ?, locationZ = ?, \
              rotationX = ?, rotationY = ?, rotationZ = ?, timePlayedTotal = ?, timePlayedLevel = ?, isOnline = 0, \
-             lastOnline = ? WHERE id = ?",
+             lastOnline = ?, totalXp = ?, restBonusXp = ? WHERE id = ?",
         )
         .bind(p.world_id)
         .bind(p.world_zone_id)
@@ -804,7 +809,18 @@ impl CharacterStore for CharacterDatabase {
         .bind(save.time_played_total)
         .bind(save.time_played_level)
         .bind(save.last_online)
+        .bind(save.total_xp)
+        .bind(save.rest_bonus_xp)
         .bind(character_id)
+        .execute(&mut *tx)
+        .await?;
+        // The `Level` stat, created if the character has none yet.
+        sqlx::query(
+            "INSERT INTO character_stats (id, stat, value) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE value = VALUES(value)",
+        )
+        .bind(character_id)
+        .bind(STAT_LEVEL)
+        .bind(save.level as f32)
         .execute(&mut *tx)
         .await?;
         for &id in &save.items.deleted {
