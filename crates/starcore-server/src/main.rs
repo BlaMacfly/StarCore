@@ -302,7 +302,10 @@ async fn run(config: Config) -> anyhow::Result<()> {
         .context("cannot read the friendship database")?
         .with_group_store(resources.group.clone())
         .await
-        .context("cannot read the group database")?;
+        .context("cannot read the group database")?
+        .with_guild_store(resources.characters.clone())
+        .await
+        .context("cannot read the guilds of the character database")?;
         servers.spawn(starcore_world::serve(listener, state, shutdown.clone()));
     }
     if config.soap.enabled {
@@ -400,6 +403,8 @@ async fn check(config: &Config) -> anyhow::Result<()> {
         if starts == 0 {
             println!("  warning: without start locations, no character can be created");
         }
+        let (guilds, members) = characters.guild_counts().await?;
+        println!("  guilds (guild): {guilds}; members (guild_member): {members}");
         let world = connect_world(config).await?;
         let db = config.database.world();
         println!("World database {} on {}:{}: connected.", db.name, db.host, db.port);
