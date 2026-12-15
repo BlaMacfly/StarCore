@@ -216,6 +216,29 @@ CREATE TABLE `guild_member` (
   CONSTRAINT `FK__guild_member_id__guild_id` FOREIGN KEY (`id`) REFERENCES `guild` (`id`) ON DELETE CASCADE
 );
 
+CREATE TABLE `guild_rank` (
+  `id` bigint(20) unsigned NOT NULL DEFAULT 0,
+  `index` tinyint(3) unsigned NOT NULL DEFAULT 0,
+  `bankWithdrawPermission` bigint(20) unsigned NOT NULL DEFAULT 0,
+  `moneyWithdrawalLimit` bigint(20) unsigned NOT NULL DEFAULT 0,
+  `name` varchar(16) NULL DEFAULT '',
+  `permission` int(10) unsigned NOT NULL DEFAULT 0,
+  `repairLimit` bigint(20) unsigned NOT NULL DEFAULT 0,
+  PRIMARY KEY (`id`, `index`),
+  CONSTRAINT `FK__guild_rank_id__guild_id` FOREIGN KEY (`id`) REFERENCES `guild` (`id`) ON DELETE CASCADE
+);
+
+CREATE TABLE `guild_guild_data` (
+  `id` bigint(20) unsigned NOT NULL DEFAULT 0,
+  `additionalInfo` varchar(400) NULL DEFAULT '',
+  `backgroundIconPartId` smallint(5) unsigned NOT NULL DEFAULT 0,
+  `foregroundIconPartId` smallint(5) unsigned NOT NULL DEFAULT 0,
+  `motd` varchar(200) NULL DEFAULT '',
+  `scanLinesPartId` smallint(5) unsigned NOT NULL DEFAULT 0,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `FK__guild_guild_data_id__guild_id` FOREIGN KEY (`id`) REFERENCES `guild` (`id`) ON DELETE CASCADE
+);
+
 -- Start locations, with NexusForever's seed rows (migration 20210906140425_StartingLocations).
 CREATE TABLE `character_create` (
   `race` tinyint(4) unsigned NOT NULL DEFAULT 0,

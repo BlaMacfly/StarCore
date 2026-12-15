@@ -7,8 +7,9 @@ use crate::model::{
 };
 use crate::model::{CharacterCard, FriendAccountRow, FriendCharacter, FriendCharacterRow, FriendRows, FriendWrite};
 use crate::model::{GroupCharacterRow, GroupRow, GroupRows, GroupWrite};
+use crate::model::{GuildRow, GuildRows, GuildWrite};
 use crate::rbac::{self, RoleDefinition, effective_permissions, permission, role};
-use crate::{AuthStore, CharacterStore, ChatStore, DbError, FriendStore, GroupStore, WorldStore};
+use crate::{AuthStore, CharacterStore, ChatStore, DbError, FriendStore, GroupStore, GuildStore, WorldStore};
 use chrono::NaiveDateTime;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -1018,6 +1019,142 @@ impl GroupStore for MemoryGroupStore {
                 if let Some(group) = rows.groups.iter_mut().find(|g| g.settings.group_id == group_id) {
                     group.markers.retain(|&(m, _)| m != marker);
                 }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The guilds of the character database in memory, for tests: it applies the writes like the MariaDB one, keys
+/// included. A deleted guild leaves the live ones; its id stays in use.
+#[derive(Debug, Clone, Default)]
+pub struct MemoryGuildStore {
+    state: Arc<Mutex<GuildState>>,
+}
+
+#[derive(Debug, Default)]
+struct GuildState {
+    rows: GuildRows,
+    /// The deleted guilds, and when.
+    deleted: Vec<(GuildRow, NaiveDateTime)>,
+    /// `character.flags` as written, by character id.
+    flags: HashMap<u64, u32>,
+}
+
+impl MemoryGuildStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn state(&self) -> MutexGuard<'_, GuildState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Everything as stored.
+    pub fn snapshot(&self) -> GuildRows {
+        self.state().rows.clone()
+    }
+
+    /// Replaces everything, as if a previous run had written it.
+    pub fn set(&self, rows: GuildRows) {
+        self.state().rows = rows;
+    }
+
+    /// The deleted guilds, and when.
+    pub fn deleted(&self) -> Vec<(GuildRow, NaiveDateTime)> {
+        self.state().deleted.clone()
+    }
+
+    /// A character's flags, if any were written.
+    pub fn character_flags(&self, character_id: u64) -> Option<u32> {
+        self.state().flags.get(&character_id).copied()
+    }
+}
+
+impl GuildStore for MemoryGuildStore {
+    async fn guild_rows(&self) -> Result<GuildRows, DbError> {
+        Ok(self.state().rows.clone())
+    }
+
+    async fn write(&self, write: &GuildWrite) -> Result<(), DbError> {
+        let mut state = self.state();
+        let state = &mut *state;
+        let rows = &mut state.rows;
+        let integrity = |what: String| Err(DbError::Integrity(what));
+        let guild = |rows: &mut GuildRows, id: u64| rows.guilds.iter_mut().position(|g| g.id == id);
+        match write.clone() {
+            GuildWrite::AddGuild(new) => {
+                if rows.guilds.iter().any(|g| g.id == new.id) || state.deleted.iter().any(|(g, _)| g.id == new.id) {
+                    return integrity(format!("guild {} exists", new.id));
+                }
+                rows.max_guild_id = rows.max_guild_id.max(new.id);
+                let at = rows.guilds.partition_point(|g| g.id < new.id);
+                rows.guilds.insert(at, new);
+            }
+            GuildWrite::DeleteGuild { id, delete_time } => {
+                if let Some(i) = guild(rows, id) {
+                    state.deleted.push((rows.guilds.remove(i), delete_time));
+                }
+            }
+            GuildWrite::SetLeader { id, leader_id } => {
+                if let Some(i) = guild(rows, id) {
+                    rows.guilds[i].leader_id = Some(leader_id);
+                }
+            }
+            GuildWrite::SetFlags { id, flags } => {
+                if let Some(i) = guild(rows, id) {
+                    rows.guilds[i].flags = flags;
+                }
+            }
+            GuildWrite::SetMessageOfTheDay { id, message } => {
+                if let Some(data) = guild(rows, id).and_then(|i| rows.guilds[i].data.as_mut()) {
+                    data.message_of_the_day = message;
+                }
+            }
+            GuildWrite::SetAdditionalInfo { id, info } => {
+                if let Some(data) = guild(rows, id).and_then(|i| rows.guilds[i].data.as_mut()) {
+                    data.additional_info = info;
+                }
+            }
+            GuildWrite::SetRank { id, rank } => {
+                let Some(i) = guild(rows, id) else { return integrity(format!("rank of a missing guild {id}")) };
+                let ranks = &mut rows.guilds[i].ranks;
+                match ranks.iter_mut().find(|r| r.index == rank.index) {
+                    Some(row) => *row = rank,
+                    None => {
+                        let at = ranks.partition_point(|r| r.index < rank.index);
+                        ranks.insert(at, rank);
+                    }
+                }
+            }
+            GuildWrite::RemoveRank { id, index } => {
+                if let Some(i) = guild(rows, id) {
+                    rows.guilds[i].ranks.retain(|r| r.index != index);
+                }
+            }
+            GuildWrite::SetMember { id, member } => {
+                let Some(i) = guild(rows, id) else { return integrity(format!("member of a missing guild {id}")) };
+                let members = &mut rows.guilds[i].members;
+                match members.iter_mut().find(|m| m.character_id == member.character_id) {
+                    Some(row) => *row = member,
+                    None => {
+                        let at = members.partition_point(|m| m.character_id < member.character_id);
+                        members.insert(at, member);
+                    }
+                }
+            }
+            GuildWrite::RemoveMember { id, character_id } => {
+                if let Some(i) = guild(rows, id) {
+                    rows.guilds[i].members.retain(|m| m.character_id != character_id);
+                }
+            }
+            GuildWrite::SetAffiliation { character_id, guild_id } => {
+                if let Some(character) = rows.characters.iter_mut().find(|c| c.character_id == character_id) {
+                    character.guild_affiliation = guild_id;
+                }
+            }
+            GuildWrite::SetCharacterFlags { character_id, flags } => {
+                state.flags.insert(character_id, flags);
             }
         }
         Ok(())

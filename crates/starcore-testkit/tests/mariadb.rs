@@ -17,7 +17,8 @@ use starcore_database::{
     ChatStore, ChatWrite, DatabaseConfig, DbError, DeletionBlockers, EquippedItem, ExtraCost, FriendAccountRow,
     FriendCharacterRow, FriendDatabase, FriendInviteRow, FriendRows, FriendStore, FriendWrite, FriendshipRow,
     GroupCharacter, GroupCharacterRow, GroupDatabase, GroupMemberRow, GroupRow, GroupRows, GroupSettings, GroupStore,
-    GroupWrite, ItemChanges, LogoutSave, LootGroup, LootItem, LootTables, NewCharacter, NewItem, QuestChanges, Realm,
+    GroupWrite, GuildCharacterRow, GuildDataRow, GuildMemberRow, GuildRankRow, GuildRow, GuildRows, GuildStore,
+    GuildWrite, ItemChanges, LogoutSave, LootGroup, LootItem, LootTables, NewCharacter, NewItem, QuestChanges, Realm,
     Vendor, VendorCategory, VendorItem, WorldDatabase, WorldEntity, WorldStore,
 };
 use starcore_protocol::messages::auth::LoginResult;
@@ -987,4 +988,152 @@ async fn groups_on_mariadb() {
     assert_eq!(count("SELECT COUNT(*) FROM group_leader").await, 0);
     assert_eq!(rows.characters.len(), 2, "the characters stay");
     groups.pool().close().await;
+}
+
+#[tokio::test]
+#[ignore = "needs MariaDB binaries: set STARCORE_TEST_MARIADB_BIN"]
+async fn guilds_on_mariadb() {
+    let server = start_server().await;
+    server.create_character_database("nexus_forever_character").unwrap();
+    let db = CharacterDatabase::connect(&config(&server, "nexus_forever_character")).await.unwrap();
+    assert_eq!(db.guild_rows().await.unwrap(), GuildRows::default());
+    assert_eq!(db.guild_counts().await.unwrap(), (0, 0));
+
+    // Three characters: a leader with a Level stat, a member, and a deleted one.
+    let sql = |sql: &str| server.sql(Some("nexus_forever_character"), sql).unwrap();
+    sql("INSERT INTO `character` (id, accountId, name, sex, class, activePath, factionId, level, lastOnline) VALUES \
+         (7, 1, 'Étoile', 1, 4, 3, 166, 2, '2026-12-01 10:00:00'), (9, 1, 'Bavard', 0, 1, 0, 167, 5, NULL), \
+         (11, 2, 'Parti', 0, 2, 1, 166, 3, NULL); \
+         UPDATE `character` SET deleteTime = NOW() WHERE id = 11; \
+         INSERT INTO character_stats (id, stat, value) VALUES (7, 10, 12);");
+    let created = chrono::NaiveDate::from_ymd_opt(2026, 12, 14).unwrap().and_hms_opt(9, 30, 0).unwrap();
+    let rank = |index, name: &str, permission| GuildRankRow {
+        index,
+        name: name.into(),
+        permission,
+        bank_withdraw_permission: u64::MAX,
+        money_withdrawal_limit: 0,
+        repair_limit: 7,
+    };
+    let member = |character_id, rank, note: &str| GuildMemberRow {
+        character_id,
+        rank,
+        note: note.into(),
+        community_plot_reservation: -1,
+    };
+    let data = GuildDataRow {
+        message_of_the_day: String::new(),
+        additional_info: String::new(),
+        background_icon_part_id: 4,
+        foreground_icon_part_id: 105,
+        scan_lines_part_id: 200,
+    };
+    let guild = GuildRow {
+        id: 3,
+        guild_type: 1,
+        name: "Les Étoiles".into(),
+        flags: 0,
+        leader_id: Some(7),
+        create_time: created,
+        ranks: vec![rank(0, "Maître", 0xFFFF_FFFE), rank(1, "Conseil", 0x1BC0), rank(9, "Membre", 0x800)],
+        members: vec![member(7, 0, "")],
+        data: Some(data.clone()),
+    };
+    let circle = GuildRow {
+        id: 5,
+        guild_type: 2,
+        name: "Cercle".into(),
+        leader_id: Some(9),
+        create_time: created,
+        ranks: vec![rank(0, "Chef", 0xFFFF_FFFE)],
+        members: vec![member(9, 0, ""), member(11, 9, "")],
+        ..Default::default()
+    };
+    let writes = [
+        GuildWrite::AddGuild(guild.clone()),
+        GuildWrite::AddGuild(circle.clone()),
+        GuildWrite::SetMember { id: 3, member: member(9, 9, "") },
+        GuildWrite::SetMember { id: 3, member: member(9, 1, "Note") },
+        GuildWrite::SetRank { id: 3, rank: rank(2, "Recrue", 0x800) },
+        GuildWrite::SetRank { id: 3, rank: rank(2, "Novice", 0x801) },
+        GuildWrite::SetFlags { id: 3, flags: 3 },
+        GuildWrite::SetMessageOfTheDay { id: 3, message: "Bienvenue !".into() },
+        GuildWrite::SetAdditionalInfo { id: 3, info: "Une guilde.".into() },
+        GuildWrite::SetAffiliation { character_id: 7, guild_id: Some(3) },
+        GuildWrite::SetCharacterFlags { character_id: 7, flags: 0x2A0 },
+    ];
+    for write in &writes {
+        db.write(write).await.unwrap();
+    }
+    let rows = db.guild_rows().await.unwrap();
+    let guild = GuildRow {
+        flags: 3,
+        ranks: vec![
+            rank(0, "Maître", 0xFFFF_FFFE),
+            rank(1, "Conseil", 0x1BC0),
+            rank(2, "Novice", 0x801),
+            rank(9, "Membre", 0x800),
+        ],
+        members: vec![member(7, 0, ""), member(9, 1, "Note")],
+        data: Some(GuildDataRow {
+            message_of_the_day: "Bienvenue !".into(),
+            additional_info: "Une guilde.".into(),
+            ..data
+        }),
+        ..guild
+    };
+    assert_eq!(rows.guilds, [guild.clone(), circle.clone()]);
+    assert_eq!(rows.max_guild_id, 5);
+    let at = |hour| chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap().and_hms_opt(hour, 0, 0).unwrap();
+    let character = |character_id, name: &str, (sex, class, path, faction), level, last_online, guild_affiliation| {
+        let name = String::from(name);
+        GuildCharacterRow { character_id, name, sex, class, path, faction, level, last_online, guild_affiliation }
+    };
+    assert_eq!(
+        rows.characters,
+        [
+            character(7, "Étoile", (1, 4, 3, 166), 12, Some(at(10)), Some(3)),
+            character(9, "Bavard", (0, 1, 0, 167), 5, None, None)
+        ],
+        "with the Level stat, without the deleted character"
+    );
+    assert_eq!(db.guild_counts().await.unwrap(), (2, 4));
+    let pool = db.pool().clone();
+    let flags: u32 = sqlx::query_scalar("SELECT flags FROM `character` WHERE id = 7").fetch_one(&pool).await.unwrap();
+    assert_eq!(flags, 0x2A0);
+
+    // Keys hold: a guild id once, ranks and members of an existing guild.
+    assert!(db.write(&GuildWrite::AddGuild(circle.clone())).await.is_err());
+    assert!(db.write(&GuildWrite::SetMember { id: 99, member: member(9, 9, "") }).await.is_err());
+    assert!(db.write(&GuildWrite::SetRank { id: 99, rank: rank(9, "Membre", 0x800) }).await.is_err());
+
+    // Leader, members and ranks change; a deleted guild keeps its id, frees its name and keeps its rows.
+    db.write(&GuildWrite::SetLeader { id: 3, leader_id: 9 }).await.unwrap();
+    db.write(&GuildWrite::RemoveMember { id: 3, character_id: 7 }).await.unwrap();
+    db.write(&GuildWrite::RemoveRank { id: 3, index: 2 }).await.unwrap();
+    db.write(&GuildWrite::SetAffiliation { character_id: 7, guild_id: None }).await.unwrap();
+    let deleted = at(11);
+    db.write(&GuildWrite::DeleteGuild { id: 5, delete_time: deleted }).await.unwrap();
+    let rows = db.guild_rows().await.unwrap();
+    let guild = GuildRow {
+        leader_id: Some(9),
+        ranks: vec![rank(0, "Maître", 0xFFFF_FFFE), rank(1, "Conseil", 0x1BC0), rank(9, "Membre", 0x800)],
+        members: vec![member(9, 1, "Note")],
+        ..guild
+    };
+    assert_eq!(rows.guilds, [guild]);
+    assert_eq!(rows.max_guild_id, 5);
+    assert_eq!(rows.characters, [character(9, "Bavard", (0, 1, 0, 167), 5, None, None)]);
+    type Deleted = (Option<String>, Option<String>, Option<u64>, Option<u64>, Option<chrono::NaiveDateTime>);
+    let row: Deleted =
+        sqlx::query_as("SELECT name, originalName, leaderId, originalLeaderId, deleteTime FROM guild WHERE id = 5")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(row, (None, Some("Cercle".into()), None, Some(9), Some(deleted)));
+    let kept: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM guild_member WHERE id = 5").fetch_one(&pool).await.unwrap();
+    assert_eq!(kept, 2, "NexusForever keeps the members of a deleted guild");
+    assert_eq!(db.guild_counts().await.unwrap(), (1, 1));
+    pool.close().await;
 }

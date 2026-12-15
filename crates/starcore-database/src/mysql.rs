@@ -12,9 +12,12 @@ use crate::model::{
     FriendInviteRow, FriendRows, FriendWrite, FriendshipRow,
 };
 use crate::model::{GroupCharacter, GroupCharacterRow, GroupMemberRow, GroupRow, GroupRows, GroupSettings, GroupWrite};
+use crate::model::{GuildCharacterRow, GuildDataRow, GuildMemberRow, GuildRankRow, GuildRow, GuildRows, GuildWrite};
 use crate::rbac::{RoleDefinition, effective_permissions};
 use crate::schema::{self, SchemaStatus};
-use crate::{AuthStore, CharacterStore, ChatStore, DatabaseConfig, DbError, FriendStore, GroupStore, WorldStore};
+use crate::{
+    AuthStore, CharacterStore, ChatStore, DatabaseConfig, DbError, FriendStore, GroupStore, GuildStore, WorldStore,
+};
 use chrono::NaiveDateTime;
 use sqlx::Connection;
 use sqlx::mysql::{MySqlConnection, MySqlPool, MySqlPoolOptions};
@@ -2140,4 +2143,272 @@ impl GroupStore for GroupDatabase {
         tx.commit().await?;
         Ok(())
     }
+}
+
+impl CharacterDatabase {
+    /// How many live guilds there are, and members of them.
+    pub async fn guild_counts(&self) -> Result<(i64, i64), DbError> {
+        let guilds =
+            sqlx::query_scalar("SELECT COUNT(*) FROM guild WHERE deleteTime IS NULL").fetch_one(&self.pool).await?;
+        let members = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM guild_member m JOIN guild g ON g.id = m.id WHERE g.deleteTime IS NULL",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok((guilds, members))
+    }
+}
+
+/// A `guild` row: id, type, name, flags, leader and creation time.
+type GuildTuple = (u64, u8, Option<String>, u32, Option<u64>, NaiveDateTime);
+/// A `guild_rank` row.
+type GuildRankTuple = (u64, u8, Option<String>, u32, u64, u64, u64);
+/// A `guild_guild_data` row.
+type GuildDataTuple = (u64, Option<String>, Option<String>, u16, u16, u16);
+/// A guild member's `character` row, with its `Level` stat.
+type GuildCharacterTuple = (u64, Option<String>, u8, u8, u32, u16, u8, Option<NaiveDateTime>, Option<u64>, Option<f32>);
+
+impl GuildStore for CharacterDatabase {
+    async fn guild_rows(&self) -> Result<GuildRows, DbError> {
+        let guilds: Vec<GuildTuple> = sqlx::query_as(
+            "SELECT id, type, name, flags, leaderId, createTime FROM guild WHERE deleteTime IS NULL ORDER BY id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let max_guild_id: u64 = sqlx::query_scalar("SELECT CAST(COALESCE(MAX(id), 0) AS UNSIGNED) FROM guild")
+            .fetch_one(&self.pool)
+            .await?;
+        let ranks: Vec<GuildRankTuple> = sqlx::query_as(
+            "SELECT r.id, r.`index`, r.name, r.permission, r.bankWithdrawPermission, r.moneyWithdrawalLimit, \
+             r.repairLimit FROM guild_rank r JOIN guild g ON g.id = r.id WHERE g.deleteTime IS NULL \
+             ORDER BY r.id, r.`index`",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let members: Vec<(u64, u64, u8, Option<String>, i32)> = sqlx::query_as(
+            "SELECT m.id, m.characterId, m.`rank`, m.note, m.communityPlotReservation FROM guild_member m \
+             JOIN guild g ON g.id = m.id WHERE g.deleteTime IS NULL ORDER BY m.id, m.characterId",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let data: Vec<GuildDataTuple> = sqlx::query_as(
+            "SELECT d.id, d.motd, d.additionalInfo, d.backgroundIconPartId, d.foregroundIconPartId, \
+             d.scanLinesPartId FROM guild_guild_data d JOIN guild g ON g.id = d.id WHERE g.deleteTime IS NULL",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let characters: Vec<GuildCharacterTuple> = sqlx::query_as(
+            "SELECT c.id, c.name, c.sex, c.class, c.activePath, c.factionId, c.level, c.lastOnline, c.guildAffiliation, s.value \
+             FROM `character` c LEFT JOIN character_stats s ON s.id = c.id AND s.stat = 10 \
+             WHERE c.deleteTime IS NULL AND (c.guildAffiliation IS NOT NULL OR c.id IN \
+             (SELECT m.characterId FROM guild_member m JOIN guild g ON g.id = m.id WHERE g.deleteTime IS NULL)) \
+             ORDER BY c.id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut guilds: Vec<GuildRow> = guilds
+            .into_iter()
+            .map(|(id, guild_type, name, flags, leader_id, create_time)| GuildRow {
+                id,
+                guild_type,
+                name: name.unwrap_or_default(),
+                flags,
+                leader_id,
+                create_time,
+                ..Default::default()
+            })
+            .collect();
+        let at: HashMap<u64, usize> = guilds.iter().enumerate().map(|(i, g)| (g.id, i)).collect();
+        for (id, index, name, permission, bank, money, repair) in ranks {
+            if let Some(&i) = at.get(&id) {
+                guilds[i].ranks.push(GuildRankRow {
+                    index,
+                    name: name.unwrap_or_default(),
+                    permission,
+                    bank_withdraw_permission: bank,
+                    money_withdrawal_limit: money,
+                    repair_limit: repair,
+                });
+            }
+        }
+        for (id, character_id, rank, note, plot) in members {
+            if let Some(&i) = at.get(&id) {
+                guilds[i].members.push(GuildMemberRow {
+                    character_id,
+                    rank,
+                    note: note.unwrap_or_default(),
+                    community_plot_reservation: plot,
+                });
+            }
+        }
+        for (id, motd, info, background, foreground, scan_lines) in data {
+            if let Some(&i) = at.get(&id) {
+                guilds[i].data = Some(GuildDataRow {
+                    message_of_the_day: motd.unwrap_or_default(),
+                    additional_info: info.unwrap_or_default(),
+                    background_icon_part_id: background,
+                    foreground_icon_part_id: foreground,
+                    scan_lines_part_id: scan_lines,
+                });
+            }
+        }
+        let characters = characters
+            .into_iter()
+            .map(|(character_id, name, sex, class, path, faction, level, last_online, guild_affiliation, stat)| {
+                GuildCharacterRow {
+                    character_id,
+                    name: name.unwrap_or_default(),
+                    sex,
+                    class,
+                    path: path as u8,
+                    faction,
+                    level: stat.map_or(level, |value| value as u8),
+                    last_online,
+                    guild_affiliation,
+                }
+            })
+            .collect();
+        Ok(GuildRows { guilds, max_guild_id, characters })
+    }
+
+    async fn write(&self, write: &GuildWrite) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
+        match write {
+            GuildWrite::AddGuild(guild) => {
+                sqlx::query(
+                    "INSERT INTO guild (id, type, name, flags, leaderId, createTime) VALUES (?, ?, ?, ?, ?, ?)",
+                )
+                .bind(guild.id)
+                .bind(guild.guild_type)
+                .bind(&guild.name)
+                .bind(guild.flags)
+                .bind(guild.leader_id)
+                .bind(guild.create_time)
+                .execute(&mut *tx)
+                .await?;
+                if let Some(data) = &guild.data {
+                    sqlx::query(
+                        "INSERT INTO guild_guild_data (id, motd, additionalInfo, backgroundIconPartId, \
+                         foregroundIconPartId, scanLinesPartId) VALUES (?, ?, ?, ?, ?, ?)",
+                    )
+                    .bind(guild.id)
+                    .bind(&data.message_of_the_day)
+                    .bind(&data.additional_info)
+                    .bind(data.background_icon_part_id)
+                    .bind(data.foreground_icon_part_id)
+                    .bind(data.scan_lines_part_id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                for rank in &guild.ranks {
+                    set_guild_rank(&mut tx, guild.id, rank).await?;
+                }
+                for member in &guild.members {
+                    set_guild_member(&mut tx, guild.id, member).await?;
+                }
+            }
+            GuildWrite::DeleteGuild { id, delete_time } => {
+                sqlx::query(
+                    "UPDATE guild SET deleteTime = ?, originalName = name, name = NULL, \
+                     originalLeaderId = leaderId, leaderId = NULL WHERE id = ? AND deleteTime IS NULL",
+                )
+                .bind(delete_time)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            }
+            GuildWrite::SetLeader { id, leader_id } => {
+                sqlx::query("UPDATE guild SET leaderId = ? WHERE id = ?")
+                    .bind(leader_id)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            GuildWrite::SetFlags { id, flags } => {
+                sqlx::query("UPDATE guild SET flags = ? WHERE id = ?").bind(flags).bind(id).execute(&mut *tx).await?;
+            }
+            GuildWrite::SetMessageOfTheDay { id, message } => {
+                sqlx::query("UPDATE guild_guild_data SET motd = ? WHERE id = ?")
+                    .bind(message)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            GuildWrite::SetAdditionalInfo { id, info } => {
+                sqlx::query("UPDATE guild_guild_data SET additionalInfo = ? WHERE id = ?")
+                    .bind(info)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            GuildWrite::SetRank { id, rank } => set_guild_rank(&mut tx, *id, rank).await?,
+            GuildWrite::RemoveRank { id, index } => {
+                sqlx::query("DELETE FROM guild_rank WHERE id = ? AND `index` = ?")
+                    .bind(id)
+                    .bind(index)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            GuildWrite::SetMember { id, member } => set_guild_member(&mut tx, *id, member).await?,
+            GuildWrite::RemoveMember { id, character_id } => {
+                sqlx::query("DELETE FROM guild_member WHERE id = ? AND characterId = ?")
+                    .bind(id)
+                    .bind(character_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            GuildWrite::SetAffiliation { character_id, guild_id } => {
+                sqlx::query("UPDATE `character` SET guildAffiliation = ? WHERE id = ?")
+                    .bind(guild_id)
+                    .bind(character_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            GuildWrite::SetCharacterFlags { character_id, flags } => {
+                sqlx::query("UPDATE `character` SET flags = ? WHERE id = ?")
+                    .bind(flags)
+                    .bind(character_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+async fn set_guild_rank(tx: &mut MySqlConnection, id: u64, rank: &GuildRankRow) -> Result<(), DbError> {
+    sqlx::query(
+        "INSERT INTO guild_rank (id, `index`, name, permission, bankWithdrawPermission, moneyWithdrawalLimit, \
+         repairLimit) VALUES (?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE name = VALUES(name), \
+         permission = VALUES(permission), bankWithdrawPermission = VALUES(bankWithdrawPermission), \
+         moneyWithdrawalLimit = VALUES(moneyWithdrawalLimit), repairLimit = VALUES(repairLimit)",
+    )
+    .bind(id)
+    .bind(rank.index)
+    .bind(&rank.name)
+    .bind(rank.permission)
+    .bind(rank.bank_withdraw_permission)
+    .bind(rank.money_withdrawal_limit)
+    .bind(rank.repair_limit)
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
+async fn set_guild_member(tx: &mut MySqlConnection, id: u64, member: &GuildMemberRow) -> Result<(), DbError> {
+    sqlx::query(
+        "INSERT INTO guild_member (id, characterId, `rank`, note, communityPlotReservation) VALUES (?, ?, ?, ?, ?) \
+         ON DUPLICATE KEY UPDATE `rank` = VALUES(`rank`), note = VALUES(note), \
+         communityPlotReservation = VALUES(communityPlotReservation)",
+    )
+    .bind(id)
+    .bind(member.character_id)
+    .bind(member.rank)
+    .bind(&member.note)
+    .bind(member.community_plot_reservation)
+    .execute(tx)
+    .await?;
+    Ok(())
 }

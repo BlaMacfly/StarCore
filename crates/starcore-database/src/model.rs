@@ -788,3 +788,140 @@ pub enum GroupWrite {
         marker: i32,
     },
 }
+
+/// A character as a guild roster shows it (`character` with its `Level` stat), and the guild it shows under its name
+/// (`guildAffiliation`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GuildCharacterRow {
+    pub character_id: u64,
+    pub name: String,
+    pub sex: u8,
+    pub class: u8,
+    /// `activePath`.
+    pub path: u8,
+    /// `factionId`.
+    pub faction: u16,
+    pub level: u8,
+    /// UTC: none before the first logout.
+    pub last_online: Option<NaiveDateTime>,
+    pub guild_affiliation: Option<u64>,
+}
+
+/// A `guild_rank` row.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GuildRankRow {
+    /// 0 the leader's, 9 the lowest.
+    pub index: u8,
+    pub name: String,
+    /// `GuildRankPermission`.
+    pub permission: u32,
+    pub bank_withdraw_permission: u64,
+    pub money_withdrawal_limit: u64,
+    pub repair_limit: u64,
+}
+
+/// A `guild_member` row.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GuildMemberRow {
+    pub character_id: u64,
+    pub rank: u8,
+    pub note: String,
+    /// -1: none.
+    pub community_plot_reservation: i32,
+}
+
+/// A `guild_guild_data` row: what only guilds (of the `Guild` type) have. NexusForever keeps the standard's parts
+/// but not their dyes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GuildDataRow {
+    pub message_of_the_day: String,
+    pub additional_info: String,
+    pub background_icon_part_id: u16,
+    pub foreground_icon_part_id: u16,
+    pub scan_lines_part_id: u16,
+}
+
+/// A live guild (no `deleteTime`): its `guild` row, ranks by index, members by character and data.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GuildRow {
+    pub id: u64,
+    /// `GuildType`.
+    pub guild_type: u8,
+    pub name: String,
+    /// `GuildFlag`.
+    pub flags: u32,
+    pub leader_id: Option<u64>,
+    /// UTC.
+    pub create_time: NaiveDateTime,
+    pub ranks: Vec<GuildRankRow>,
+    pub members: Vec<GuildMemberRow>,
+    pub data: Option<GuildDataRow>,
+}
+
+/// What the character database holds of guilds.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GuildRows {
+    /// The live guilds, by id.
+    pub guilds: Vec<GuildRow>,
+    /// The highest guild id in use, deleted guilds included (0 if none): new ids follow it, as in NexusForever.
+    pub max_guild_id: u64,
+    /// The characters (not deleted) that are members of a live guild or show one under their name, by id.
+    pub characters: Vec<GuildCharacterRow>,
+}
+
+/// A change to the guilds of the character database, written in the order the world makes them.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GuildWrite {
+    /// A new guild with its ranks, members and data.
+    AddGuild(GuildRow),
+    /// Deletes a guild the way NexusForever does: `deleteTime` set, the name moved to `originalName` (freeing it),
+    /// the leader to `originalLeaderId`. Its ranks and members stay.
+    DeleteGuild {
+        id: u64,
+        delete_time: NaiveDateTime,
+    },
+    SetLeader {
+        id: u64,
+        leader_id: u64,
+    },
+    SetFlags {
+        id: u64,
+        flags: u32,
+    },
+    SetMessageOfTheDay {
+        id: u64,
+        message: String,
+    },
+    SetAdditionalInfo {
+        id: u64,
+        info: String,
+    },
+    /// Inserts or replaces a rank.
+    SetRank {
+        id: u64,
+        rank: GuildRankRow,
+    },
+    RemoveRank {
+        id: u64,
+        index: u8,
+    },
+    /// Inserts or replaces a member.
+    SetMember {
+        id: u64,
+        member: GuildMemberRow,
+    },
+    RemoveMember {
+        id: u64,
+        character_id: u64,
+    },
+    /// The guild a character shows under its name (`character.guildAffiliation`).
+    SetAffiliation {
+        character_id: u64,
+        guild_id: Option<u64>,
+    },
+    /// A character's `CharacterFlag`s (`character.flags`), where its holomark settings are.
+    SetCharacterFlags {
+        character_id: u64,
+        flags: u32,
+    },
+}

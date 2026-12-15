@@ -8,8 +8,9 @@
 //! against [`MemoryAuthStore`]. [`AuthDatabase`] is the MariaDB implementation. The world server likewise uses
 //! [`CharacterStore`] ([`CharacterDatabase`] or [`MemoryCharacterStore`]) and [`WorldStore`] ([`WorldDatabase`] or
 //! [`MemoryWorldStore`]), which it only reads, [`ChatStore`] ([`ChatDatabase`] or [`MemoryChatStore`]) for its chat
-//! channels, [`FriendStore`] ([`FriendDatabase`] or [`MemoryFriendStore`]) for its friends and [`GroupStore`]
-//! ([`GroupDatabase`] or [`MemoryGroupStore`]) for its groups.
+//! channels, [`FriendStore`] ([`FriendDatabase`] or [`MemoryFriendStore`]) for its friends, [`GroupStore`]
+//! ([`GroupDatabase`] or [`MemoryGroupStore`]) for its groups and [`GuildStore`] ([`CharacterDatabase`], whose
+//! database holds them, or [`MemoryGuildStore`]) for its guilds.
 
 mod config;
 mod memory;
@@ -21,16 +22,17 @@ pub mod schema;
 pub use config::DatabaseConfig;
 pub use memory::{
     MemoryAuthStore, MemoryCharacterStore, MemoryChatCharacter, MemoryChatStore, MemoryFriendStore, MemoryGroupStore,
-    MemoryWorldStore,
+    MemoryGuildStore, MemoryWorldStore,
 };
 pub use model::{
     Account, AccountData, AccountFriendshipRow, AccountInviteRow, AccountSummary, ActionShortcut, BaseProperty,
     CharacterCard, CharacterDetails, CharacterPosition, CharacterQuest, CharacterSummary, ChatChannelRow,
     ChatCharacter, ChatMemberRow, ChatWrite, DeletionBlockers, EquippedItem, ExtraCost, FriendAccountRow,
     FriendCharacter, FriendCharacterRow, FriendInviteRow, FriendRows, FriendWrite, FriendshipRow, GroupCharacter,
-    GroupCharacterRow, GroupMemberRow, GroupRow, GroupRows, GroupSettings, GroupWrite, ItemChanges, LogoutSave,
-    LootGroup, LootItem, LootTables, NewCharacter, NewItem, QuestChanges, Realm, RealmMessageRow, StartLocation,
-    Suspension, Vendor, VendorCategory, VendorItem, WorldEntity,
+    GroupCharacterRow, GroupMemberRow, GroupRow, GroupRows, GroupSettings, GroupWrite, GuildCharacterRow, GuildDataRow,
+    GuildMemberRow, GuildRankRow, GuildRow, GuildRows, GuildWrite, ItemChanges, LogoutSave, LootGroup, LootItem,
+    LootTables, NewCharacter, NewItem, QuestChanges, Realm, RealmMessageRow, StartLocation, Suspension, Vendor,
+    VendorCategory, VendorItem, WorldEntity,
 };
 pub use mysql::{AuthDatabase, CharacterDatabase, ChatDatabase, FriendDatabase, GroupDatabase, WorldDatabase};
 
@@ -221,4 +223,14 @@ pub trait GroupStore: Clone + Send + Sync + 'static {
 
     /// Writes one change.
     fn write(&self, write: &GroupWrite) -> impl Future<Output = Result<(), DbError>> + Send;
+}
+
+/// The guilds of the character database (NexusForever's `GlobalGuildManager` tables), which the world reads at startup
+/// and writes behind its guilds.
+pub trait GuildStore: Clone + Send + Sync + 'static {
+    /// The live guilds, the highest guild id ever used and the characters that are their members.
+    fn guild_rows(&self) -> impl Future<Output = Result<GuildRows, DbError>> + Send;
+
+    /// Writes one change.
+    fn write(&self, write: &GuildWrite) -> impl Future<Output = Result<(), DbError>> + Send;
 }
