@@ -11,6 +11,7 @@ pub mod guild;
 pub mod info;
 pub mod item;
 pub mod loot;
+pub mod mail;
 pub mod player;
 pub mod quest;
 pub mod shared;

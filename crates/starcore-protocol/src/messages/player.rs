@@ -343,13 +343,6 @@ pub struct ServerDatacubeUpdateList {
     pub volumes: NoEntries,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Message)]
-#[message(server, opcode = ServerMailAvailable)]
-pub struct ServerMailAvailable {
-    pub new_mail: bool,
-    pub mails: NoEntries,
-}
-
 /// The explored hexes of a zone map.
 ///
 /// NexusForever quirk: its bit array has `size` bits, `size` being the hex count plus 8 when that count is not a

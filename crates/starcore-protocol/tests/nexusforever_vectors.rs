@@ -398,9 +398,9 @@ fn check_written<M: ServerMessage>(vectors: &Value, key: &str, message: &M) {
 #[test]
 fn world_entry_messages() {
     use starcore_protocol::messages::entity::*;
-    use starcore_protocol::messages::guild;
     use starcore_protocol::messages::player::*;
     use starcore_protocol::messages::world::{AccountCurrency, Identity};
+    use starcore_protocol::messages::{guild, mail};
     let v = vectors();
     let e = &v["world_entry"];
 
@@ -544,7 +544,7 @@ fn world_entry_messages() {
         ServerPetCustomisationList { unlocked_flair: Fixed(flair), ..Default::default() },
     );
     check(e, "datacube_update_list", ServerDatacubeUpdateList::default());
-    check(e, "mail_available", ServerMailAvailable { new_mail: true, ..Default::default() });
+    check(e, "mail_available", mail::ServerMailAvailable { new_mail: true, ..Default::default() });
     // One byte more than announced (NexusForever's sizing).
     check_written(
         e,
@@ -2403,4 +2403,108 @@ fn world_guild_messages() {
         "unit_member_of_guild_change",
         ServerUnitMemberOfGuildChange { unit_id: 0x1234, guild_ids: vec![9, 0x1122334455667788] },
     );
+}
+
+#[test]
+fn world_mail_messages() {
+    use starcore_protocol::messages::mail::*;
+    use starcore_protocol::messages::world::Identity;
+    let v = vectors();
+    let e = &v["world_mail"];
+    let mail_id = 0x1122334455667788;
+
+    let sent: ClientMailSend = client_payload(&bytes(&e["client_send"]));
+    let mut items: [u64; MAX_ATTACHMENTS] = std::array::from_fn(|i| 0x1000000000000000 + i as u64);
+    items[4] = 0;
+    assert_eq!(
+        sent,
+        ClientMailSend {
+            name: "Étoile".into(),
+            realm: "StarCore".into(),
+            subject: "Un colis".into(),
+            message: "Pour toi.\nÀ bientôt !".into(),
+            credits_sent: 0x0102030405060708,
+            cash_on_delivery: 0x1112131415161718,
+            delivery_speed: delivery_speed::DAY,
+            mailbox_unit_id: 0x1234,
+            items,
+        }
+    );
+    let list = bytes(&e["client_mail_list"]);
+    assert_eq!(client_payload::<ClientMailDelete>(&list), ClientMailDelete { mail_ids: vec![9, mail_id] });
+    assert_eq!(client_payload::<ClientMailOpen>(&list), ClientMailOpen { mail_ids: vec![9, mail_id] });
+    let mail_and_box = bytes(&e["client_mail_and_box"]);
+    assert_eq!(
+        client_payload::<ClientMailPayCod>(&mail_and_box),
+        ClientMailPayCod { mail_id, mailbox_unit_id: 0x1234 }
+    );
+    assert_eq!(
+        client_payload::<ClientMailTakeCash>(&mail_and_box),
+        ClientMailTakeCash { mail_id, mailbox_unit_id: 0x1234 }
+    );
+    assert_eq!(client_payload::<ClientMailReturn>(&bytes(&e["client_return"])), ClientMailReturn { mail_id });
+    assert_eq!(
+        client_payload::<ClientMailTakeAllFromSelection>(&bytes(&e["client_take_all"])),
+        ClientMailTakeAllFromSelection { mail_ids: vec![9, mail_id], mailbox_unit_id: 0x1234 }
+    );
+    assert_eq!(
+        client_payload::<ClientMailTakeAttachment>(&bytes(&e["client_take_attachment"])),
+        ClientMailTakeAttachment { mail_id, index: 3, mailbox_unit_id: 0x1234 }
+    );
+
+    check(
+        e,
+        "available",
+        ServerMailAvailable {
+            new_mail: true,
+            mails: vec![
+                MailEntry {
+                    mail_id,
+                    sender_type: sender_type::PLAYER,
+                    content_type: content_type::PLAYER_MESSAGE,
+                    subject: "Un colis".into(),
+                    message: "Pour toi.".into(),
+                    currency_type: 1,
+                    currency_amount: 0x0102030405060708,
+                    cash_on_delivery: 9,
+                    expiry_days: 29.5,
+                    flags: mail_flags::IS_READ | mail_flags::NOT_RETURNABLE,
+                    sender: Identity { realm_id: 1, id: 40 },
+                    attachments: vec![
+                        MailAttachment {
+                            item2_id: 200001,
+                            stack_count: 3,
+                            charges: 2,
+                            random_circuit_data: 0x2122232425262728,
+                            random_glyph_data: 0x31323334,
+                            threshold_data: 0x4142434445464748,
+                            unknown7: 99999,
+                            microchip_item2_ids: [1, 2, 3, 4, 5],
+                            glyph_item2_ids: [6, 7, 8, 9, 10, 11, 12, 13],
+                        },
+                        MailAttachment { item2_id: 28, stack_count: 1, ..Default::default() },
+                    ],
+                    ..Default::default()
+                },
+                MailEntry {
+                    mail_id: 10,
+                    sender_type: sender_type::CREATURE,
+                    content_type: content_type::ACCOUNT_ITEM,
+                    subject_text_id: 1234567,
+                    body_text_id: 7654,
+                    from_creature_id: 65432,
+                    expiry_days: 30.0,
+                    ..Default::default()
+                },
+            ],
+        },
+    );
+    check(e, "available_old", ServerMailAvailable::default());
+    check(e, "result", ServerMailResult { action: action::PAY_COD, mail_id, result: mail_error::INSUFFICIENT_FUNDS });
+    check(
+        e,
+        "take_attachment",
+        ServerMailTakeAttachment { mail_id, result: mail_error::ITEM_INVENTORY_FULL, index: 3 },
+    );
+    check(e, "unavailable", ServerMailUnavailable { mail_id });
 }

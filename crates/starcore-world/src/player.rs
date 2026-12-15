@@ -21,14 +21,15 @@ use starcore_protocol::message::inner_packet;
 use starcore_protocol::messages::entity::{
     EntityModel, PlayerEntityModel, PropertyValue, ServerEntityCreate, ServerMovementControl, StatData, StatValue,
 };
+use starcore_protocol::messages::mail::ServerMailAvailable;
 use starcore_protocol::messages::player::{
     AbilitySpell, ActionSetAction, Fixed, InventoryItem, Item, ItemLocation, PlayerFaction, RewardModifier,
     RewardProperty, ServerAbilityBook, ServerAbilityPoints, ServerAccountCurrencyGrant, ServerAchievementInit,
     ServerActionSet, ServerAmpList, ServerChangeWorld, ServerCharacterFlagsUpdated, ServerCooldownList,
     ServerCostumeItemList, ServerCostumeList, ServerDatacubeUpdateList, ServerHousingBasics, ServerHousingNeighbours,
-    ServerInstanceSettings, ServerItemAdd, ServerMailAvailable, ServerMatchingQueueStatus, ServerPathInitialise,
-    ServerPetCustomisationList, ServerPhaseVisibilityWorldLocation, ServerPlayerCreate, ServerPremiumRewards,
-    ServerResurrectionState, ServerStanceChanged, ServerTimeOfDay, ServerTitles,
+    ServerInstanceSettings, ServerItemAdd, ServerMatchingQueueStatus, ServerPathInitialise, ServerPetCustomisationList,
+    ServerPhaseVisibilityWorldLocation, ServerPlayerCreate, ServerPremiumRewards, ServerResurrectionState,
+    ServerStanceChanged, ServerTimeOfDay, ServerTitles,
 };
 use starcore_protocol::messages::vendor::{BuybackItem, ServerBuybackItems};
 use starcore_protocol::messages::world::{AccountCurrency, ItemVisual};

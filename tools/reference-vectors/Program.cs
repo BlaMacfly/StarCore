@@ -1963,6 +1963,97 @@ string StsReply(uint statusCode, string status, StsWritable message, uint sequen
     };
 }
 
+// ---------------------------------------------------------------- world server: mail (phase 5 step 5)
+{
+    T ReadClient<T>(byte[] data) where T : IReadable, new()
+    {
+        var message = new T();
+        using var reader = new GamePacketReader(new MemoryStream(data));
+        message.Read(reader);
+        return message;
+    }
+
+    byte[] send = Bits(w =>
+    {
+        w.WriteStringWide("Étoile"); w.WriteStringWide("StarCore"); w.WriteStringWide("Un colis"); w.WriteStringWide("Pour toi.\nÀ bientôt !");
+        w.Write(0x0102030405060708ul); w.Write(0x1112131415161718ul); w.Write(2u, 2u); w.Write(0x1234u);
+        for (ulong i = 0ul; i < 10ul; i++) w.Write(i == 4ul ? 0ul : 0x1000000000000000ul + i);
+    });
+    var sendRead = ReadClient<W.Mail.ClientMailSend>(send);
+    if (sendRead.Name != "Étoile" || sendRead.Realm != "StarCore" || sendRead.Subject != "Un colis" || sendRead.Message != "Pour toi.\nÀ bientôt !"
+        || sendRead.CreditsSent != 0x0102030405060708ul || sendRead.CashOnDeliveryAmount != 0x1112131415161718ul
+        || sendRead.DeliverySpeed != GS.Mail.DeliverySpeed.Day || sendRead.MailboxUnitId != 0x1234u || sendRead.Items.Count != 10
+        || sendRead.Items[4] != 0ul || sendRead.Items[9] != 0x1000000000000009ul)
+        throw new Exception("ClientMailSend");
+    byte[] list = Bits(w => { w.Write(2u); w.Write(9ul); w.Write(0x1122334455667788ul); });
+    if (!ReadClient<W.Mail.ClientMailDelete>(list).MailList.SequenceEqual([9ul, 0x1122334455667788ul]))
+        throw new Exception("ClientMailDelete");
+    if (!ReadClient<W.Mail.ClientMailOpen>(list).MailList.SequenceEqual([9ul, 0x1122334455667788ul]))
+        throw new Exception("ClientMailOpen");
+    byte[] mailAndBox = Bits(w => { w.Write(0x1122334455667788ul); w.Write(0x1234u); });
+    var payRead = ReadClient<W.Mail.ClientMailPayCod>(mailAndBox);
+    if (payRead.MailId != 0x1122334455667788ul || payRead.MailboxUnitId != 0x1234u)
+        throw new Exception("ClientMailPayCod");
+    var cashRead = ReadClient<W.Mail.ClientMailTakeCash>(mailAndBox);
+    if (cashRead.MailId != 0x1122334455667788ul || cashRead.MailboxUnitId != 0x1234u)
+        throw new Exception("ClientMailTakeCash");
+    byte[] returned = Bits(w => w.Write(0x1122334455667788ul));
+    if (ReadClient<W.Mail.ClientMailReturn>(returned).MailId != 0x1122334455667788ul)
+        throw new Exception("ClientMailReturn");
+    byte[] takeAll = Bits(w => { w.Write(2u); w.Write(9ul); w.Write(0x1122334455667788ul); w.Write(0x1234u); });
+    var takeAllRead = ReadClient<W.Mail.ClientMailTakeAllFromSelection>(takeAll);
+    if (!takeAllRead.MailList.SequenceEqual([9ul, 0x1122334455667788ul]) || takeAllRead.MailboxUnitId != 0x1234u)
+        throw new Exception("ClientMailTakeAllFromSelection");
+    byte[] takeAttachment = Bits(w => { w.Write(0x1122334455667788ul); w.Write(3u); w.Write(0x1234u); });
+    var takeRead = ReadClient<W.Mail.ClientMailTakeAttachment>(takeAttachment);
+    if (takeRead.MailId != 0x1122334455667788ul || takeRead.Index != 3u || takeRead.MailboxUnitId != 0x1234u)
+        throw new Exception("ClientMailTakeAttachment");
+
+    // Every value set, those NexusForever never sets included, to check where each goes.
+    var available = new W.Mail.ServerMailAvailable
+    {
+        NewMail = true,
+        MailList =
+        [
+            new W.Mail.ServerMailAvailable.Mail
+            {
+                MailId = 0x1122334455667788, SenderType = GS.Mail.SenderType.Player, ContentType = GS.Mail.ContentType.PlayerMessage, Subject = "Un colis", Message = "Pour toi.",
+                CurrencySentType = 1, CurrencySentAmount = 0x0102030405060708, CostOnDeliveryAmount = 9, ExpiryTimeInDays = 29.5f,
+                Flags = GS.Mail.MailFlag.IsRead | GS.Mail.MailFlag.NotReturnable, Sender = new W.Shared.Identity { RealmId = 1, Id = 40 },
+                Attachments =
+                [
+                    new W.Mail.ServerMailAvailable.Attachment
+                    {
+                        Item2Id = 200001, StackCount = 3, Charges = 2, ItemRandomCircuitData = 0x2122232425262728, ItemRandomGlyphData = 0x31323334, ThresholdData = 0x4142434445464748,
+                        Unknown7 = 99999, Item2IdMicrochip = [1, 2, 3, 4, 5], Item2IdGlyph = [6, 7, 8, 9, 10, 11, 12, 13]
+                    },
+                    new W.Mail.ServerMailAvailable.Attachment { Item2Id = 28, StackCount = 1 }
+                ]
+            },
+            new W.Mail.ServerMailAvailable.Mail
+            {
+                MailId = 10, SenderType = GS.Mail.SenderType.Creature, ContentType = GS.Mail.ContentType.AccountItem, Subject = "", Message = "",
+                SubjectStringId = 1234567, BodyStringId = 7654, FromCreatureId = 65432, ExpiryTimeInDays = 30f
+            }
+        ]
+    };
+
+    root["world_mail"] = new JsonObject
+    {
+        ["client_send"] = Hex(send),
+        ["client_mail_list"] = Hex(list),
+        ["client_mail_and_box"] = Hex(mailAndBox),
+        ["client_return"] = Hex(returned),
+        ["client_take_all"] = Hex(takeAll),
+        ["client_take_attachment"] = Hex(takeAttachment),
+        ["available"] = Hex(Bits(available.Write)),
+        ["available_old"] = Hex(Bits(new W.Mail.ServerMailAvailable { NewMail = false }.Write)),
+        ["result"] = Hex(Bits(new W.Mail.ServerMailResult { Action = 3, MailId = 0x1122334455667788, Result = WStatic.GenericError.MailInsufficientFunds }.Write)),
+        ["take_attachment"] = Hex(Bits(new W.Mail.ServerMailTakeAttachment { MailId = 0x1122334455667788, Result = WStatic.GenericError.ItemInventoryFull, Index = 3 }.Write)),
+        ["unavailable"] = Hex(Bits(new W.Mail.ServerMailUnavailable { MailId = 0x1122334455667788 }.Write)),
+    };
+}
+
 // ---------------------------------------------------------------- password provider (account creation)
 {
     byte[] s = Pattern(16, 17, 3);
