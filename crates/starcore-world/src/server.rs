@@ -1,6 +1,7 @@
 //! The world listener.
 
 use crate::grouping;
+use crate::mailing;
 use crate::session::{self, World};
 use starcore_database::{AuthStore, CharacterStore};
 use std::sync::Arc;
@@ -51,6 +52,7 @@ pub async fn serve<A: AuthStore, C: CharacterStore>(
         }
     };
     tracker.spawn(updates.instrument(tracing::info_span!("world update")));
+    tracker.spawn(mailing::run(world.clone(), shutdown.clone()).instrument(tracing::info_span!("mail")));
     loop {
         tokio::select! {
             () = shutdown.cancelled() => break,

@@ -20,6 +20,8 @@
 //!   handles them;
 //! - [`quest_data`]: the quest tables; [`quest`]: a character's quests; [`questing`]: quests as a connection handles
 //!   them;
+//! - [`mail`]: the letters of a character; [`mailing`]: the mail as a connection handles it, the letters of the
+//!   commands and those whose time is over;
 //! - [`game`]: a character in the world: entry, movement, chat, commands, inventory, spells, logout and save;
 //! - [`session`], [`server`]: connections.
 
@@ -47,6 +49,8 @@ pub mod guilds;
 pub mod inventory;
 pub mod items;
 pub mod loot;
+pub mod mail;
+pub mod mailing;
 pub mod maps;
 pub mod names;
 pub mod net_dictionary;

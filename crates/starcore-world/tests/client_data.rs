@@ -96,12 +96,27 @@ fn every_creation_choice_of_the_client_builds() {
 
 #[test]
 #[ignore = "needs client data: set STARCORE_TEST_DATA and run with --include-ignored"]
+fn letters_have_a_price() {
+    use starcore_database::NewItem;
+    use starcore_world::mail::cost;
+
+    let game = GameData::load(&tbl_dir()).unwrap();
+    let item = NewItem { item_id: *game.items.keys().min().unwrap(), stack_count: 1, ..Default::default() };
+    let plain = cost(&game, 0, &[]).unwrap();
+    assert!(plain > 0);
+    let with_items: Vec<u64> = (0..3).map(|speed| cost(&game, speed, &[item]).unwrap()).collect();
+    assert!(with_items.iter().all(|&cost| cost > plain), "every delivery speed has its price");
+    assert!(with_items.is_sorted_by(|fast, slow| fast > slow), "the faster the dearer");
+}
+
+#[test]
+#[ignore = "needs client data: set STARCORE_TEST_DATA and run with --include-ignored"]
 fn every_class_enters_the_world() {
     use starcore_database::{CharacterDetails, StartLocation};
     use starcore_protocol::messages::world::ClientCharacterCreate;
     use starcore_world::character_create::{Ids, build, start_locations};
     use starcore_world::maps::Maps;
-    use starcore_world::player::{PlayerState, all_properties, entry_messages};
+    use starcore_world::player::{Found, PlayerState, all_properties, entry_messages};
 
     let game = GameData::load(&tbl_dir()).unwrap();
     let rows = game
@@ -141,7 +156,7 @@ fn every_class_enters_the_world() {
             "class {}",
             entry.class_id
         );
-        let messages = entry_messages(&player, &account, &game, 1, chrono::Utc::now(), 0, Vec::new());
+        let messages = entry_messages(&player, &account, &game, 1, chrono::Utc::now(), 0, Found::default());
         assert!(messages.after_entities.len() > 30);
         classes.insert(entry.class_id);
     }

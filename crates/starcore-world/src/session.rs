@@ -18,6 +18,8 @@ use crate::game_data::GameData;
 use crate::groups::Groups;
 use crate::guilding;
 use crate::guilds::Guilds;
+use crate::mail::{self, Post};
+use crate::mailing;
 use crate::maps::Maps;
 use crate::player::DEFAULT_DAY_LENGTH;
 use crate::players::{Mail, Players};
@@ -26,7 +28,7 @@ use crate::social::Social;
 use chrono::{Local, Utc};
 use futures::future::BoxFuture;
 use futures::{SinkExt, StreamExt};
-use starcore_command::Commands;
+use starcore_command::{Commands, Posting};
 use starcore_crypto::PacketCrypt;
 use starcore_crypto::packet_crypt::AUTH_MESSAGE;
 use starcore_database::rbac::role;
@@ -119,6 +121,8 @@ pub struct World<A, C> {
     pub guilds: Guilds,
     /// The task writing the guilds to the character database, until [`crate::server::serve`] starts it.
     guild_writer: std::sync::Mutex<Option<Writer>>,
+    /// The mail on its way from one character to another.
+    pub post: Post,
     /// Where the entities of the worlds come from (none: the worlds are empty).
     world_entities: Option<EntitySource>,
     /// Held while a world's entities load, so that they load once.
@@ -153,6 +157,7 @@ impl<A: AuthStore, C: CharacterStore> World<A, C> {
     /// base properties.
     pub async fn new(auth: A, characters: C, game: Arc<GameData>, config: WorldConfig) -> Result<Self, DbError> {
         let (max_character, max_item) = characters.max_ids().await?;
+        let post = Post::new(characters.max_mail_id().await?);
         let starts = start_locations(characters.start_locations().await?);
         let base_properties = characters.base_properties().await?;
         let maps = Maps::new(config.map_directory.clone());
@@ -187,6 +192,7 @@ impl<A: AuthStore, C: CharacterStore> World<A, C> {
             group_writer: std::sync::Mutex::new(None),
             guilds,
             guild_writer: std::sync::Mutex::new(None),
+            post,
             world_entities: None,
             world_loading: tokio::sync::Mutex::new(()),
         })
@@ -195,6 +201,12 @@ impl<A: AuthStore, C: CharacterStore> World<A, C> {
     /// Lets players run commands from the chat.
     pub fn with_commands(mut self, commands: Commands<A>) -> Self {
         self.commands = Some(commands);
+        self
+    }
+
+    /// Takes the letters the `send` commands post (the other end goes to [`Commands::with_letters`]).
+    pub fn with_letter_orders(self, orders: mpsc::Receiver<Posting>) -> Self {
+        self.post.set_orders(orders);
         self
     }
 
@@ -419,13 +431,18 @@ where
     C: CharacterStore,
 {
     loop {
-        // The next time a quest under way runs out of time.
-        let deadline = session.game.as_ref().and_then(|g| g.player.quests.next_deadline());
+        // The next time a quest under way runs out of time, or a letter arrives or returns to its sender.
+        let in_game = session.game.as_ref();
+        let quest = in_game.and_then(|g| g.player.quests.next_deadline());
+        let letter = in_game.and_then(|g| g.mailbox.next_event());
+        let letter = letter.map(|at| Instant::now() + (at - mail::now()).to_std().unwrap_or_default());
+        let deadline = quest.into_iter().chain(letter).min();
         let timer = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline.unwrap_or_else(Instant::now)));
         let next = tokio::select! {
             () = shutdown.cancelled() => return Ok(()),
             () = timer, if deadline.is_some() => {
                 game::quest_timers(connection, session, world).await?;
+                mailing::timers(connection, session, world).await?;
                 continue;
             }
             Some(mail) = inbox.recv() => {
@@ -435,6 +452,7 @@ where
                         game::killed(connection, session, world, xp, creature, creature_id).await?
                     }
                     Mail::Guild(look) => guilding::look(connection, session, world, look).await?,
+                    Mail::Letter(letter) => mailing::arrived(connection, session, world, *letter).await?,
                 }
                 continue;
             }

@@ -38,6 +38,14 @@ impl Wallet {
         costs.iter().all(|&(currency, amount)| self.can_afford(currency, amount))
     }
 
+    /// Whether the currency can take this much without going over its cap.
+    pub fn has_room_for(&self, game: &GameData, currency: u8, amount: u64) -> bool {
+        game.currencies.get(&u32::from(currency)).is_some_and(|entry| {
+            let total = self.amount(currency).checked_add(amount);
+            total.is_some_and(|total| entry.cap == 0 || total <= entry.cap)
+        })
+    }
+
     /// `CurrencyAddAmount`: the new amount, capped, and the messages that tell it. Nothing for a currency the game
     /// does not have (NexusForever throws).
     pub fn add(&mut self, game: &GameData, currency: u8, amount: u64, loot: bool) -> Vec<Vec<u8>> {

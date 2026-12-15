@@ -16,6 +16,7 @@ use crate::guilds::GuildLook;
 use crate::player::packet;
 use crate::spell::Spell;
 use starcore_data::MapFile;
+use starcore_database::Letter;
 use starcore_protocol::messages::entity::{
     EntityCommand, EntityModel, PackedF32, PackedVector3, ServerEntityCommand, ServerEntityCreate, ServerEntityDestroy,
     ServerPlayerChanged, ServerSetUnitPathType,
@@ -37,7 +38,7 @@ pub type Packet = Arc<[u8]>;
 pub type Outbox = mpsc::UnboundedSender<Mail>;
 
 /// What the world sends a connection.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Mail {
     /// An inner packet to encrypt and send.
     Packet(Packet),
@@ -46,6 +47,8 @@ pub enum Mail {
     Kill { xp: u32, creature: u32, creature_id: u32 },
     /// What the character's entity now shows of its guilds ([`crate::guilds`]).
     Guild(GuildLook),
+    /// A letter for the character ([`crate::mail`]), already in the database.
+    Letter(Box<Letter>),
 }
 
 pub(crate) fn shared(message: Vec<u8>) -> Packet {
@@ -699,6 +702,16 @@ impl Players {
         Some((spawn.creature_id()?, spawn.checklist_index()))
     }
 
+    /// Whether a player sees an entity of this type closer than `range`.
+    pub fn is_near(&self, guid: u32, unit: u32, entity_type: u8, range: f32) -> bool {
+        let state = self.state();
+        let Some(player) = state.players.get(&guid).filter(|p| p.seen_entities.contains(&unit)) else { return false };
+        let spawn = state.worlds.get(&player.world_id).and_then(|world| world.spawn(unit));
+        spawn.is_some_and(|spawn| {
+            spawn.model().entity_type() == entity_type && in_range(player.movement.position, spawn.position, range)
+        })
+    }
+
     /// The virtual items a player's quests want, for the loot of the creatures it kills.
     pub fn set_virtual_wanted(&self, guid: u32, wanted: Vec<u32>) {
         if let Some(player) = self.state().players.get_mut(&guid) {
@@ -840,7 +853,7 @@ mod tests {
         std::iter::from_fn(|| inbox.try_recv().ok())
             .filter_map(|mail| match mail {
                 Mail::Packet(packet) => Some(opcode(&packet)),
-                Mail::Kill { .. } | Mail::Guild(_) => None,
+                Mail::Kill { .. } | Mail::Guild(_) | Mail::Letter(_) => None,
             })
             .collect()
     }

@@ -4,7 +4,8 @@
 //! StarCore saves a character when it leaves the game (logout, disconnection, server stop): position, rotation,
 //! world and zone, play time, level, experience and rested experience, items, currencies, quests, `isOnline` and
 //! `lastOnline`.
-//! NexusForever also saves every few minutes. Health is not saved: a character comes back alive.
+//! NexusForever also saves every few minutes; StarCore also saves when items or credits go through the mail
+//! ([`crate::mailing`]). Health is not saved: a character comes back alive.
 
 use crate::chatting;
 use crate::equipment::Outcome;
@@ -13,7 +14,9 @@ use crate::game_data::GameData;
 use crate::grouping;
 use crate::guilding;
 use crate::inventory::{Creation, location};
-use crate::player::{PlayerState, entry_messages, packet};
+use crate::mail::{self, Mailbox};
+use crate::mailing;
+use crate::player::{Found, PlayerState, entry_messages, packet};
 use crate::players::{Arrival, LOCAL_CHAT_RANGE, Movement};
 use crate::questing::{self, QuestCommand};
 use crate::session::{Connection, Session, SessionError, World};
@@ -98,6 +101,8 @@ pub struct InGame {
     pub quest_zone: Option<u32>,
     /// The zone it last stood in, for `/who` and the zone channel.
     pub social_zone: Option<u16>,
+    /// Its letters.
+    pub mailbox: Mailbox,
 }
 
 /// A chat line of the system channel (`GlobalChatManager.SendMessage`, the command context's `SendText`).
@@ -143,6 +148,8 @@ where
     let (saved_rest, last_online) = (details.rest_bonus_xp, details.last_online);
     let mut player = PlayerState::new(&world.game, &world.base_properties, details, &world.ids);
     player.rest_bonus_xp = rest_xp_at_login(&world.game, player.level, world_id, saved_rest, last_online, Utc::now());
+    // Nothing below fails: from here the character is in the game until `leave`.
+    let mut mailbox = mailing::enter(world, character_id, session.outbox.clone()).await?;
     // `GuildManager.OnLogin`: the entity shows the character's guilds from the start.
     let guilds = guilding::enter(world, &mut player, session.outbox.clone());
     let character = &player.details.character;
@@ -160,9 +167,11 @@ where
         unit,
     });
     tracing::info!(character = character_id, name = %character.name, guid, world = world_id, "entering the world");
-    let buybacks = world.players.buybacks(character_id);
-    let mut messages =
-        entry_messages(&player, account, &world.game, guid, Utc::now(), world.config.day_length, buybacks);
+    let found = Found {
+        buybacks: world.players.buybacks(character_id),
+        mail: mailbox.available(world.config.realm_id, mail::now()),
+    };
+    let mut messages = entry_messages(&player, account, &world.game, guid, Utc::now(), world.config.day_length, found);
     messages.before_entities.splice(0..0, charges);
     // `Player.OnLogin`: the message of the day, the guilds, then the matching queue's status, already there.
     let mut at = messages.after_entities.len().saturating_sub(1);
@@ -173,8 +182,16 @@ where
     }
     messages.after_entities.splice(at..at, guilds);
     world.players.set_virtual_wanted(guid, player.quests.virtual_items_wanted(&world.game.quests));
-    let mut in_game =
-        InGame { guid, player, since: Instant::now(), logout: None, vendor: None, quest_zone: None, social_zone: None };
+    let mut in_game = InGame {
+        guid,
+        player,
+        since: Instant::now(),
+        logout: None,
+        vendor: None,
+        quest_zone: None,
+        social_zone: None,
+        mailbox,
+    };
     // NexusForever's chat server answers the login once the character is in the world.
     let channels = chatting::enter(world, &mut in_game, session.outbox.clone()).await;
     let friends = friending::enter(world, account, &in_game, session.outbox.clone());
@@ -306,6 +323,9 @@ where
         Some(opcode) if grouping::OPCODES.contains(&opcode) => grouping::handle(world, in_game, packet)?,
         Some(opcode) if guilding::OPCODES.contains(&opcode) => {
             guilding::handle(connection, world, in_game, packet).await?
+        }
+        Some(opcode) if mailing::OPCODES.contains(&opcode) => {
+            mailing::handle(connection, world, in_game, packet).await?
         }
         Some(opcode) if friending::OPCODES.contains(&opcode) => {
             friending::handle(connection, world, in_game, packet).await?
@@ -686,12 +706,10 @@ where
     friending::leave(world, &in_game);
     grouping::leave(world, &in_game);
     guilding::leave(world, &in_game);
+    mailing::leave(world, &in_game);
     let Some((world_id, movement)) = world.players.leave(in_game.guid) else { return Ok(()) };
     let details = &in_game.player.details;
-    let mut save =
-        logout_save(&world.game, &world.maps, &in_game.player, world_id, &movement, in_game.since.elapsed()).await;
-    save.items = in_game.player.inventory.changes();
-    save.quests = in_game.player.quests.changes(Instant::now());
+    let save = save(&world.game, &world.maps, &in_game.player, world_id, &movement, in_game.since.elapsed()).await;
     world.characters.save_logout(details.character.id, &save).await?;
     tracing::info!(
         character = details.character.id,
@@ -707,7 +725,16 @@ where
     Ok(())
 }
 
-async fn logout_save(
+/// What the database would hold of a character in the game, saved now with the state of `player`.
+pub(crate) async fn current_save<A, C>(world: &World<A, C>, in_game: &InGame, player: &PlayerState) -> LogoutSave {
+    let (world_id, movement) = world.players.position(in_game.guid).unwrap_or_else(|| {
+        let character = &player.details.character;
+        (character.world_id, Movement::new(character.location, player.details.rotation))
+    });
+    save(&world.game, &world.maps, player, world_id, &movement, in_game.since.elapsed()).await
+}
+
+async fn save(
     game: &GameData,
     maps: &crate::maps::Maps,
     player: &PlayerState,
@@ -733,11 +760,11 @@ async fn logout_save(
         time_played_total: details.time_played_total.saturating_add(played),
         time_played_level: details.time_played_level.saturating_add(played),
         last_online: Utc::now().naive_utc(),
-        items: Default::default(),
+        items: player.inventory.changes(),
         level: player.level,
         total_xp: player.total_xp,
         rest_bonus_xp: player.rest_bonus_xp,
         currencies: player.wallet.saved(),
-        quests: Default::default(),
+        quests: player.quests.changes(Instant::now()),
     }
 }

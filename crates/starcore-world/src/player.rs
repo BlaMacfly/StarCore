@@ -21,7 +21,6 @@ use starcore_protocol::message::inner_packet;
 use starcore_protocol::messages::entity::{
     EntityModel, PlayerEntityModel, PropertyValue, ServerEntityCreate, ServerMovementControl, StatData, StatValue,
 };
-use starcore_protocol::messages::mail::ServerMailAvailable;
 use starcore_protocol::messages::player::{
     AbilitySpell, ActionSetAction, Fixed, InventoryItem, Item, ItemLocation, PlayerFaction, RewardModifier,
     RewardProperty, ServerAbilityBook, ServerAbilityPoints, ServerAccountCurrencyGrant, ServerAchievementInit,
@@ -501,8 +500,17 @@ pub struct EntryMessages {
     pub after_entities: Vec<Vec<u8>>,
 }
 
-/// Everything `Player.OnAddToMap` sends, with what NexusForever's managers send for a character without titles,
-/// costumes, quests or mail.
+/// What a character finds on entering the game that is not kept with it.
+#[derive(Debug, Clone, Default)]
+pub struct Found {
+    /// What it can buy back.
+    pub buybacks: Vec<BuybackItem>,
+    /// Its letters ([`crate::mail::Mailbox::available`]).
+    pub mail: Vec<u8>,
+}
+
+/// Everything `Player.OnAddToMap` sends, with what NexusForever's managers send for a character without titles or
+/// costumes.
 pub fn entry_messages(
     player: &PlayerState,
     account: &WorldAccount,
@@ -510,7 +518,7 @@ pub fn entry_messages(
     guid: u32,
     now: DateTime<Utc>,
     day_length: u32,
-    buybacks: Vec<BuybackItem>,
+    Found { buybacks, mail }: Found,
 ) -> EntryMessages {
     let details = &player.details;
     let character = &details.character;
@@ -627,7 +635,7 @@ pub fn entry_messages(
 
     out.push(packet(&ServerPetCustomisationList { unlocked_flair: Fixed(vec![0; 64]), ..Default::default() }));
     out.push(packet(&ServerDatacubeUpdateList::default()));
-    out.push(packet(&ServerMailAvailable { new_mail: true, ..Default::default() }));
+    out.push(mail);
     for &(currency_type, amount) in account.data.currencies.iter().filter(|(c, _)| *c != CURRENCY_PROMOTION_TOKEN) {
         out.push(packet(&ServerAccountCurrencyGrant {
             currency: AccountCurrency { currency_type, amount },

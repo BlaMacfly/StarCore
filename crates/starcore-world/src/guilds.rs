@@ -1560,7 +1560,7 @@ mod tests {
             match mail {
                 Mail::Packet(packet) => packets.push(packet.to_vec()),
                 Mail::Guild(look) => looks.push(look),
-                Mail::Kill { .. } => {}
+                Mail::Kill { .. } | Mail::Letter(_) => {}
             }
         }
         (packets, looks)

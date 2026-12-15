@@ -502,6 +502,24 @@ impl Inventory {
         Some(vec![Event::Message(packet(&added))])
     }
 
+    /// `Inventory.ItemRemove`: an item of the inventory bag leaves the character for good, into a letter. It is no
+    /// longer the inventory's to save, nor to delete.
+    pub fn take_out(&mut self, guid: u64) -> Option<(Event, NewItem)> {
+        let at = self.location_of(guid).filter(|at| at.location == location::INVENTORY)?;
+        let item = self.bag_mut(at.location).items.remove(&at.bag_index)?;
+        self.loaded.remove(&guid);
+        let deleted = ServerItemDelete { item_guid: guid, reason: reason::NO_REASON };
+        Some((Event::Message(packet(&deleted)), item))
+    }
+
+    /// `Inventory.AddItem` into the inventory bag, for an item the database has and gives to the character (out of a
+    /// letter): the first free slot, `None` when there is none.
+    pub fn put_in(&mut self, item: NewItem) -> Option<Vec<Event>> {
+        let events = self.add_back(item)?;
+        self.loaded.insert(item.id, item);
+        Some(events)
+    }
+
     // ------------------------------------------------------------ helpers
 
     fn bag_mut(&mut self, location: u16) -> &mut Bag {
@@ -908,6 +926,31 @@ pub(crate) mod tests {
             inventory.move_item(&game, at(0, 17), at(1, 20)).unwrap(),
             [Event::Unequipped { bag_index: 17, item_id: BAG }, moved(1, 1, 0)]
         );
+    }
+
+    #[test]
+    fn items_go_into_letters_and_come_out_of_them() {
+        let game = game();
+        let (one, two) = (item(1, POTION, 1, 0, 5), item(2, CHEST, 0, 0, 1));
+        let mut inventory = Inventory::load(&game, &[one, two]);
+        assert_eq!(
+            inventory.take_out(1),
+            Some((Event::Message(packet(&ServerItemDelete { item_guid: 1, reason: 0x31 })), one))
+        );
+        assert!(inventory.changes().is_empty(), "neither deleted nor changed: the letter has it");
+        assert_eq!(inventory.take_out(1), None, "not there any more");
+        assert_eq!(inventory.take_out(2), None, "equipped");
+
+        let letter = NewItem { location: LOCATION_NONE, bag_index: 0, ..item(7, POTION, 1, 0, 3) };
+        let events = inventory.put_in(letter).unwrap();
+        let placed = item(7, POTION, 1, 0, 3);
+        assert_eq!(events, [added(&placed, 0x31)]);
+        let changes = inventory.changes();
+        assert_eq!((changes.created, changes.changed), (vec![], vec![placed]), "the database has it, elsewhere");
+        for id in 10..25 {
+            inventory.put_in(item(id, CHEST, 1, 0, 1)).unwrap();
+        }
+        assert_eq!(inventory.put_in(item(25, CHEST, 1, 0, 1)), None, "full");
     }
 
     #[test]
