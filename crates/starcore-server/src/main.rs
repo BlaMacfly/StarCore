@@ -13,7 +13,7 @@ mod config;
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use config::Config;
-use starcore_command::{Commands, Context as CommandContext, Shutdown};
+use starcore_command::{Commands, Context as CommandContext, Shutdown, letter_counter};
 use starcore_database::rbac::role;
 use starcore_database::schema::{self, SchemaStatus};
 use starcore_database::{
@@ -265,6 +265,11 @@ async fn run(config: Config) -> anyhow::Result<()> {
         currencies.sort_unstable();
         commands = commands.with_currencies(currencies);
     }
+    // The world posts the letters of the `send` commands.
+    let (letters, orders) = letter_counter();
+    if world.is_some() {
+        commands = commands.with_letters(letters);
+    }
     let mut servers = tokio::task::JoinSet::new();
     if config.sts.enabled {
         let listener = TcpListener::bind(config.sts.bind)
@@ -291,6 +296,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
         .await
         .context("cannot read the character database")?
         .with_commands(commands.clone())
+        .with_letter_orders(orders)
         .with_world_store(resources.world.clone())
         .await
         .context("cannot read the world database's loot")?
