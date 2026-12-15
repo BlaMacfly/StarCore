@@ -146,6 +146,8 @@ async fn auth_database_and_login_on_mariadb() {
     };
     assert_eq!(messages.messages.len(), 1);
     assert!(messages.messages[0].messages[1].starts_with("Willkommen"));
+    // NexusForever's table has English and German only: the French and Chinese clients find an empty text.
+    assert_eq!(messages.messages[0].messages[2..], ["", "", ""]);
     assert_eq!((realm.address, realm.port, realm.account_id), (0x7F00_0001, world_port, id));
     let stored = db.account_by_email(EMAIL).await.unwrap().unwrap();
     assert_eq!(stored.session_key, starcore_protocol::Guid(realm.session_key).to_hex());

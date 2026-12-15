@@ -77,7 +77,7 @@ async fn sts_then_auth_hands_over_a_realm_and_session_key() {
         panic!("login denied");
     };
     assert_eq!(messages.messages.len(), 1);
-    assert_eq!(messages.messages[0].messages, ["Welcome", "", "Bienvenue"]);
+    assert_eq!(messages.messages[0].messages, ["Welcome", "", "Bienvenue", "", ""]);
     assert_eq!(realm.address, 0x7F00_0001);
     assert_eq!(realm.port, servers._world.local_addr().unwrap().port());
     assert_eq!(realm.account_id, servers.account_id);

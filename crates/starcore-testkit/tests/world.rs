@@ -389,7 +389,7 @@ async fn from_sts_to_the_character_list() {
     assert_eq!(realms.realms.len(), 2);
     assert_eq!((realms.realms[0].realm_name.as_str(), realms.realms[0].status), ("StarCore", RealmStatus::Up));
     assert_eq!((realms.realms[1].realm_name.as_str(), realms.realms[1].status), ("Elsewhere", RealmStatus::Down));
-    assert_eq!(realms.messages[0].messages, ["Welcome"]);
+    assert_eq!(realms.messages[0].messages, ["Welcome", "", "", "", ""]);
     assert_eq!(world.character_list().await.unwrap().list.characters.len(), 2);
 }
 

@@ -56,8 +56,17 @@ pub async fn first_online(realms: Vec<Realm>, timeout: Duration) -> Option<Onlin
     None
 }
 
+/// The texts each realm message carries at least: one for every language of the client. NexusForever's `Language`
+/// numbers them from 1 (English, German, French, then Chinese, 5), and the client reads the text of its own.
+const CLIENT_LANGUAGES: usize = 5;
+
 /// Realm messages as the client expects them (NexusForever's `ServerMessageInfo`): one entry per index, each holding
 /// a list of texts indexed by language, with empty strings for missing languages.
+///
+/// Deliberate difference: every list goes up to the client's last language. NexusForever stops at the last one the
+/// `server_message` table has (German, as it comes), but the character screen of the 16042 client reads the text of its
+/// language without checking the list's length: the French client reads past the end, and may crash. It shows the first
+/// text when its own is empty.
 pub fn realm_messages(rows: &[RealmMessageRow]) -> Vec<RealmMessage> {
     let mut indexes: Vec<u8> = rows.iter().map(|row| row.index).collect();
     indexes.sort_unstable();
@@ -66,7 +75,8 @@ pub fn realm_messages(rows: &[RealmMessageRow]) -> Vec<RealmMessage> {
         .into_iter()
         .map(|index| {
             let group: Vec<&RealmMessageRow> = rows.iter().filter(|row| row.index == index).collect();
-            let count = group.iter().map(|row| usize::from(row.language) + 1).max().unwrap_or(0);
+            let last = group.iter().map(|row| usize::from(row.language) + 1).max().unwrap_or(0);
+            let count = last.max(CLIENT_LANGUAGES);
             let mut messages = vec![String::new(); count];
             for row in group {
                 messages[usize::from(row.language)] = row.message.clone();
@@ -87,8 +97,13 @@ mod tests {
         let messages = realm_messages(&rows);
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0].index, 1);
-        assert_eq!(messages[0].messages, ["Hello", "", "Bonjour"]);
-        assert_eq!(messages[1].messages, ["Welcome", "Willkommen"]);
+        // Every client finds a text for its language, the French (2) and Chinese (4) ones included.
+        assert_eq!(messages[0].messages, ["Hello", "", "Bonjour", "", ""]);
+        assert_eq!(messages[1].messages, ["Welcome", "Willkommen", "", "", ""]);
+
+        let beyond = realm_messages(&[row(1, 6, "Hola")]);
+        assert_eq!(beyond[0].messages, ["", "", "", "", "", "", "Hola"]);
+        assert!(realm_messages(&[]).is_empty());
     }
 
     #[tokio::test]

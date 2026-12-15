@@ -151,7 +151,9 @@ schema. What remains is the real-client test.
 Deliberate differences from NF, both closing holes rather than changing what the client sees: the STS server issues a
 game token only after a verified SRP6 proof (NF only needs `/Auth/LoginStart`, so a client could skip the password),
 and it closes a connection after 5 failed logins. The auth server checks whether a realm is online when a client logs
-in (a TCP connection with a 2-second limit) instead of polling every 15 seconds.
+in (a TCP connection with a 2-second limit) instead of polling every 15 seconds. Realm messages, at login and in the
+realm list, have a text (empty if need be) for every language of the client: NF's stop at the last language its
+`server_message` table has, German, and the French client then reads past the end of the list, which may crash it.
 
 - `starcore-crypto`: SRP6 (server side), RC4, PacketCrypt.
 - `starcore-protocol`: bit stream, frame codec, the auth messages (`ServerHello`, `ClientHelloAuth`, encrypted
