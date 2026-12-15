@@ -7,6 +7,7 @@ pub mod combat;
 pub mod entity;
 pub mod friendship;
 pub mod group;
+pub mod guild;
 pub mod info;
 pub mod item;
 pub mod loot;

@@ -398,6 +398,7 @@ fn check_written<M: ServerMessage>(vectors: &Value, key: &str, message: &M) {
 #[test]
 fn world_entry_messages() {
     use starcore_protocol::messages::entity::*;
+    use starcore_protocol::messages::guild;
     use starcore_protocol::messages::player::*;
     use starcore_protocol::messages::world::{AccountCurrency, Identity};
     let v = vectors();
@@ -593,7 +594,8 @@ fn world_entry_messages() {
         "phase_visibility",
         ServerPhaseVisibilityWorldLocation { phases_that_perceive_me: 1, phases_i_perceive: 1 },
     );
-    check(e, "guild_init", ServerGuildInit { show_nameplate_index: 3, ..Default::default() });
+    let list = guild::GuildList { show_nameplate_index: 3, ..Default::default() };
+    check(e, "guild_init", guild::ServerGuildInit { list });
     check(
         e,
         "matching_queue_status",
@@ -2195,4 +2197,210 @@ fn world_group_messages() {
         },
     );
     check(e, "entity_group_association", ServerEntityGroupAssociation { unit_id: 0x1234, group_id: 9 });
+}
+
+#[test]
+fn world_guild_messages() {
+    use starcore_protocol::messages::guild::*;
+    use starcore_protocol::messages::world::Identity;
+    let v = vectors();
+    let e = &v["world_guild"];
+    let id = |id| Identity { realm_id: 1, id };
+    let part = |part_id, a, b, c| StandardPart { part_id, dye_color_ramp_ids: [a, b, c] };
+
+    let register: ClientGuildRegister = client_payload(&bytes(&e["client_register"]));
+    let standard = GuildStandard {
+        background: part(4, 1, 2, 3),
+        foreground: part(105, 16383, 0, 0),
+        scan_lines: part(200, 9, 8, 7),
+    };
+    let registered = GuildStandard { foreground: part(105, 16383, 0, 7), ..standard };
+    assert_eq!(
+        register,
+        ClientGuildRegister {
+            interaction_unit_id: 0x1234,
+            guild_type: guild_type::GUILD,
+            name: "Les Étoiles".into(),
+            master_title: "Maître".into(),
+            council_title: "Conseil".into(),
+            member_title: "Membre".into(),
+            standard: registered,
+            alternate_cost: true,
+        }
+    );
+    let operation: ClientGuildOperation = client_payload(&bytes(&e["client_operation"]));
+    assert_eq!(
+        operation,
+        ClientGuildOperation {
+            guild: id(0x1122334455667788),
+            rank: 9,
+            data: 0x8877665544332211,
+            text: "Étoile".into(),
+            operation: operation::MAKE_LEADER,
+        }
+    );
+    let response: ClientGuildInviteResponse = client_payload(&bytes(&e["client_invite_response"]));
+    assert_eq!(response, ClientGuildInviteResponse { accepted: true });
+    let holomark: ClientGuildHolomarkUpdate = client_payload(&bytes(&e["client_holomark_update"]));
+    assert_eq!(
+        holomark,
+        ClientGuildHolomarkUpdate { left_hidden: true, right_hidden: false, back_hidden: true, distance_near: true }
+    );
+
+    let rank = |name: &str, permissions, bank, money, repair| GuildRank {
+        name: name.into(),
+        permissions,
+        bank_withdrawal_permissions: bank,
+        money_withdrawal_limit: money,
+        repair_limit: repair,
+    };
+    let mut ranks: [GuildRank; 10] = Default::default();
+    ranks[0] = rank("Maître", rank_permission::LEADER, u64::MAX, u64::MAX, u64::MAX);
+    ranks[1] = rank("Conseil", rank_permission::COUNCIL, 1, 2, 3);
+    ranks[9] = rank("Membre", rank_permission::MEMBER_CHAT, 0, 0, 0);
+    let mut unlocked_perks = [0u8; 16];
+    unlocked_perks[0] = 0x01;
+    unlocked_perks[1] = 0x02;
+    unlocked_perks[15] = 0x80;
+    let mut bank_tab_names: [String; 10] = Default::default();
+    bank_tab_names[0] = "Un".into();
+    bank_tab_names[9] = "Dix".into();
+    let data = GuildData {
+        guild_id: 0x1122334455667788,
+        name: "Les Étoiles".into(),
+        flags: guild_flags::TAXES | guild_flags::RECRUITING,
+        guild_type: guild_type::GUILD,
+        ranks,
+        standard,
+        member_count: 2,
+        online_member_count: 1,
+        influence: 3,
+        bonus_influence_remaining: 4,
+        money: 0x0102030405060708,
+        war_coins: 5,
+        bank_tab_count: 6,
+        bank_tab_names,
+        unlocked_perks,
+        active_perks: vec![ActivePerk { perk: 0x3ABC, end_time: 1.5 }],
+        info: GuildInfo {
+            message_of_the_day: "Bienvenue !".into(),
+            info: "Une guilde.".into(),
+            queue_state: 6,
+            pvp_rating: PvpRating { wins: 1, losses: 2, draws: 3, rating: 4, season: 5, k_factor: 6 },
+            creation_days: -12.25,
+        },
+    };
+    let member = |identity, name: &str, rank| GuildMember {
+        identity,
+        rank,
+        name: name.into(),
+        sex: 1,
+        class: 4,
+        path: 3,
+        level: 50,
+        last_logout_days: -2.5,
+        pvp_wins: 1,
+        pvp_losses: 2,
+        pvp_draws: 3,
+        note: "Note".into(),
+        recruitment_availability: 2,
+        community_plot: 4,
+    };
+    let withdrawals = GuildWithdrawalInfo {
+        money_withdrawn_today: 7,
+        tab_withdraw_counts: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+        repair_money_today: 8,
+    };
+    let circle = GuildData { guild_id: 9, name: "Cercle".into(), guild_type: guild_type::CIRCLE, ..Default::default() };
+    let plain = GuildMember { identity: id(40), rank: 9, name: "Étoile".into(), ..Default::default() };
+    check(
+        e,
+        "init",
+        ServerGuildInit {
+            list: GuildList {
+                show_nameplate_index: 1,
+                guilds: vec![
+                    (data.clone(), member(id(40), "Étoile", 0), withdrawals),
+                    (circle, plain, GuildWithdrawalInfo::default()),
+                ],
+            },
+        },
+    );
+    check(e, "init_empty", ServerGuildInit::default());
+    check(
+        e,
+        "join",
+        ServerGuildJoin { guild: data, member: member(id(40), "Étoile", 0), withdrawals, show_nameplate: false },
+    );
+    check(
+        e,
+        "roster",
+        ServerGuildRoster {
+            guild: id(0x1122334455667788),
+            members: vec![member(id(40), "Étoile", 0), member(id(41), "B", 9)],
+            done: true,
+        },
+    );
+    check(
+        e,
+        "result",
+        ServerGuildResult {
+            guild: id(9),
+            reference_id: 3,
+            target_name: "Étoile".into(),
+            result: guild_result::INVITE_SENT,
+        },
+    );
+    check(e, "remove", ServerGuildRemove { guild: id(9) });
+    check(
+        e,
+        "member_remove",
+        ServerGuildMemberRemove { guild: id(9), member: id(41), member_count: 2, online_member_count: 1 },
+    );
+    check(
+        e,
+        "member_change",
+        ServerGuildMemberChange {
+            guild: id(9),
+            member: member(id(41), "B", 9),
+            member_count: 3,
+            online_member_count: 2,
+        },
+    );
+    let mut ranks: [GuildRank; 10] = Default::default();
+    ranks[0] = rank("Maître", rank_permission::LEADER, 0, 0, 0);
+    check(e, "rank_change", ServerGuildRankChange { guild: id(9), ranks });
+    check(
+        e,
+        "flags_update",
+        ServerGuildFlagsUpdate { guild: id(9), flags: guild_flags::TAXES | guild_flags::COMMUNITY_PRIVATE },
+    );
+    check(
+        e,
+        "invite",
+        ServerGuildInvite {
+            inviter_name: "Étoile".into(),
+            guild_name: "Les Étoiles".into(),
+            flags: guild_flags::RECRUITING,
+            guild_type: guild_type::WAR_PARTY,
+            unused: 0x0102030405060708,
+        },
+    );
+    check(e, "motd_update", ServerGuildMotdUpdate { guild: id(9), message_of_the_day: "Bienvenue !".into() });
+    check(e, "info_message_update", ServerGuildInfoMessageUpdate { guild: id(9), info: "Une guilde.".into() });
+    check(
+        e,
+        "unit_nameplate_changed",
+        ServerUnitGuildNameplateChanged {
+            unit_id: 0x1234,
+            guild_name: "Les Étoiles".into(),
+            guild_type: guild_type::ARENA_TEAM_5V5,
+        },
+    );
+    check(e, "unit_nameplate_none", ServerUnitGuildNameplateChanged { unit_id: 0x1234, ..Default::default() });
+    check(
+        e,
+        "unit_member_of_guild_change",
+        ServerUnitMemberOfGuildChange { unit_id: 0x1234, guild_ids: vec![9, 0x1122334455667788] },
+    );
 }

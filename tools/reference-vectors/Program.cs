@@ -1854,6 +1854,115 @@ string StsReply(uint statusCode, string status, StsWritable message, uint sequen
     };
 }
 
+// ---------------------------------------------------------------- world server: guilds (phase 5 step 4)
+{
+    T ReadClient<T>(byte[] data) where T : IReadable, new()
+    {
+        var message = new T();
+        using var reader = new GamePacketReader(new MemoryStream(data));
+        message.Read(reader);
+        return message;
+    }
+    W.Shared.Identity Id(ulong id) => new() { RealmId = 1, Id = id };
+    void Part(GamePacketWriter w, uint part, uint a, uint b, uint c) { w.Write(part, 14u); w.Write(a, 14u); w.Write(b, 14u); w.Write(c, 14u); }
+
+    byte[] register = Bits(w =>
+    {
+        w.Write(0x1234u); w.Write(1u, 4u); w.WriteStringWide("Les Étoiles"); w.WriteStringWide("Maître"); w.WriteStringWide("Conseil"); w.WriteStringWide("Membre");
+        Part(w, 4, 1, 2, 3); Part(w, 105, 16383, 0, 7); Part(w, 200, 9, 8, 7); w.Write(true);
+    });
+    var registerRead = ReadClient<W.Guild.ClientGuildRegister>(register);
+    if (registerRead.InteractionUnitId != 0x1234u || registerRead.GuildType != GS.Guild.GuildType.Guild || registerRead.GuildName != "Les Étoiles"
+        || registerRead.MasterTitle != "Maître" || registerRead.CouncilTitle != "Conseil" || registerRead.MemberTitle != "Membre"
+        || registerRead.GuildStandard.BackgroundIcon.GuildStandardPartId != 4 || registerRead.GuildStandard.BackgroundIcon.DyeColorRampId3 != 3
+        || registerRead.GuildStandard.ForegroundIcon.GuildStandardPartId != 105 || registerRead.GuildStandard.ForegroundIcon.DyeColorRampId1 != 16383
+        || registerRead.GuildStandard.ScanLines.GuildStandardPartId != 200 || registerRead.GuildStandard.ScanLines.DyeColorRampId3 != 7 || !registerRead.AlternateCost)
+        throw new Exception("ClientGuildRegister");
+    byte[] operation = Bits(w => { w.Write(1u, 14u); w.Write(0x1122334455667788ul); w.Write(9u); w.Write(0x8877665544332211ul); w.WriteStringWide("Étoile"); w.Write(21u, 6u); });
+    var operationRead = ReadClient<W.Guild.ClientGuildOperation>(operation);
+    if (operationRead.GuildIdentity.Id != 0x1122334455667788ul || operationRead.GuildIdentity.RealmId != 1 || operationRead.Rank != 9u
+        || operationRead.Data.UInt64Data != 0x8877665544332211ul || operationRead.TextValue != "Étoile" || operationRead.Operation != GS.Guild.GuildOperation.MakeLeader)
+        throw new Exception("ClientGuildOperation");
+    byte[] inviteResponse = Bits(w => w.Write(true));
+    if (!ReadClient<W.Guild.ClientGuildInviteResponse>(inviteResponse).Accepted)
+        throw new Exception("ClientGuildInviteResponse");
+    byte[] holomark = Bits(w => { w.Write(true); w.Write(false); w.Write(true); w.Write(true); });
+    var holomarkRead = ReadClient<W.Guild.ClientGuildHolomarkUpdate>(holomark);
+    if (!holomarkRead.LeftHidden || holomarkRead.RightHidden || !holomarkRead.BackHidden || !holomarkRead.DistanceNear)
+        throw new Exception("ClientGuildHolomarkUpdate");
+
+    // Every value set, those NexusForever never sets included, to check where each goes.
+    W.Guild.GuildStandard Standard() => new()
+    {
+        BackgroundIcon = new() { GuildStandardPartId = 4, DyeColorRampId1 = 1, DyeColorRampId2 = 2, DyeColorRampId3 = 3 },
+        ForegroundIcon = new() { GuildStandardPartId = 105, DyeColorRampId1 = 16383 },
+        ScanLines = new() { GuildStandardPartId = 200, DyeColorRampId1 = 9, DyeColorRampId2 = 8, DyeColorRampId3 = 7 }
+    };
+    W.Guild.GuildData Data()
+    {
+        var data = new W.Guild.GuildData
+        {
+            GuildId = 0x1122334455667788, GuildName = "Les Étoiles", Flags = GS.Guild.GuildFlag.Taxes | GS.Guild.GuildFlag.Recruiting, Type = GS.Guild.GuildType.Guild,
+            Ranks =
+            [
+                new W.Guild.GuildRank { RankName = "Maître", PermissionMask = (GS.Guild.GuildRankPermission)0xFFFFFFFE, BankWithdrawalPermissions = ulong.MaxValue, MoneyWithdrawalLimit = ulong.MaxValue, RepairLimit = ulong.MaxValue },
+                new W.Guild.GuildRank { RankName = "Conseil", PermissionMask = (GS.Guild.GuildRankPermission)0x1BC0, BankWithdrawalPermissions = 1, MoneyWithdrawalLimit = 2, RepairLimit = 3 },
+                new W.Guild.GuildRank(), new W.Guild.GuildRank(), new W.Guild.GuildRank(), new W.Guild.GuildRank(), new W.Guild.GuildRank(), new W.Guild.GuildRank(), new W.Guild.GuildRank(),
+                new W.Guild.GuildRank { RankName = "Membre", PermissionMask = (GS.Guild.GuildRankPermission)0x800 }
+            ],
+            GuildStandard = Standard(), MemberCount = 2, OnlineMemberCount = 1, Influence = 3, BonusInfluenceRemaining = 4, Money = 0x0102030405060708, WarCoins = 5,
+            BankTabCount = 6, BankTabNames = ["Un", "", "", "", "", "", "", "", "", "Dix"],
+            ActivePerks = [new W.Guild.GuildData.ActivePerk { Perk = (GS.Guild.GuildPerk)0x3ABC, EndTime = 1.5f }],
+            GuildInfo = new W.Guild.GuildData.Info
+            {
+                MessageOfTheDay = "Bienvenue !", GuildInfo = "Une guilde.", QueueState = GS.Guild.GuildQueueState.InBattle,
+                PvPRatings = new W.Guild.GuildData.Info.PvPRating { Wins = 1, Losses = 2, Draws = 3, Rating = 4, PvpSeason = 5, KFactor = 6 },
+                GuildCreationDateInDays = -12.25f
+            }
+        };
+        data.UnlockedPerks.SetBit(0, true);
+        data.UnlockedPerks.SetBit(9, true);
+        data.UnlockedPerks.SetBit(127, true);
+        return data;
+    }
+    W.Guild.GuildMember Member(ulong id, string name, uint rank) => new()
+    {
+        PlayerIdentity = Id(id), Rank = rank, Name = name, Sex = GS.Entity.Sex.Female, Class = GS.Entity.Class.Medic, Path = GS.PlayerPath.Path.Explorer,
+        Level = 50, LastLogoutTimeDays = -2.5f, PvpWins = 1, PvpLosses = 2, PvpDraws = 3, Note = "Note", RecruitmentAvailability = 2, CommunityReservedPlotIndex = 4
+    };
+    var withdrawals = new W.Guild.GuildWithdrawlInfo { BankMoneyWithdrawnToday = 7, BankTabWithdrawCount = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], BankRepairMoneyToday = 8 };
+    // NexusForever starts with ten empty slots (nulls): an empty list writes ten default ranks.
+    var plain = new W.Guild.GuildData { GuildId = 9, GuildName = "Cercle", Type = GS.Guild.GuildType.Circle, Ranks = [] };
+    var init = new W.Guild.ServerGuildInit { ShowNameplateIndex = 1 };
+    init.Guilds.Add(Data()); init.Self.Add(Member(40, "Étoile", 0)); init.BankWithdrawlInfo.Add(withdrawals);
+    init.Guilds.Add(plain); init.Self.Add(new W.Guild.GuildMember { PlayerIdentity = Id(40), Rank = 9, Name = "Étoile", Note = "" }); init.BankWithdrawlInfo.Add(new W.Guild.GuildWithdrawlInfo());
+    var roster = new W.Guild.ServerGuildRoster { GuildIdentity = Id(0x1122334455667788), GuildMembers = [Member(40, "Étoile", 0), Member(41, "B", 9)], Done = true };
+
+    root["world_guild"] = new JsonObject
+    {
+        ["client_register"] = Hex(register),
+        ["client_operation"] = Hex(operation),
+        ["client_invite_response"] = Hex(inviteResponse),
+        ["client_holomark_update"] = Hex(holomark),
+        ["init"] = Hex(Bits(init.Write)),
+        ["init_empty"] = Hex(Bits(new W.Guild.ServerGuildInit().Write)),
+        ["join"] = Hex(Bits(new W.Guild.ServerGuildJoin { GuildData = Data(), Self = Member(40, "Étoile", 0), WithdrawlInfo = withdrawals, DisplayThisGuildNameplate = false }.Write)),
+        ["roster"] = Hex(Bits(roster.Write)),
+        ["result"] = Hex(Bits(new W.Guild.ServerGuildResult { GuildIdentity = Id(9), ReferenceId = 3, TargetName = "Étoile", Result = GS.Guild.GuildResult.InviteSent }.Write)),
+        ["remove"] = Hex(Bits(new W.Guild.ServerGuildRemove { GuildIdentity = Id(9) }.Write)),
+        ["member_remove"] = Hex(Bits(new W.Guild.ServerGuildMemberRemove { GuildIdentity = Id(9), MemberToRemove = Id(41), MemberCount = 2, OnlineMemberCount = 1 }.Write)),
+        ["member_change"] = Hex(Bits(new W.Guild.ServerGuildMemberChange { GuildIdentity = Id(9), GuildMember = Member(41, "B", 9), MemberCount = 3, OnlineMemberCount = 2 }.Write)),
+        ["rank_change"] = Hex(Bits(new W.Guild.ServerGuildRankChange { GuildIdentity = Id(9), Ranks = [new W.Guild.GuildRank { RankName = "Maître", PermissionMask = (GS.Guild.GuildRankPermission)0xFFFFFFFE }] }.Write)),
+        ["flags_update"] = Hex(Bits(new W.Guild.ServerGuildFlagsUpdate { GuildIdentity = Id(9), Flags = GS.Guild.GuildFlag.Taxes | GS.Guild.GuildFlag.CommunityPrivate }.Write)),
+        ["invite"] = Hex(Bits(new W.Guild.ServerGuildInvite { InviterName = "Étoile", GuildName = "Les Étoiles", Flags = GS.Guild.GuildFlag.Recruiting, GuildType = GS.Guild.GuildType.WarParty, Unused = 0x0102030405060708 }.Write)),
+        ["motd_update"] = Hex(Bits(new W.Guild.ServerGuildMotdUpdate { GuildIdentity = Id(9), MessageOfTheDay = "Bienvenue !" }.Write)),
+        ["info_message_update"] = Hex(Bits(new W.Guild.ServerGuildInfoMessageUpdate { GuildIdentity = Id(9), InfoMessage = "Une guilde." }.Write)),
+        ["unit_nameplate_changed"] = Hex(Bits(new W.Guild.ServerUnitGuildNameplateChanged { UnitId = 0x1234, GuildName = "Les Étoiles", GuildType = GS.Guild.GuildType.ArenaTeam5v5 }.Write)),
+        ["unit_nameplate_none"] = Hex(Bits(new W.Guild.ServerUnitGuildNameplateChanged { UnitId = 0x1234, GuildName = "", GuildType = GS.Guild.GuildType.None }.Write)),
+        ["unit_member_of_guild_change"] = Hex(Bits(new W.Guild.ServerUnitMemberOfGuildChange { UnitId = 0x1234, GuildIds = [9, 0x1122334455667788] }.Write)),
+    };
+}
+
 // ---------------------------------------------------------------- password provider (account creation)
 {
     byte[] s = Pattern(16, 17, 3);

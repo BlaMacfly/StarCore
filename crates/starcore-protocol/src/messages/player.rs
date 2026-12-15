@@ -578,15 +578,6 @@ pub struct ServerPhaseVisibilityWorldLocation {
     pub phases_i_perceive: u32,
 }
 
-/// The player's guilds. NexusForever writes the guild count, the nameplate guild's index, then the guilds and two
-/// lists without counts; StarCore sends no guild.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Message)]
-#[message(server, opcode = ServerGuildInit)]
-pub struct ServerGuildInit {
-    pub guilds: NoEntries,
-    pub show_nameplate_index: u32,
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Message)]
 #[message(server, opcode = ServerMatchingQueueStatus)]
 pub struct ServerMatchingQueueStatus {
