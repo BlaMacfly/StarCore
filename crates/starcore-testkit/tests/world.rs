@@ -1,14 +1,14 @@
 //! The whole login down to the character screen, over TCP on ephemeral ports: STS, Auth, then the world server;
 //! then character creation and deletion, two players meeting in the game, the creatures of the world database, a
 //! player's items, a fight, creatures fighting back, death and resurrection, experience and levels, loot and vendors,
-//! quests, whispers, chat channels and `/who`, friends, groups and guilds.
+//! quests, whispers, chat channels and `/who`, friends, groups, guilds and mail.
 
 use starcore_auth::AuthConfig;
-use starcore_command::{Commands, Shutdown};
+use starcore_command::{Commands, Shutdown, letter_counter};
 use starcore_crypto::srp6::generate_salt_and_verifier;
 use starcore_database::rbac::{permission, role};
 use starcore_database::{
-    AuthStore, CharacterSummary, ChatCharacter, DeletionBlockers, FriendRows, GroupRows, GuildRows, LogoutSave,
+    AuthStore, CharacterSummary, ChatCharacter, DeletionBlockers, FriendRows, GroupRows, GuildRows, Letter, LogoutSave,
     LootGroup, LootItem, LootTables, MemoryAuthStore, MemoryCharacterStore, MemoryChatStore, MemoryFriendStore,
     MemoryGroupStore, MemoryGuildStore, MemoryWorldStore, Realm, RealmMessageRow, StartLocation, Vendor, VendorItem,
     WorldEntity,
@@ -63,6 +63,12 @@ use starcore_protocol::messages::item::{
 };
 use starcore_protocol::messages::loot::{
     ClientLootItem, ClientLootVacuum, ServerLootGrant, ServerLootNotify, ServerLootRemove, loot_type,
+};
+use starcore_protocol::messages::mail::{
+    ClientMailDelete, ClientMailOpen, ClientMailPayCod, ClientMailReturn, ClientMailSend,
+    ClientMailTakeAllFromSelection, ClientMailTakeAttachment, ClientMailTakeCash, MailEntry, ServerMailAvailable,
+    ServerMailResult, ServerMailTakeAttachment, ServerMailUnavailable, action, delivery_speed, mail_error, mail_flags,
+    sender_type,
 };
 use starcore_protocol::messages::player::{
     ClientEnteredWorld, ClientLogoutConfirm, ClientLogoutRequest, ClientResurrectAccept, ItemLocation,
@@ -195,7 +201,9 @@ impl Servers {
             motd: MOTD.into(),
             ..Default::default()
         };
-        let commands = Commands::new(store.clone(), role::PLAYER, Shutdown::new(shutdown.clone()));
+        let (letters, orders) = letter_counter();
+        let commands =
+            Commands::new(store.clone(), role::PLAYER, Shutdown::new(shutdown.clone())).with_letters(letters);
         let world_entities = MemoryWorldStore::new();
         world_entities.set_loot(loot);
         let chat = MemoryChatStore::new();
@@ -206,6 +214,7 @@ impl Servers {
             .await
             .unwrap()
             .with_commands(commands)
+            .with_letter_orders(orders)
             .with_world_store(world_entities.clone())
             .await
             .unwrap()
@@ -2157,4 +2166,290 @@ async fn players_found_a_guild_speak_in_it_and_hand_it_over() {
     );
     drop(first);
     assert_eq!(saved(&servers.characters, 1).await.currencies, [(1, 30)]);
+}
+
+/// A letter costs 50 credits, or 1000 with items delivered at once; a mailbox is used from 20 metres away.
+fn mail_game_data() -> GameData {
+    let mut game = game_data();
+    game.currencies = HashMap::from([(1, CurrencyEntry::default())]);
+    game.game_formulas.insert(237, GameFormula { datafloat0: 20.0, ..Default::default() });
+    game.game_formulas.insert(860, GameFormula { dataint0: 50, ..Default::default() });
+    game.game_formulas.insert(861, GameFormula { dataint0: 1000, datafloat01: 0.0625, ..Default::default() });
+    game
+}
+
+fn mailbox(id: u32, x: f32) -> WorldEntity {
+    WorldEntity {
+        id,
+        entity_type: entity_type::MAIL_BOX,
+        creature: 900,
+        world: 3460,
+        position: [29.1 + x, -853.8, -560.1],
+        ..Default::default()
+    }
+}
+
+/// The two players of the mail tests, with the mailbox both see. `letters` are sent just before the second enters.
+async fn correspondents(servers: &Servers, letters: impl FnOnce()) -> (WorldClient, WorldClient, u32) {
+    let mut first = servers.world_client().await;
+    first.create_character(&create(1, "Étoile Filante")).await.unwrap();
+    let mut second = servers.world_client_for(OTHER_EMAIL).await;
+    second.create_character(&create(1, "Gamma Ray")).await.unwrap();
+    let entry = first.enter_world(1).await.unwrap();
+    let unit = entry
+        .iter()
+        .filter(|p| p.opcode == Opcode::ServerEntityCreate as u16)
+        .map(|p| p.decode_server::<ServerEntityCreate>().unwrap())
+        .find(|e| matches!(e.model, EntityModel::Object { entity_type: entity_type::MAIL_BOX, .. }))
+        .map_or(0, |e| e.guid);
+    first.send(&ClientEnteredWorld { world_zone_id: 0 }).await.unwrap();
+    first.expect::<ServerPlayerEnteredWorld>().await.unwrap();
+    letters();
+    second.enter_world(2).await.unwrap();
+    second_arrival(&mut first).await;
+    second.send(&ClientEnteredWorld { world_zone_id: 0 }).await.unwrap();
+    second.expect::<ServerPlayerEnteredWorld>().await.unwrap();
+    (first, second, unit)
+}
+
+async fn mail_result(client: &mut WorldClient) -> (u32, u64, u8) {
+    let result: ServerMailResult = wait_for(client, |_| true).await;
+    (result.action, result.mail_id, result.result)
+}
+
+/// The letter that just came, last of the list.
+async fn new_letter(client: &mut WorldClient) -> MailEntry {
+    let mut available: ServerMailAvailable = wait_for(client, |_| true).await;
+    assert!(available.new_mail);
+    available.mails.pop().expect("a letter")
+}
+
+#[tokio::test]
+async fn players_send_take_pay_return_and_delete_letters() {
+    let servers = Servers::start_with(mail_game_data()).await;
+    servers.store.add_account_role(servers.account_id, role::ADMINISTRATOR);
+    servers.world_entities.add_entity(mailbox(10, 5.0));
+    let (mut first, mut second, unit) = correspondents(&servers, || ()).await;
+    assert_ne!(unit, 0, "the mailbox");
+
+    // 5000 credits, a stack of 20 potions and one of 5.
+    first.send(&say("!currency character add 1 5000", 1)).await.unwrap();
+    first.receive_until(Opcode::ServerCombatReward).await.unwrap();
+    first.send(&say("!item add 200 25", 2)).await.unwrap();
+    let full: ServerItemAdd = wait_for(&mut first, |_| true).await;
+    let five: ServerItemAdd = wait_for(&mut first, |_| true).await;
+    let (full, five) = (full.item.item.guid, five.item.item.guid);
+
+    let letter = |name: &str| ClientMailSend {
+        name: name.into(),
+        realm: "StarCore".into(),
+        subject: "Bonjour".into(),
+        message: "Des potions".into(),
+        mailbox_unit_id: unit,
+        delivery_speed: delivery_speed::INSTANT,
+        ..Default::default()
+    };
+    let with = |items: &[u64]| {
+        let mut slots = [0; 10];
+        slots[..items.len()].copy_from_slice(items);
+        ClientMailSend { items: slots, ..letter("gamma ray") }
+    };
+    for (request, error) in [
+        (letter("Nobody"), mail_error::CANNOT_FIND_PLAYER),
+        (letter("étoile filante"), mail_error::CANNOT_MAIL_SELF),
+        (ClientMailSend { subject: "x".repeat(201), ..letter("gamma ray") }, mail_error::INVALID_TEXT),
+        (
+            ClientMailSend { cash_on_delivery: 5, credits_sent: 5, ..with(&[full]) },
+            mail_error::CANNOT_HAVE_COD_AND_GIFT,
+        ),
+        (ClientMailSend { cash_on_delivery: 5, ..letter("gamma ray") }, mail_error::FAILED_TO_CREATE),
+        (ClientMailSend { mailbox_unit_id: 0, ..with(&[full]) }, mail_error::MAIL_BOX_OUT_OF_RANGE),
+        (with(&[full, full]), mail_error::INVALID_INVENTORY_SLOT),
+        (with(&[987_654]), mail_error::INVALID_INVENTORY_SLOT),
+        (ClientMailSend { delivery_speed: 3, ..with(&[full]) }, mail_error::INVALID_DELIVERY_SPEED),
+        // 1000 more than the credits sent.
+        (ClientMailSend { credits_sent: 4001, ..with(&[full]) }, mail_error::INSUFFICIENT_FUNDS),
+    ] {
+        first.send(&request).await.unwrap();
+        assert_eq!(mail_result(&mut first).await, (action::SEND, 0, error), "{request:?}");
+    }
+    // The gift leaves at once, and arrives at once.
+    let gift = ClientMailSend { credits_sent: 300, ..with(&[full]) };
+    first.send(&gift).await.unwrap();
+    assert_eq!(first.expect::<ServerItemDelete>().await.unwrap().item_guid, full);
+    let left = [first.expect::<ServerCombatReward>().await.unwrap(), first.expect().await.unwrap()];
+    assert_eq!(left.map(|c| c.new_value), [4000, 3700], "the cost, then the credits");
+    assert_eq!(mail_result(&mut first).await, (action::SEND, 0, mail_error::OK));
+    let received = new_letter(&mut second).await;
+    assert_eq!((received.mail_id, received.sender), (1, Identity { realm_id: 1, id: 1 }));
+    assert_eq!((received.subject.as_str(), received.message.as_str()), ("Bonjour", "Des potions"));
+    assert_eq!((received.currency_amount, received.cash_on_delivery, received.flags), (300, 0, 0));
+    assert!(received.expiry_days > 29.9);
+    let items = |letter: &MailEntry| letter.attachments.iter().map(|a| (a.item2_id, a.stack_count)).collect::<Vec<_>>();
+    assert_eq!(items(&received), [(200, 20)]);
+    // Both are saved already: the items and credits are in one place only, whatever happens to the server.
+    let save = servers.characters.logout_save(1).unwrap();
+    assert_eq!(save.currencies, [(1, 3700)]);
+    assert!(servers.characters.is_online(1));
+
+    // Read, then emptied; a letter with something in it cannot be deleted.
+    second.send(&ClientMailOpen { mail_ids: vec![1] }).await.unwrap();
+    second.send(&ClientMailDelete { mail_ids: vec![1, 9] }).await.unwrap();
+    assert_eq!(mail_result(&mut second).await, (action::DELETE, 1, mail_error::CANNOT_DELETE));
+    assert_eq!(mail_result(&mut second).await, (action::DELETE, 9, mail_error::DOES_NOT_EXIST));
+    assert_eq!(u32::from(servers.characters.all_letters()[0].flags), mail_flags::IS_READ);
+    let take = ClientMailTakeAttachment { mail_id: 1, index: 0, mailbox_unit_id: unit };
+    second.send(&ClientMailTakeAttachment { mailbox_unit_id: 0, ..take }).await.unwrap();
+    let refused: ServerMailTakeAttachment = second.expect().await.unwrap();
+    assert_eq!(refused.result, mail_error::MAIL_BOX_OUT_OF_RANGE);
+    second.send(&take).await.unwrap();
+    let added: ServerItemAdd = second.expect().await.unwrap();
+    assert_eq!((added.item.item.guid, added.item.item.stack_count), (full, 20), "the same item");
+    let taken: ServerMailTakeAttachment = second.expect().await.unwrap();
+    assert_eq!((taken.mail_id, taken.index, taken.result), (1, 0, mail_error::OK));
+    second.send(&take).await.unwrap();
+    assert_eq!(second.expect::<ServerMailTakeAttachment>().await.unwrap().result, mail_error::NO_ATTACHMENT);
+    let cash = ClientMailTakeCash { mail_id: 1, mailbox_unit_id: unit };
+    second.send(&cash).await.unwrap();
+    assert_eq!(second.expect::<ServerCombatReward>().await.unwrap().new_value, 300);
+    assert_eq!(mail_result(&mut second).await, (action::TAKE_CASH, 1, mail_error::OK));
+    second.send(&cash).await.unwrap();
+    assert_eq!(mail_result(&mut second).await, (action::TAKE_CASH, 1, mail_error::NO_ATTACHMENT));
+    second.send(&ClientMailReturn { mail_id: 1 }).await.unwrap();
+    assert_eq!(mail_result(&mut second).await, (action::SEND, 1, mail_error::CANNOT_RETURN), "something was taken");
+    second.send(&ClientMailDelete { mail_ids: vec![1] }).await.unwrap();
+    assert_eq!(second.expect::<ServerMailUnavailable>().await.unwrap().mail_id, 1);
+    assert_eq!(mail_result(&mut second).await, (action::DELETE, 1, mail_error::OK));
+    assert!(servers.characters.all_letters().is_empty());
+
+    // Five potions for 200 credits: nothing is taken before they are paid.
+    first.send(&ClientMailSend { cash_on_delivery: 200, ..with(&[five]) }).await.unwrap();
+    assert_eq!(mail_result(&mut first).await, (action::SEND, 0, mail_error::OK));
+    let sale = new_letter(&mut second).await;
+    assert_eq!((sale.mail_id, sale.currency_amount, sale.cash_on_delivery), (2, 0, 200));
+    let take = ClientMailTakeAttachment { mail_id: 2, index: 0, mailbox_unit_id: unit };
+    second.send(&take).await.unwrap();
+    assert_eq!(second.expect::<ServerMailTakeAttachment>().await.unwrap().result, mail_error::INSUFFICIENT_FUNDS);
+    second.send(&ClientMailTakeCash { mail_id: 2, mailbox_unit_id: unit }).await.unwrap();
+    assert_eq!(mail_result(&mut second).await, (action::TAKE_CASH, 2, mail_error::NO_ATTACHMENT));
+    let pay = ClientMailPayCod { mail_id: 2, mailbox_unit_id: unit };
+    second.send(&pay).await.unwrap();
+    assert_eq!(second.expect::<ServerCombatReward>().await.unwrap().new_value, 100);
+    assert_eq!(mail_result(&mut second).await, (action::PAY_COD, 2, mail_error::OK));
+    second.send(&pay).await.unwrap();
+    assert_eq!(mail_result(&mut second).await, (action::PAY_COD, 2, mail_error::BUSY), "once");
+    let payment = new_letter(&mut first).await;
+    assert_eq!((payment.mail_id, payment.subject.as_str()), (3, "Cash from: Bonjour"));
+    assert_eq!((payment.currency_amount, payment.sender.id), (200, 2));
+    first.send(&ClientMailReturn { mail_id: 3 }).await.unwrap();
+    assert_eq!(mail_result(&mut first).await, (action::SEND, 3, mail_error::CANNOT_RETURN));
+
+    // A letter sent back, then everything taken at once.
+    second.send(&ClientMailSend { credits_sent: 10, ..letter("Étoile Filante") }).await.unwrap();
+    assert_eq!(mail_result(&mut second).await, (action::SEND, 0, mail_error::OK));
+    assert_eq!(new_letter(&mut first).await.mail_id, 4);
+    first.send(&ClientMailReturn { mail_id: 4 }).await.unwrap();
+    assert_eq!(first.expect::<ServerMailUnavailable>().await.unwrap().mail_id, 4);
+    assert_eq!(mail_result(&mut first).await, (action::SEND, 4, mail_error::OK));
+    let back = new_letter(&mut second).await;
+    assert_eq!((back.mail_id, back.subject.as_str(), back.currency_amount), (4, "Returned: Bonjour", 10));
+    second.send(&ClientMailTakeAllFromSelection { mail_ids: vec![4, 2, 8, 2], mailbox_unit_id: unit }).await.unwrap();
+    // It paid 200 of its 300 credits, then 60 for its own letter.
+    assert_eq!(second.expect::<ServerCombatReward>().await.unwrap().new_value, 50);
+    assert_eq!(mail_result(&mut second).await, (action::TAKE_CASH, 4, mail_error::OK));
+    assert_eq!(second.expect::<ServerItemAdd>().await.unwrap().item.item.guid, five);
+    let taken: ServerMailTakeAttachment = second.expect().await.unwrap();
+    assert_eq!((taken.mail_id, taken.result), (2, mail_error::OK));
+
+    // The database refuses a letter, then what is taken from another: nothing changes hands.
+    first.send(&ClientMailTakeCash { mail_id: 3, mailbox_unit_id: unit }).await.unwrap();
+    assert_eq!(first.expect::<ServerCombatReward>().await.unwrap().new_value, 2900);
+    assert_eq!(mail_result(&mut first).await, (action::TAKE_CASH, 3, mail_error::OK));
+    first.send(&ClientMailSend { credits_sent: 100, ..letter("gamma ray") }).await.unwrap();
+    assert_eq!(mail_result(&mut first).await, (action::SEND, 0, mail_error::OK));
+    assert_eq!(new_letter(&mut second).await.mail_id, 5);
+    servers.characters.set_mail_fails(true);
+    second.send(&ClientMailTakeCash { mail_id: 5, mailbox_unit_id: unit }).await.unwrap();
+    assert_eq!(second.expect::<ServerMailResult>().await.unwrap().result, mail_error::BUSY);
+    second.send(&ClientMailSend { items: with(&[full]).items, ..letter("Étoile Filante") }).await.unwrap();
+    assert_eq!(second.expect::<ServerMailResult>().await.unwrap().result, mail_error::INSUFFICIENT_FUNDS);
+    second.send(&letter("Étoile Filante")).await.unwrap();
+    assert_eq!(second.expect::<ServerMailResult>().await.unwrap().result, mail_error::FAILED_TO_CREATE);
+    second.send(&ClientMailReturn { mail_id: 5 }).await.unwrap();
+    assert_eq!(second.expect::<ServerMailResult>().await.unwrap().result, mail_error::BUSY);
+    servers.characters.set_mail_fails(false);
+
+    // Saved with everything in its place.
+    drop(second);
+    drop(first);
+    for id in [1, 2] {
+        for _ in 0..250 {
+            if !servers.characters.is_online(id) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    assert_eq!(servers.characters.logout_save(2).unwrap().currencies, [(1, 50)]);
+    // 2900, less a letter of 100 credits.
+    assert_eq!(servers.characters.logout_save(1).unwrap().currencies, [(1, 2750)]);
+    let mut second = servers.world_client_for(OTHER_EMAIL).await;
+    let entry = second.enter_world(2).await.unwrap();
+    let bag: Vec<(u64, u32)> = find::<ServerPlayerCreate>(&entry)
+        .inventory
+        .iter()
+        .filter(|i| i.item.location.location == 1)
+        .map(|i| (i.item.guid, i.item.stack_count))
+        .collect();
+    assert_eq!(bag, [(full, 20), (five, 5)]);
+    let letters: Vec<(u64, u64)> =
+        find::<ServerMailAvailable>(&entry).mails.iter().map(|m| (m.mail_id, m.currency_amount)).collect();
+    assert_eq!(letters, [(2, 0), (4, 0), (5, 100)]);
+}
+
+#[tokio::test]
+async fn letters_arrive_return_and_come_from_commands() {
+    let servers = Servers::start_with(mail_game_data()).await;
+    servers.store.add_account_role(servers.account_id, role::ADMINISTRATOR);
+    let sent = |id, ago: chrono::Duration| Letter {
+        id,
+        recipient_id: 2,
+        sender_id: 1,
+        subject: format!("Lettre {id}"),
+        currency_type: 1,
+        currency_amount: 25,
+        create_time: chrono::Local::now().naive_local() - ago,
+        ..Default::default()
+    };
+    // One arrives in three seconds, after an hour; the thirty days of another are over then.
+    let soon = chrono::Duration::seconds(3);
+    let (mut first, mut second, _) = correspondents(&servers, || {
+        let hour = chrono::Duration::hours(1);
+        servers.characters.add_letter(Letter { delivery_speed: delivery_speed::HOUR, ..sent(101, hour - soon) });
+        servers.characters.add_letter(sent(102, chrono::Duration::days(30) - soon));
+    })
+    .await;
+    let news: ServerMailAvailable = wait_for(&mut second, |_| true).await;
+    assert_eq!(news.mails.iter().map(|m| m.mail_id).collect::<Vec<_>>(), [101, 102]);
+    assert_eq!(wait_for::<ServerMailUnavailable>(&mut second, |_| true).await.mail_id, 102);
+    let back = new_letter(&mut first).await;
+    assert_eq!((back.mail_id, back.subject.as_str(), back.currency_amount), (102, "Returned: Lettre 102", 25));
+
+    // `!send items`, to a character in the game.
+    first.send(&say("!send items \"gamma ray\" Cadeau \"Pour toi\" 200:25 100", 1)).await.unwrap();
+    let answer: ServerChat = wait_for(&mut first, |_| true).await;
+    assert_eq!(answer.text, "Letter sent to Gamma Ray.");
+    let gift: ServerMailAvailable = wait_for(&mut second, |_| true).await;
+    let gift = gift.mails.iter().find(|m| m.subject == "Cadeau").expect("the gift");
+    assert_eq!((gift.sender_type, gift.message.as_str()), (sender_type::GM, "Pour toi"));
+    let items: Vec<_> = gift.attachments.iter().map(|a| (a.item2_id, a.stack_count)).collect();
+    assert_eq!(items, [(200, 20), (200, 5), (100, 1)]);
+    // Without a mailbox around, nothing is taken.
+    let take = ClientMailTakeAttachment { mail_id: gift.mail_id, index: 0, mailbox_unit_id: 1 };
+    second.send(&take).await.unwrap();
+    let refused: ServerMailTakeAttachment = wait_for(&mut second, |_| true).await;
+    assert_eq!(refused.result, mail_error::MAIL_BOX_OUT_OF_RANGE);
+    first.send(&say("!send money nobody a b 5", 2)).await.unwrap();
+    let answer: ServerChat = wait_for(&mut first, |_| true).await;
+    assert_eq!(answer.text, "No character has this name.");
 }
