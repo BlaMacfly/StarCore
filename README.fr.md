@@ -21,14 +21,14 @@ serveurs peuvent se relayer sur les mêmes données.
 > canaux (les siens, commerce, nexus, celui de sa zone), trouve des joueurs avec `/who`, garde ses amis, rivaux,
 > joueurs ignorés et amis de compte, se groupe avec d'autres joueurs (invitations, chef, rôles, appel « prêt »,
 > marqueurs, canal de groupe, victoires partagées), fonde et rejoint des guildes, cercles, warparties et équipes
-> d'arène (invitations, rangs, canaux, holomarque), tape des commandes dans la discussion, déplace,
-> porte, divise et détruit ses objets (les objets portés ajoutent leurs statistiques et se voient sur le personnage),
-> combat les créatures, qui attaquent, poursuivent et ripostent, gagne de l'expérience et des niveaux en les tuant,
-> ramasse leur butin (crédits et équipement), vend aux marchands et leur achète, prend des quêtes auprès de ceux qui les
-> donnent ou par les appels du communicateur, les accomplit et les rend contre leurs récompenses, meurt et se relève, se
-> déconnecte et se retrouve là où il était. Ils sont vérifiés octet par octet contre NexusForever et testés de bout en
-> bout avec un client sans interface, sur un vrai MariaDB portant le schéma de NexusForever ; le monde lui-même n'a pas
-> encore été essayé avec le vrai client du jeu.
+> d'arène (invitations, rangs, canaux, holomarque), envoie et reçoit du courrier avec des objets et des crédits, tape
+> des commandes dans la discussion, déplace, porte, divise et détruit ses objets (les objets portés ajoutent leurs
+> statistiques et se voient sur le personnage), combat les créatures, qui attaquent, poursuivent et ripostent, gagne
+> de l'expérience et des niveaux en les tuant, ramasse leur butin (crédits et équipement), vend aux marchands et leur
+> achète, prend des quêtes auprès de ceux qui les donnent ou par les appels du communicateur, les accomplit et les
+> rend contre leurs récompenses, meurt et se relève, se déconnecte et se retrouve là où il était. Ils sont vérifiés
+> octet par octet contre NexusForever et testés de bout en bout avec un client sans interface, sur un vrai MariaDB
+> portant le schéma de NexusForever ; le monde lui-même n'a pas encore été essayé avec le vrai client du jeu.
 
 ## Objectifs
 
@@ -127,7 +127,9 @@ d'amis ; les groupes dans sa base de groupes, où un joueur qui quitte le jeu re
 guildes dans sa base personnages. Contrairement à NexusForever, les chuchotements d'un joueur ignoré échouent et ses
 messages n'arrivent pas à celui qui l'ignore, les membres d'un groupe qui voient mourir une créature partagent
 l'expérience, le crédit de quête et le butin de ceux qui l'ont combattue, fonder une guilde coûte son prix, et le chef
-d'une guilde peut la confier à un autre membre.
+d'une guilde peut la confier à un autre membre. Le courrier est aussi dans la base personnages, écrit aussitôt avec les
+objets et les crédits qu'il contient ; au bout de trente jours, une lettre qui contient encore quelque chose retourne à
+son expéditeur.
 
 ### Commandes : console et SOAP
 
@@ -142,6 +144,10 @@ NexusForever, `!item add <itemId> [quantité] [charges]` met des objets dans l'i
 ont l'identifiant 1), et `!quest list`, `!quest add <idQuête>`, `!quest achieve <idQuête>`,
 `!quest achieveobjective <idQuête> <index>`, `!quest objective <type> <donnée> [progression]` et
 `!quest kill <idCréature> [quantité]` gèrent les quêtes du joueur.
+
+Le courrier s'envoie à n'importe quel personnage, en jeu ou non, depuis le jeu comme depuis la console ou SOAP :
+`send mail <nom> "<objet>" "<texte>"`, `send items <nom> "<objet>" "<texte>" <idObjet>[:<quantité>] …` et
+`send money <nom> "<objet>" "<texte>" <crédits>` (en cuivre). Un nom qui contient une espace se met entre guillemets.
 
 Avec `[soap] enabled = true`, les mêmes commandes s'ouvrent aux autres programmes comme TrinityCore et AzerothCore
 ouvrent les leurs : SOAP 1.1 sur HTTP, port 7878, une seule opération `executeCommand(command) → result`,

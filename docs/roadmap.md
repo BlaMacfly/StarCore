@@ -477,7 +477,7 @@ again only when the character enters, levels or changes a quest's state.
 
 Next steps: the real client test of phases 2 to 4; phase 5, social.
 
-### Phase 5 — Social *(in progress)*
+### Phase 5 — Social *(done, but for the real client test)*
 
 Chat channels and whispers, friends, groups, guilds, mail. NF's ChatServer, Friendship and GroupServer are folded into
 StarCore as modules, on their existing databases.
@@ -608,9 +608,41 @@ are checked; the info takes 400 characters (NexusForever checks it as a guild na
 not handle are answered "unable to process". The dyes of a standard last until the server stops: NexusForever's schema
 has no column for them.
 
-Not yet: mail, the guild bank, perks, influence and recruitment (NexusForever has none of them either), communities
-(they need housing), other realms (whispers, channels, friends, groups and guilds stay within this realm), the
-auto-response message, loot rolls, matches and instances.
+Status (2026-12-16), step 5 done — mail, which completes the phase:
+
+- `starcore-protocol`: the mail messages (`ClientMailSend`, `ClientMailOpen`, `ClientMailTakeAttachment`,
+  `ClientMailTakeCash`, `ClientMailTakeAllFromSelection`, `ClientMailPayCod`, `ClientMailReturn`, `ClientMailDelete`,
+  `ServerMailAvailable`, `ServerMailResult`, `ServerMailTakeAttachment`, `ServerMailUnavailable`), checked against
+  NexusForever (new reference vectors).
+- `starcore-database`: the letters of NexusForever's character database (`character_mail`,
+  `character_mail_attachment`), written in one transaction with the character they concern (`save_mail`).
+- `starcore-world`: letters (`mail`) and what a connection does with them (`mailing`): sending text, credits and up to
+  ten items to any character, in the game or not, delivered at once, after an hour or after a day, at NexusForever's
+  prices; payment on delivery; reading, taking, paying, returning, deleting; mailboxes, from the game's own range.
+  Letters return or are deleted when their time is over, in the game as it plays, for the others at startup and every
+  hour.
+- `starcore-command`: `send mail`, `send items` and `send money`, after AzerothCore's, from the console, SOAP and the
+  game.
+- Tests: prices, stacks, delivery and expiry, what returns and what stays, the orders of the commands (unit); over
+  TCP, two players send, refuse, take, pay for, return and delete letters, the database failing in between, and find
+  their items and credits again at the next login; letters on MariaDB; the prices of the real client's tables.
+
+Deliberate differences: a letter arrives as soon as it is sent (NexusForever keeps it until the sender's next save); the
+items and credits of a letter are written with the character at once, so that a crash neither loses nor duplicates
+them; nothing can be taken from a letter that asks for payment before it is paid, and a returned one no longer asks for
+any; the cost and the credits sent are paid together or not at all; an item cannot be sent twice in a letter, nor from
+the bank; a letter with something in it cannot be deleted; credits that would go over the cap stay in the letter; a
+letter from an ignored character is refused, as are texts longer than the database keeps; taking everything from
+several letters works (NexusForever does not handle it); thirty days after its delivery, a letter with items or
+credits left returns to its sender and a read, empty one is deleted (NexusForever only shows the delay), while a letter
+never read, or which cannot return, stays.
+
+To see with the real client: what it shows for a letter refused by a player who ignores the sender (`MailSquelched`),
+and how it counts the items left in a letter once one is taken.
+
+Not yet: the guild bank, perks, influence and recruitment (NexusForever has none of them either), communities
+(they need housing), letters from creatures and from the auction house, other realms (whispers, channels, friends,
+groups, guilds and mail stay within this realm), the auto-response message, loot rolls, matches and instances.
 
 ### Phase 6 — Content
 

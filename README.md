@@ -20,13 +20,13 @@ swapped on the same data.
 > emote), whispers to other players, talks in chat channels (its own, trade, nexus, its zone's), finds players with
 > `/who`, keeps friends, rivals, ignored players and account friends, groups with other players (invites, leader,
 > roles, ready checks, markers, the party channel, shared kills), founds and joins guilds, circles, war parties and
-> arena teams (invites, ranks, channels, holomark), types commands in the chat, moves, wears, splits and destroys its
-> items (worn items add their stats and show on the character), fights the creatures, which attack, chase and hit
-> back, gains experience and levels for them, takes their loot (credits and equipment), sells to vendors and buys from
-> them, takes quests from those who give them or from communicator calls, does them and hands them in for their
-> rewards, dies and wakes up again, logs out and finds itself back where it left. They are checked byte for byte
-> against NexusForever and tested end to end with a headless client, on a real MariaDB carrying NexusForever's schema;
-> the world itself has not yet been tried with the real game client.
+> arena teams (invites, ranks, channels, holomark), sends and receives mail with items and credits, types commands in
+> the chat, moves, wears, splits and destroys its items (worn items add their stats and show on the character), fights
+> the creatures, which attack, chase and hit back, gains experience and levels for them, takes their loot (credits and
+> equipment), sells to vendors and buys from them, takes quests from those who give them or from communicator calls,
+> does them and hands them in for their rewards, dies and wakes up again, logs out and finds itself back where it
+> left. They are checked byte for byte against NexusForever and tested end to end with a headless client, on a real
+> MariaDB carrying NexusForever's schema; the world itself has not yet been tried with the real game client.
 
 ## Goals
 
@@ -119,7 +119,9 @@ NexusForever's chat server does; friends, rivals, ignored players and account fr
 database; groups in its group database, where a player who leaves the game finds its group again; guilds in its
 character database. Unlike NexusForever, an ignored player's whispers fail and its lines do not reach the one ignoring
 it, the members of a group who see a creature die share the experience, quest credit and loot of those who fought it,
-founding a guild costs its price, and a guild's leader can hand it over.
+founding a guild costs its price, and a guild's leader can hand it over. Letters are in the character database too,
+written at once with the items and credits they carry; after thirty days, one that still holds something returns to its
+sender.
 
 ### Commands: console and SOAP
 
@@ -133,6 +135,10 @@ experience, `!character level <level>` raises the player to a level, `!currency 
 <amount>` gives currencies (`currency character list` lists them; credits are 1), and `!quest list`, `!quest add
 <questId>`, `!quest achieve <questId>`, `!quest achieveobjective <questId> <index>`, `!quest objective <type> <data>
 [progress]` and `!quest kill <creatureId> [quantity]` manage the player's quests.
+
+Letters go to any character, in the game or not, from the game, the console and SOAP alike:
+`send mail <name> "<subject>" "<text>"`, `send items <name> "<subject>" "<text>" <itemId>[:<quantity>] …` and
+`send money <name> "<subject>" "<text>" <credits>` (in copper). A name with a space goes between quotes.
 
 With `[soap] enabled = true`, the same commands are open to other programs the way TrinityCore and AzerothCore open
 theirs: SOAP 1.1 over HTTP on port 7878, one operation `executeCommand(command) → result`, HTTP Basic credentials of
