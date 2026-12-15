@@ -18,8 +18,8 @@ use starcore_database::{
     FriendCharacterRow, FriendDatabase, FriendInviteRow, FriendRows, FriendStore, FriendWrite, FriendshipRow,
     GroupCharacter, GroupCharacterRow, GroupDatabase, GroupMemberRow, GroupRow, GroupRows, GroupSettings, GroupStore,
     GroupWrite, GuildCharacterRow, GuildDataRow, GuildMemberRow, GuildRankRow, GuildRow, GuildRows, GuildStore,
-    GuildWrite, ItemChanges, LogoutSave, LootGroup, LootItem, LootTables, NewCharacter, NewItem, QuestChanges, Realm,
-    Vendor, VendorCategory, VendorItem, WorldDatabase, WorldEntity, WorldStore,
+    GuildWrite, ItemChanges, Letter, LogoutSave, LootGroup, LootItem, LootTables, MailWrite, NewCharacter, NewItem,
+    QuestChanges, Realm, Vendor, VendorCategory, VendorItem, WorldDatabase, WorldEntity, WorldStore,
 };
 use starcore_protocol::messages::auth::LoginResult;
 use starcore_protocol::messages::world::AccountTier;
@@ -499,6 +499,7 @@ async fn world_database_and_character_list_on_mariadb() {
     assert_eq!(characters.deletion_blockers(id, 30).await.unwrap(), None, "already deleted");
     character_sql(
         "INSERT INTO character_mail (id, recipientId) VALUES (1, 20), (2, 10); \
+         INSERT INTO item (id, itemId) VALUES (99, 1); \
          INSERT INTO character_mail_attachment VALUES (1, 0, 99); \
          INSERT INTO guild (id, leaderId, name) VALUES (1, 20, 'Led'), (2, 20, 'Gone'), (3, 10, 'Other'); \
          UPDATE guild SET deleteTime = NOW() WHERE id = 2; \
@@ -526,6 +527,168 @@ async fn world_database_and_character_list_on_mariadb() {
 
     auth.pool().close().await;
     characters.pool().close().await;
+}
+
+#[tokio::test]
+#[ignore = "needs MariaDB binaries: set STARCORE_TEST_MARIADB_BIN and run with --include-ignored"]
+async fn letters_on_mariadb() {
+    let server = start_server().await;
+    server.create_character_database("nexus_forever_character").unwrap();
+    let db = CharacterDatabase::connect(&config(&server, "nexus_forever_character")).await.unwrap();
+    server
+        .sql(
+            Some("nexus_forever_character"),
+            "INSERT INTO `character` (id, accountId, name, deleteTime) VALUES (10, 1, 'Sender', NULL), \
+             (20, 2, 'Recipient', NULL), (30, 1, NULL, '2026-01-01'); \
+             INSERT INTO item (id, ownerId, itemId, location, bagIndex, stackCount, charges, durability) VALUES \
+             (1, 10, 100, 1, 0, 5, 2, 0.5), (2, 10, 101, 1, 1, 1, 0, 1), (3, 20, 102, 1, 0, 1, 0, 1);",
+        )
+        .unwrap();
+    let at = |day, hour| chrono::NaiveDate::from_ymd_opt(2026, 11, day).unwrap().and_hms_opt(hour, 0, 0).unwrap();
+    let item = |id, item_id, location, bag_index| NewItem {
+        id,
+        item_id,
+        location,
+        bag_index,
+        stack_count: 1,
+        durability: 1.0,
+        ..Default::default()
+    };
+    let nowhere = u16::MAX;
+    let owner = async |id: u64| -> (Option<u64>, u16, u32) {
+        sqlx::query_as("SELECT ownerId, location, bagIndex FROM item WHERE id = ?")
+            .bind(id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap()
+    };
+    let credits = async |id: u64| -> u64 {
+        sqlx::query_scalar("SELECT amount FROM character_currency WHERE id = ? AND currencyId = 1")
+            .bind(id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap()
+    };
+
+    assert_eq!(db.max_mail_id().await.unwrap(), 0);
+    assert_eq!(db.letters(20).await.unwrap(), []);
+
+    // A letter with an item the database has and one got since: the sender pays in the same save, and stays online.
+    let letter = Letter {
+        id: 1,
+        recipient_id: 20,
+        sender_id: 10,
+        subject: "Un colis".into(),
+        message: "À bientôt !".into(),
+        currency_type: 1,
+        currency_amount: 250,
+        cash_on_delivery: true,
+        delivery_speed: 1,
+        create_time: at(1, 12),
+        items: vec![
+            NewItem { stack_count: 5, charges: 2, durability: 0.5, ..item(1, 100, nowhere, 0) },
+            item(4, 103, nowhere, 0),
+        ],
+        ..Default::default()
+    };
+    let sender = LogoutSave {
+        currencies: vec![(1, 900)],
+        items: ItemChanges { changed: vec![item(2, 101, 1, 7)], ..Default::default() },
+        ..Default::default()
+    };
+    db.set_online(10).await.unwrap();
+    db.save_mail(Some((10, &sender)), &[MailWrite::Create(letter.clone())]).await.unwrap();
+    assert_eq!(db.letters(20).await.unwrap(), std::slice::from_ref(&letter));
+    assert_eq!(db.max_mail_id().await.unwrap(), 1);
+    assert_eq!((owner(1).await, owner(4).await), ((None, nowhere, 0), (None, nowhere, 0)));
+    assert_eq!((owner(2).await, credits(10).await), ((Some(10), 1, 7), 900));
+    let online: i8 =
+        sqlx::query_scalar("SELECT isOnline FROM `character` WHERE id = 10").fetch_one(db.pool()).await.unwrap();
+    assert_eq!(online, 1);
+    let blocked = DeletionBlockers { mail_with_attachments: true, guilds_led: 0 };
+    assert_eq!(db.deletion_blockers(2, 20).await.unwrap(), Some(blocked));
+
+    // All or nothing: somebody else's item cannot be sent, and what came before it in the save is undone.
+    let stolen = Letter { id: 2, recipient_id: 20, items: vec![item(3, 102, nowhere, 0)], ..Default::default() };
+    let poorer = LogoutSave { currencies: vec![(1, 1)], ..Default::default() };
+    let alone = Letter { id: 3, recipient_id: 20, ..Default::default() };
+    db.save_mail(Some((10, &poorer)), &[MailWrite::Create(alone), MailWrite::Create(stolen)]).await.unwrap_err();
+    assert_eq!((db.letters(20).await.unwrap().len(), credits(10).await), (1, 900));
+    assert_eq!(owner(3).await, (Some(20), 1, 0));
+
+    // Only the recipient changes its letters.
+    let update = |recipient_id, flags, settled| MailWrite::Update { id: 1, recipient_id, flags, settled };
+    db.save_mail(None, &[update(10, 2, false)]).await.unwrap_err();
+    db.save_mail(None, &[MailWrite::Delete { id: 1, recipient_id: 20 }]).await.unwrap_err();
+    // Paid, then an item taken into the bag with the save that places it.
+    let taken = LogoutSave {
+        currencies: vec![(1, 50)],
+        items: ItemChanges { changed: vec![item(4, 103, 1, 3)], ..Default::default() },
+        ..Default::default()
+    };
+    let take = |item_id| MailWrite::TakeItem { id: 1, recipient_id: 20, item_id };
+    db.save_mail(Some((20, &taken)), &[update(20, 0x0A, true), take(4)]).await.unwrap();
+    assert_eq!((owner(4).await, credits(20).await), ((Some(20), 1, 3), 50));
+    db.save_mail(Some((20, &taken)), &[take(4)]).await.unwrap_err();
+    let left = db.letters(20).await.unwrap().remove(0);
+    assert_eq!(left, Letter { flags: 0x0A, settled: true, items: vec![letter.items[0]], ..letter.clone() });
+
+    // Returned as it is: the items stay in it.
+    let returned = Letter {
+        recipient_id: 10,
+        subject: "Retour : Un colis".into(),
+        flags: 0x08,
+        currency_amount: 0,
+        cash_on_delivery: false,
+        delivery_speed: 0,
+        create_time: at(2, 12),
+        ..left
+    };
+    db.save_mail(None, &[MailWrite::Return { from: 20, letter: returned.clone() }]).await.unwrap();
+    assert_eq!(db.letters(20).await.unwrap(), []);
+    assert_eq!(db.letters(10).await.unwrap(), [returned]);
+    let empty = LogoutSave { currencies: vec![(1, 900)], ..Default::default() };
+    let take = MailWrite::TakeItem { id: 1, recipient_id: 10, item_id: 1 };
+    db.save_mail(Some((10, &empty)), &[take, MailWrite::Delete { id: 1, recipient_id: 10 }]).await.unwrap();
+    assert_eq!((db.letters(10).await.unwrap().len(), owner(1).await.0), (0, Some(10)));
+
+    // What is over: delivered before the date, with something to give back to a character that is still there, or
+    // read and empty.
+    let sent = |id, sender_id, flags, delivery_speed, hour| Letter {
+        id,
+        recipient_id: 20,
+        sender_id,
+        flags,
+        delivery_speed,
+        create_time: at(3, hour),
+        ..Default::default()
+    };
+    let gives = |letter| Letter { currency_type: 1, currency_amount: 5, ..letter };
+    let letters = [
+        gives(sent(11, 10, 0, 0, 11)),
+        gives(sent(12, 10, 0x08, 0, 11)),                             // not returnable
+        gives(sent(13, 30, 0, 0, 11)),                                // its sender is deleted
+        gives(sent(14, 10, 0x20, 0, 11)),                             // does not expire
+        Letter { sender_type: 2, ..gives(sent(15, 0, 0, 0, 11)) },    // from a game master
+        sent(16, 10, 0, 0, 11),                                       // empty, never read
+        sent(17, 10, 0x0A, 0, 11),                                    // empty and read
+        gives(sent(18, 10, 0, 0, 13)),                                // too recent
+        gives(sent(19, 10, 0, 1, 11)),                                // delivered at 12:00
+        gives(sent(20, 10, 0, 2, 11)),                                // delivered the day after
+        Letter { settled: true, ..gives(sent(21, 10, 0x0A, 0, 11)) }, // read, its credits taken
+        Letter { items: vec![item(50, 100, nowhere, 0)], ..sent(22, 10, 0, 0, 11) },
+    ];
+    db.save_mail(None, &letters.clone().map(MailWrite::Create)).await.unwrap();
+    let expired = async |before, after| -> Vec<u64> {
+        db.expired_letters(before, after).await.unwrap().iter().map(|letter| letter.id).collect()
+    };
+    assert_eq!(expired(at(3, 12), 0).await, [11, 17, 21, 22]);
+    assert_eq!(expired(at(3, 12), 11).await, [17, 21, 22], "from an id on");
+    assert_eq!(expired(at(5, 12), 17).await, [18, 19, 20, 21, 22]);
+    assert_eq!(expired(at(3, 11), 0).await, [0; 0]);
+    assert_eq!(db.expired_letters(at(3, 12), 21).await.unwrap(), letters[11..]);
+
+    db.pool().close().await;
 }
 
 #[tokio::test]

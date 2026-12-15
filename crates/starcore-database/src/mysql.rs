@@ -13,6 +13,7 @@ use crate::model::{
 };
 use crate::model::{GroupCharacter, GroupCharacterRow, GroupMemberRow, GroupRow, GroupRows, GroupSettings, GroupWrite};
 use crate::model::{GuildCharacterRow, GuildDataRow, GuildMemberRow, GuildRankRow, GuildRow, GuildRows, GuildWrite};
+use crate::model::{Letter, MailWrite};
 use crate::rbac::{RoleDefinition, effective_permissions};
 use crate::schema::{self, SchemaStatus};
 use crate::{
@@ -356,6 +357,31 @@ impl CharacterDatabase {
             })
             .collect())
     }
+}
+
+/// `SELECT` of the letters (alias `m`), with a static `WHERE` clause (sqlx only takes static SQL).
+macro_rules! select_letters {
+    ($clause:literal) => {
+        concat!(
+            "SELECT m.id, m.createTime, m.creatureId, m.currencyAmount, m.currencyType, m.deliveryTime, m.flags, ",
+            "m.hasPaidOrCollectedCurrency, m.isCashOnDelivery, m.message, m.recipientId, m.senderId, m.senderType, ",
+            "m.subject, m.textEntryMessage, m.textEntrySubject FROM character_mail m ",
+            $clause
+        )
+    };
+}
+
+/// `SELECT` of the items of the letters (alias `m`), in order, with a static `WHERE` clause.
+macro_rules! select_letter_items {
+    ($clause:literal) => {
+        concat!(
+            "SELECT a.id, i.id, i.itemId, i.location, i.bagIndex, i.stackCount, i.charges, i.durability, ",
+            "i.expirationTimeLeft FROM character_mail_attachment a JOIN character_mail m ON m.id = a.id ",
+            "JOIN item i ON i.id = a.itemGuid ",
+            $clause,
+            " ORDER BY a.id, a.`index`"
+        )
+    };
 }
 
 /// Rows of a child table (alias `t`, keyed by `$key`) for one account's live characters, ordered by character.
@@ -811,7 +837,7 @@ impl CharacterStore for CharacterDatabase {
                 .await?;
         }
         for item in &c.items {
-            insert_item(&mut tx, c.id, item).await?;
+            insert_item(&mut tx, Some(c.id), item).await?;
         }
         tx.commit().await?;
         Ok(())
@@ -887,117 +913,391 @@ impl CharacterStore for CharacterDatabase {
     }
 
     async fn save_logout(&self, character_id: u64, save: &LogoutSave) -> Result<(), DbError> {
-        let p = &save.position;
         let mut tx = self.pool.begin().await?;
-        sqlx::query(
-            "UPDATE `character` SET worldId = ?, worldZoneId = ?, locationX = ?, locationY = ?, locationZ = ?, \
-             rotationX = ?, rotationY = ?, rotationZ = ?, timePlayedTotal = ?, timePlayedLevel = ?, isOnline = 0, \
-             lastOnline = ?, totalXp = ?, restBonusXp = ? WHERE id = ?",
-        )
-        .bind(p.world_id)
-        .bind(p.world_zone_id)
-        .bind(p.location[0])
-        .bind(p.location[1])
-        .bind(p.location[2])
-        .bind(p.rotation[0])
-        .bind(p.rotation[1])
-        .bind(p.rotation[2])
-        .bind(save.time_played_total)
-        .bind(save.time_played_level)
-        .bind(save.last_online)
-        .bind(save.total_xp)
-        .bind(save.rest_bonus_xp)
-        .bind(character_id)
-        .execute(&mut *tx)
+        write_character(&mut tx, character_id, save, false).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn max_mail_id(&self) -> Result<u64, DbError> {
+        Ok(sqlx::query_scalar("SELECT CAST(COALESCE(MAX(id), 0) AS UNSIGNED) FROM character_mail")
+            .fetch_one(&self.pool)
+            .await?)
+    }
+
+    async fn letters(&self, recipient_id: u64) -> Result<Vec<Letter>, DbError> {
+        let letters: Vec<LetterRow> = sqlx::query_as(select_letters!("WHERE m.recipientId = ? ORDER BY m.id"))
+            .bind(recipient_id)
+            .fetch_all(&self.pool)
+            .await?;
+        let items: Vec<LetterItemRow> = sqlx::query_as(select_letter_items!("WHERE m.recipientId = ?"))
+            .bind(recipient_id)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(with_items(letters, items))
+    }
+
+    async fn expired_letters(&self, before: NaiveDateTime, after_id: u64) -> Result<Vec<Letter>, DbError> {
+        // Flags: 0x20 does not expire, 0x08 not returnable, 0x02 read. Sender type 0: a player.
+        let letters: Vec<LetterRow> = sqlx::query_as(select_letters!(
+            "WHERE m.id > ? AND (m.flags & 0x20) = 0 \
+             AND m.createTime + INTERVAL CASE m.deliveryTime WHEN 1 THEN 1 WHEN 2 THEN 24 ELSE 0 END HOUR < ? \
+             AND CASE WHEN EXISTS (SELECT 1 FROM character_mail_attachment a WHERE a.id = m.id) \
+               OR (m.currencyAmount > 0 AND m.isCashOnDelivery = 0 AND m.hasPaidOrCollectedCurrency = 0) \
+               THEN (m.flags & 0x08) = 0 AND m.senderType = 0 AND EXISTS (SELECT 1 FROM `character` c \
+                 WHERE c.id = m.senderId AND c.deleteTime IS NULL) \
+               ELSE (m.flags & 0x02) <> 0 END \
+             ORDER BY m.id LIMIT 200"
+        ))
+        .bind(after_id)
+        .bind(before)
+        .fetch_all(&self.pool)
         .await?;
-        for &(currency, amount) in &save.currencies {
-            sqlx::query(
-                "INSERT INTO character_currency (id, currencyId, amount) VALUES (?, ?, ?) \
-                 ON DUPLICATE KEY UPDATE amount = VALUES(amount)",
-            )
-            .bind(character_id)
-            .bind(currency)
-            .bind(amount)
-            .execute(&mut *tx)
+        let (Some(first), Some(last)) = (letters.first(), letters.last()) else { return Ok(Vec::new()) };
+        let items: Vec<LetterItemRow> = sqlx::query_as(select_letter_items!("WHERE m.id BETWEEN ? AND ?"))
+            .bind(first.id)
+            .bind(last.id)
+            .fetch_all(&self.pool)
             .await?;
+        Ok(with_items(letters, items))
+    }
+
+    async fn save_mail(&self, character: Option<(u64, &LogoutSave)>, writes: &[MailWrite]) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
+        for write in writes {
+            write_mail(&mut tx, character.map(|(id, _)| id), write).await?;
         }
-        // `QuestManager.Save`: a deleted quest takes its objectives along (the foreign key cascades).
-        for &quest_id in &save.quests.deleted {
-            sqlx::query("DELETE FROM character_quest WHERE id = ? AND questId = ?")
-                .bind(character_id)
-                .bind(quest_id)
-                .execute(&mut *tx)
-                .await?;
-        }
-        for quest in &save.quests.saved {
-            sqlx::query(
-                "INSERT INTO character_quest (id, questId, state, flags, timer, reset) VALUES (?, ?, ?, ?, ?, ?) \
-                 ON DUPLICATE KEY UPDATE state = VALUES(state), flags = VALUES(flags), timer = VALUES(timer), \
-                 reset = VALUES(reset)",
-            )
-            .bind(character_id)
-            .bind(quest.quest_id)
-            .bind(quest.state)
-            .bind(quest.flags)
-            .bind(quest.timer)
-            .bind(quest.reset)
-            .execute(&mut *tx)
-            .await?;
-            for &(index, progress) in &quest.objectives {
-                sqlx::query(
-                    "INSERT INTO character_quest_objective (id, questId, `index`, progress) VALUES (?, ?, ?, ?) \
-                     ON DUPLICATE KEY UPDATE progress = VALUES(progress)",
-                )
-                .bind(character_id)
-                .bind(quest.quest_id)
-                .bind(index)
-                .bind(progress)
-                .execute(&mut *tx)
-                .await?;
-            }
-        }
-        // The `Level` stat, created if the character has none yet.
-        sqlx::query(
-            "INSERT INTO character_stats (id, stat, value) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE value = VALUES(value)",
-        )
-        .bind(character_id)
-        .bind(STAT_LEVEL)
-        .bind(save.level as f32)
-        .execute(&mut *tx)
-        .await?;
-        for &id in &save.items.deleted {
-            sqlx::query("DELETE FROM item WHERE id = ? AND ownerId = ?")
-                .bind(id)
-                .bind(character_id)
-                .execute(&mut *tx)
-                .await?;
-        }
-        for item in &save.items.changed {
-            sqlx::query(
-                "UPDATE item SET location = ?, bagIndex = ?, stackCount = ?, charges = ?, durability = ?, \
-                 expirationTimeLeft = ? WHERE id = ? AND ownerId = ?",
-            )
-            .bind(item.location)
-            .bind(item.bag_index)
-            .bind(item.stack_count)
-            .bind(item.charges)
-            .bind(item.durability)
-            .bind(item.expiration_time_left)
-            .bind(item.id)
-            .bind(character_id)
-            .execute(&mut *tx)
-            .await?;
-        }
-        for item in &save.items.created {
-            insert_item(&mut tx, character_id, item).await?;
+        // After the letters: the items taken from them are the character's by then.
+        if let Some((id, save)) = character {
+            write_character(&mut tx, id, save, true).await?;
         }
         tx.commit().await?;
         Ok(())
     }
 }
 
-/// An `item` row of a character.
-async fn insert_item(tx: &mut sqlx::Transaction<'_, sqlx::MySql>, owner: u64, item: &NewItem) -> Result<(), DbError> {
+#[derive(sqlx::FromRow)]
+#[sqlx(rename_all = "camelCase")]
+struct LetterRow {
+    id: u64,
+    create_time: NaiveDateTime,
+    creature_id: u32,
+    currency_amount: u64,
+    currency_type: u8,
+    delivery_time: u8,
+    flags: u8,
+    has_paid_or_collected_currency: u8,
+    is_cash_on_delivery: u8,
+    message: String,
+    recipient_id: u64,
+    sender_id: u64,
+    sender_type: u8,
+    subject: String,
+    text_entry_message: u32,
+    text_entry_subject: u32,
+}
+
+/// Letter id, then the item: id, itemId, location, bagIndex, stackCount, charges, durability, expirationTimeLeft.
+type LetterItemRow = (u64, u64, u32, u16, u32, u32, u32, f32, u32);
+
+fn with_items(letters: Vec<LetterRow>, items: Vec<LetterItemRow>) -> Vec<Letter> {
+    let mut letters: Vec<Letter> = letters
+        .into_iter()
+        .map(|row| Letter {
+            id: row.id,
+            recipient_id: row.recipient_id,
+            sender_type: row.sender_type,
+            sender_id: row.sender_id,
+            creature_id: row.creature_id,
+            subject: row.subject,
+            message: row.message,
+            subject_text_id: row.text_entry_subject,
+            message_text_id: row.text_entry_message,
+            currency_type: row.currency_type,
+            currency_amount: row.currency_amount,
+            cash_on_delivery: row.is_cash_on_delivery != 0,
+            settled: row.has_paid_or_collected_currency != 0,
+            flags: row.flags,
+            delivery_speed: row.delivery_time,
+            create_time: row.create_time,
+            items: Vec::new(),
+        })
+        .collect();
+    let at: HashMap<u64, usize> = letters.iter().enumerate().map(|(i, letter)| (letter.id, i)).collect();
+    for (letter, id, item_id, location, bag_index, stack_count, charges, durability, expiration_time_left) in items {
+        if let Some(&i) = at.get(&letter) {
+            letters[i].items.push(NewItem {
+                id,
+                item_id,
+                location,
+                bag_index,
+                stack_count,
+                charges,
+                durability,
+                expiration_time_left,
+            });
+        }
+    }
+    letters
+}
+
+/// Writes one change of the mail; `sender` is the character whose items go into a new letter.
+async fn write_mail(
+    tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
+    sender: Option<u64>,
+    write: &MailWrite,
+) -> Result<(), DbError> {
+    let (letter_id, changed) = match write {
+        MailWrite::Create(letter) => {
+            let inserted = sqlx::query(
+                "INSERT INTO character_mail (id, recipientId, senderType, senderId, creatureId, subject, message, \
+                 textEntrySubject, textEntryMessage, currencyType, currencyAmount, isCashOnDelivery, \
+                 hasPaidOrCollectedCurrency, flags, deliveryTime, createTime) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(letter.id)
+            .bind(letter.recipient_id)
+            .bind(letter.sender_type)
+            .bind(letter.sender_id)
+            .bind(letter.creature_id)
+            .bind(&letter.subject)
+            .bind(&letter.message)
+            .bind(letter.subject_text_id)
+            .bind(letter.message_text_id)
+            .bind(letter.currency_type)
+            .bind(letter.currency_amount)
+            .bind(u8::from(letter.cash_on_delivery))
+            .bind(u8::from(letter.settled))
+            .bind(letter.flags)
+            .bind(letter.delivery_speed)
+            .bind(letter.create_time)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected();
+            for (index, item) in letter.items.iter().enumerate() {
+                let taken = sqlx::query(
+                    "UPDATE item SET ownerId = NULL, location = ?, bagIndex = ?, stackCount = ?, charges = ?, \
+                     durability = ?, expirationTimeLeft = ? WHERE id = ? AND ownerId = ?",
+                )
+                .bind(item.location)
+                .bind(item.bag_index)
+                .bind(item.stack_count)
+                .bind(item.charges)
+                .bind(item.durability)
+                .bind(item.expiration_time_left)
+                .bind(item.id)
+                .bind(sender)
+                .execute(&mut **tx)
+                .await?
+                .rows_affected();
+                if taken == 0 {
+                    // Got since the last save, or made for the letter.
+                    insert_item(tx, None, item).await?;
+                }
+                sqlx::query("INSERT INTO character_mail_attachment (id, `index`, itemGuid) VALUES (?, ?, ?)")
+                    .bind(letter.id)
+                    .bind(index as u32)
+                    .bind(item.id)
+                    .execute(&mut **tx)
+                    .await?;
+            }
+            (letter.id, inserted)
+        }
+        MailWrite::Update { id, recipient_id, flags, settled } => {
+            let updated = sqlx::query(
+                "UPDATE character_mail SET flags = ?, hasPaidOrCollectedCurrency = ? WHERE id = ? AND recipientId = ?",
+            )
+            .bind(flags)
+            .bind(u8::from(*settled))
+            .bind(id)
+            .bind(recipient_id)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected();
+            (*id, updated)
+        }
+        MailWrite::Return { from, letter } => {
+            let updated = sqlx::query(
+                "UPDATE character_mail SET recipientId = ?, subject = ?, flags = ?, currencyAmount = ?, \
+                 isCashOnDelivery = ?, hasPaidOrCollectedCurrency = ?, deliveryTime = ?, createTime = ? \
+                 WHERE id = ? AND recipientId = ?",
+            )
+            .bind(letter.recipient_id)
+            .bind(&letter.subject)
+            .bind(letter.flags)
+            .bind(letter.currency_amount)
+            .bind(u8::from(letter.cash_on_delivery))
+            .bind(u8::from(letter.settled))
+            .bind(letter.delivery_speed)
+            .bind(letter.create_time)
+            .bind(letter.id)
+            .bind(from)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected();
+            (letter.id, updated)
+        }
+        MailWrite::Delete { id, recipient_id } => {
+            let deleted = sqlx::query(
+                "DELETE FROM character_mail WHERE id = ? AND recipientId = ? \
+                 AND NOT EXISTS (SELECT 1 FROM character_mail_attachment a WHERE a.id = character_mail.id)",
+            )
+            .bind(id)
+            .bind(recipient_id)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected();
+            (*id, deleted)
+        }
+        MailWrite::TakeItem { id, recipient_id, item_id } => {
+            let mut taken = sqlx::query(
+                "DELETE FROM character_mail_attachment WHERE id = ? AND itemGuid = ? \
+                 AND EXISTS (SELECT 1 FROM character_mail m WHERE m.id = ? AND m.recipientId = ?)",
+            )
+            .bind(id)
+            .bind(item_id)
+            .bind(id)
+            .bind(recipient_id)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected();
+            if taken == 1 {
+                taken = sqlx::query("UPDATE item SET ownerId = ? WHERE id = ? AND ownerId IS NULL")
+                    .bind(recipient_id)
+                    .bind(item_id)
+                    .execute(&mut **tx)
+                    .await?
+                    .rows_affected();
+            }
+            (*id, taken)
+        }
+    };
+    if changed != 1 {
+        return Err(DbError::Integrity(format!("letter {letter_id} is not as it was: nothing written")));
+    }
+    Ok(())
+}
+
+/// Writes a character's progress, items, currencies and quests.
+async fn write_character(
+    tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
+    character_id: u64,
+    save: &LogoutSave,
+    online: bool,
+) -> Result<(), DbError> {
+    let p = &save.position;
+    sqlx::query(
+        "UPDATE `character` SET worldId = ?, worldZoneId = ?, locationX = ?, locationY = ?, locationZ = ?, \
+             rotationX = ?, rotationY = ?, rotationZ = ?, timePlayedTotal = ?, timePlayedLevel = ?, isOnline = ?, \
+             lastOnline = ?, totalXp = ?, restBonusXp = ? WHERE id = ?",
+    )
+    .bind(p.world_id)
+    .bind(p.world_zone_id)
+    .bind(p.location[0])
+    .bind(p.location[1])
+    .bind(p.location[2])
+    .bind(p.rotation[0])
+    .bind(p.rotation[1])
+    .bind(p.rotation[2])
+    .bind(save.time_played_total)
+    .bind(save.time_played_level)
+    .bind(online)
+    .bind(save.last_online)
+    .bind(save.total_xp)
+    .bind(save.rest_bonus_xp)
+    .bind(character_id)
+    .execute(&mut **tx)
+    .await?;
+    for &(currency, amount) in &save.currencies {
+        sqlx::query(
+            "INSERT INTO character_currency (id, currencyId, amount) VALUES (?, ?, ?) \
+                 ON DUPLICATE KEY UPDATE amount = VALUES(amount)",
+        )
+        .bind(character_id)
+        .bind(currency)
+        .bind(amount)
+        .execute(&mut **tx)
+        .await?;
+    }
+    // `QuestManager.Save`: a deleted quest takes its objectives along (the foreign key cascades).
+    for &quest_id in &save.quests.deleted {
+        sqlx::query("DELETE FROM character_quest WHERE id = ? AND questId = ?")
+            .bind(character_id)
+            .bind(quest_id)
+            .execute(&mut **tx)
+            .await?;
+    }
+    for quest in &save.quests.saved {
+        sqlx::query(
+            "INSERT INTO character_quest (id, questId, state, flags, timer, reset) VALUES (?, ?, ?, ?, ?, ?) \
+                 ON DUPLICATE KEY UPDATE state = VALUES(state), flags = VALUES(flags), timer = VALUES(timer), \
+                 reset = VALUES(reset)",
+        )
+        .bind(character_id)
+        .bind(quest.quest_id)
+        .bind(quest.state)
+        .bind(quest.flags)
+        .bind(quest.timer)
+        .bind(quest.reset)
+        .execute(&mut **tx)
+        .await?;
+        for &(index, progress) in &quest.objectives {
+            sqlx::query(
+                "INSERT INTO character_quest_objective (id, questId, `index`, progress) VALUES (?, ?, ?, ?) \
+                     ON DUPLICATE KEY UPDATE progress = VALUES(progress)",
+            )
+            .bind(character_id)
+            .bind(quest.quest_id)
+            .bind(index)
+            .bind(progress)
+            .execute(&mut **tx)
+            .await?;
+        }
+    }
+    // The `Level` stat, created if the character has none yet.
+    sqlx::query(
+        "INSERT INTO character_stats (id, stat, value) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE value = VALUES(value)",
+    )
+    .bind(character_id)
+    .bind(STAT_LEVEL)
+    .bind(save.level as f32)
+    .execute(&mut **tx)
+    .await?;
+    for &id in &save.items.deleted {
+        sqlx::query("DELETE FROM item WHERE id = ? AND ownerId = ?")
+            .bind(id)
+            .bind(character_id)
+            .execute(&mut **tx)
+            .await?;
+    }
+    for item in &save.items.changed {
+        sqlx::query(
+            "UPDATE item SET location = ?, bagIndex = ?, stackCount = ?, charges = ?, durability = ?, \
+                 expirationTimeLeft = ? WHERE id = ? AND ownerId = ?",
+        )
+        .bind(item.location)
+        .bind(item.bag_index)
+        .bind(item.stack_count)
+        .bind(item.charges)
+        .bind(item.durability)
+        .bind(item.expiration_time_left)
+        .bind(item.id)
+        .bind(character_id)
+        .execute(&mut **tx)
+        .await?;
+    }
+    for item in &save.items.created {
+        insert_item(tx, Some(character_id), item).await?;
+    }
+    Ok(())
+}
+
+/// An `item` row of a character, or of a letter.
+async fn insert_item(
+    tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
+    owner: Option<u64>,
+    item: &NewItem,
+) -> Result<(), DbError> {
     sqlx::query(
         "INSERT INTO item (id, ownerId, itemId, location, bagIndex, stackCount, charges, durability, \
          expirationTimeLeft) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",

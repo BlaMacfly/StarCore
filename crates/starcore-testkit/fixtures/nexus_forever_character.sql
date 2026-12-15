@@ -181,7 +181,9 @@ CREATE TABLE `character_mail` (
   `textEntryMessage` int(10) unsigned NOT NULL DEFAULT 0,
   `textEntrySubject` int(10) unsigned NOT NULL DEFAULT 0,
   PRIMARY KEY (`id`),
-  KEY `IX_character_mail_recipientId` (`recipientId`)
+  KEY `FK__character_mail_recipientId__character_id` (`recipientId`),
+  CONSTRAINT `FK__character_mail_recipientId__character_id` FOREIGN KEY (`recipientId`) REFERENCES `character` (`id`)
+    ON DELETE CASCADE
 );
 
 CREATE TABLE `character_mail_attachment` (
@@ -189,7 +191,10 @@ CREATE TABLE `character_mail_attachment` (
   `index` int(10) unsigned NOT NULL DEFAULT 0,
   `itemGuid` bigint(20) unsigned NOT NULL DEFAULT 0,
   PRIMARY KEY (`id`, `index`),
+  UNIQUE KEY `itemGuid` (`itemGuid`),
   CONSTRAINT `FK__character_mail_attachment_id__character_mail_id` FOREIGN KEY (`id`) REFERENCES `character_mail` (`id`)
+    ON DELETE CASCADE,
+  CONSTRAINT `FK__character_mail_attachment_itemGuid__item_id` FOREIGN KEY (`itemGuid`) REFERENCES `item` (`id`)
     ON DELETE CASCADE
 );
 

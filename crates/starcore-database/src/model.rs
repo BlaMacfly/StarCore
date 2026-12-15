@@ -269,14 +269,14 @@ impl ItemChanges {
     }
 }
 
-/// What the world server writes when a character leaves the game (NexusForever's `Player.Save` on logout, for
-/// the parts StarCore changes).
+/// What the world server writes when a character leaves the game, or sends or empties a letter (NexusForever's
+/// `Player.Save`, for the parts StarCore changes).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LogoutSave {
     pub position: CharacterPosition,
     pub time_played_total: u32,
     pub time_played_level: u32,
-    /// UTC time of the logout (`lastOnline`).
+    /// UTC time of the save (`lastOnline`).
     pub last_online: NaiveDateTime,
     pub items: ItemChanges,
     /// The `Level` stat (`character_stats`, which NexusForever's `StatValue.SaveCharacter` writes).
@@ -288,6 +288,55 @@ pub struct LogoutSave {
     pub currencies: Vec<(u8, u64)>,
     /// `QuestManager.Save`: the quests changed or dropped.
     pub quests: QuestChanges,
+}
+
+/// A letter: a `character_mail` row and what its `character_mail_attachment` rows point at.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Letter {
+    pub id: u64,
+    pub recipient_id: u64,
+    /// `SenderType`: 0 a player, 1 a creature, 2 a game master…
+    pub sender_type: u8,
+    /// The character who sent it, 0 when nobody did.
+    pub sender_id: u64,
+    pub creature_id: u32,
+    pub subject: String,
+    pub message: String,
+    /// `LocalizedText` ids, shown instead of `subject` and `message` when set (`textEntrySubject`,
+    /// `textEntryMessage`).
+    pub subject_text_id: u32,
+    pub message_text_id: u32,
+    pub currency_type: u8,
+    /// What it gives, or asks for when `cash_on_delivery`.
+    pub currency_amount: u64,
+    pub cash_on_delivery: bool,
+    /// The currency was taken, or what it asks for paid (`hasPaidOrCollectedCurrency`).
+    pub settled: bool,
+    /// `MailFlag`.
+    pub flags: u8,
+    /// `DeliverySpeed` (`deliveryTime`): 0 at once, 1 an hour, 2 a day.
+    pub delivery_speed: u8,
+    /// When it was sent, in local time as NexusForever writes it.
+    pub create_time: NaiveDateTime,
+    /// The items it carries, in order. Their rows have no owner meanwhile.
+    pub items: Vec<NewItem>,
+}
+
+/// A change of the mail (`CharacterStore::save_mail`). Those of a letter that exists name its recipient: the whole
+/// save fails if the letter is not there any more, or not that character's.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MailWrite {
+    /// A new letter. Its items leave their owner; those the database does not have yet are created.
+    Create(Letter),
+    /// `flags` and `hasPaidOrCollectedCurrency`.
+    Update { id: u64, recipient_id: u64, flags: u8, settled: bool },
+    /// A letter goes from `from` back to its sender, as `letter`: its recipient, subject, flags, currency and times
+    /// are written, not its items.
+    Return { from: u64, letter: Letter },
+    /// A letter without items.
+    Delete { id: u64, recipient_id: u64 },
+    /// An item goes from a letter to its recipient.
+    TakeItem { id: u64, recipient_id: u64, item_id: u64 },
 }
 
 /// A `property_base` row: a base value of a player property, for every player (`kind` 0) or one class (`kind` 1,

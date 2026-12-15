@@ -8,10 +8,11 @@ use crate::model::{
 use crate::model::{CharacterCard, FriendAccountRow, FriendCharacter, FriendCharacterRow, FriendRows, FriendWrite};
 use crate::model::{GroupCharacterRow, GroupRow, GroupRows, GroupWrite};
 use crate::model::{GuildRow, GuildRows, GuildWrite};
+use crate::model::{Letter, MailWrite};
 use crate::rbac::{self, RoleDefinition, effective_permissions, permission, role};
 use crate::{AuthStore, CharacterStore, ChatStore, DbError, FriendStore, GroupStore, GuildStore, WorldStore};
 use chrono::NaiveDateTime;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// `Stat.Level`.
@@ -287,7 +288,99 @@ struct CharacterState {
     /// The last logout save of each character.
     saves: HashMap<u64, LogoutSave>,
     /// The quests of each character, as its saves left them, by quest id.
-    quests: HashMap<u64, std::collections::BTreeMap<u16, CharacterQuest>>,
+    quests: HashMap<u64, BTreeMap<u16, CharacterQuest>>,
+    /// The letters, by id.
+    letters: BTreeMap<u64, Letter>,
+    /// Whether mail changes fail, as when the database does not answer.
+    mail_fails: bool,
+}
+
+impl CharacterState {
+    /// Writes a character's progress, items, currencies and quests.
+    fn save(&mut self, character_id: u64, save: &LogoutSave) {
+        if let Some(character) = self.created.get_mut(&character_id) {
+            character.total_xp = save.total_xp;
+            match character.stats.iter_mut().find(|(stat, _)| *stat == STAT_LEVEL) {
+                Some(level) => level.1 = save.level as f32,
+                None => character.stats.push((STAT_LEVEL, save.level as f32)),
+            }
+            let items = &mut character.items;
+            items.retain(|item| !save.items.deleted.contains(&item.id));
+            for changed in &save.items.changed {
+                if let Some(item) = items.iter_mut().find(|item| item.id == changed.id) {
+                    *item = *changed;
+                }
+            }
+            items.extend(save.items.created.iter().cloned());
+        }
+        let quests = self.quests.entry(character_id).or_default();
+        for quest_id in &save.quests.deleted {
+            quests.remove(quest_id);
+        }
+        for quest in &save.quests.saved {
+            let kept = quests
+                .entry(quest.quest_id)
+                .or_insert_with(|| CharacterQuest { quest_id: quest.quest_id, ..Default::default() });
+            // Objective rows are upserted one by one, as in the database.
+            let mut objectives: BTreeMap<u8, u32> = kept.objectives.iter().copied().collect();
+            objectives.extend(quest.objectives.iter().copied());
+            *kept = CharacterQuest { objectives: objectives.into_iter().collect(), ..quest.clone() };
+        }
+        let max_item = save.items.created.iter().map(|i| i.id).max().unwrap_or(0);
+        self.max_item_id = self.max_item_id.max(max_item);
+        self.saves.insert(character_id, save.clone());
+    }
+
+    /// A letter, if it is addressed to this character.
+    fn letter(&mut self, id: u64, recipient_id: u64) -> Result<&mut Letter, DbError> {
+        self.letters
+            .get_mut(&id)
+            .filter(|letter| letter.recipient_id == recipient_id)
+            .ok_or_else(|| DbError::Integrity(format!("letter {id} is not as it was: nothing written")))
+    }
+
+    fn write_mail(&mut self, sender: Option<u64>, write: &MailWrite) -> Result<(), DbError> {
+        match write {
+            MailWrite::Create(letter) => {
+                if self.letters.contains_key(&letter.id) {
+                    return Err(DbError::Integrity(format!("letter {} already exists", letter.id)));
+                }
+                for item in &letter.items {
+                    self.max_item_id = self.max_item_id.max(item.id);
+                    if let Some(character) = sender.and_then(|id| self.created.get_mut(&id)) {
+                        character.items.retain(|owned| owned.id != item.id);
+                    }
+                }
+                self.letters.insert(letter.id, letter.clone());
+            }
+            MailWrite::Update { id, recipient_id, flags, settled } => {
+                let letter = self.letter(*id, *recipient_id)?;
+                (letter.flags, letter.settled) = (*flags, *settled);
+            }
+            MailWrite::Return { from, letter } => {
+                let kept = self.letter(letter.id, *from)?;
+                let items = std::mem::take(&mut kept.items);
+                *kept = Letter { items, ..letter.clone() };
+            }
+            MailWrite::Delete { id, recipient_id } => {
+                if !self.letter(*id, *recipient_id)?.items.is_empty() {
+                    return Err(DbError::Integrity(format!("letter {id} still has items")));
+                }
+                self.letters.remove(id);
+            }
+            MailWrite::TakeItem { id, recipient_id, item_id } => {
+                let letter = self.letter(*id, *recipient_id)?;
+                let Some(at) = letter.items.iter().position(|item| item.id == *item_id) else {
+                    return Err(DbError::Integrity(format!("letter {id} does not have item {item_id}")));
+                };
+                let item = letter.items.remove(at);
+                if let Some(character) = self.created.get_mut(recipient_id) {
+                    character.items.push(item);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl MemoryCharacterStore {
@@ -340,7 +433,22 @@ impl MemoryCharacterStore {
         self.state().online.contains(&id)
     }
 
-    /// The last logout save of a character.
+    /// Every letter, by id.
+    pub fn all_letters(&self) -> Vec<Letter> {
+        self.state().letters.values().cloned().collect()
+    }
+
+    /// Adds a letter as if it had been sent before.
+    pub fn add_letter(&self, letter: Letter) {
+        self.state().letters.insert(letter.id, letter);
+    }
+
+    /// Makes the changes of the mail fail, or work again.
+    pub fn set_mail_fails(&self, fails: bool) {
+        self.state().mail_fails = fails;
+    }
+
+    /// The last save of a character, as it left the game or used the mail.
     pub fn logout_save(&self, id: u64) -> Option<LogoutSave> {
         self.state().saves.get(&id).cloned()
     }
@@ -487,7 +595,11 @@ impl CharacterStore for MemoryCharacterStore {
             .characters
             .iter()
             .any(|(c, deleted)| c.id == character_id && c.account_id == account_id && deleted.is_none());
-        Ok(owned.then(|| state.blockers.get(&character_id).copied().unwrap_or_default()))
+        let mail = state.letters.values().any(|l| l.recipient_id == character_id && !l.items.is_empty());
+        Ok(owned.then(|| {
+            let blockers = state.blockers.get(&character_id).copied().unwrap_or_default();
+            DeletionBlockers { mail_with_attachments: blockers.mail_with_attachments || mail, ..blockers }
+        }))
     }
 
     async fn delete_character(
@@ -516,37 +628,51 @@ impl CharacterStore for MemoryCharacterStore {
     async fn save_logout(&self, character_id: u64, save: &LogoutSave) -> Result<(), DbError> {
         let mut state = self.state();
         state.online.remove(&character_id);
-        if let Some(character) = state.created.get_mut(&character_id) {
-            character.total_xp = save.total_xp;
-            match character.stats.iter_mut().find(|(stat, _)| *stat == STAT_LEVEL) {
-                Some(level) => level.1 = save.level as f32,
-                None => character.stats.push((STAT_LEVEL, save.level as f32)),
+        state.save(character_id, save);
+        Ok(())
+    }
+
+    async fn max_mail_id(&self) -> Result<u64, DbError> {
+        Ok(self.state().letters.keys().next_back().copied().unwrap_or(0))
+    }
+
+    async fn letters(&self, recipient_id: u64) -> Result<Vec<Letter>, DbError> {
+        Ok(self.state().letters.values().filter(|letter| letter.recipient_id == recipient_id).cloned().collect())
+    }
+
+    async fn expired_letters(&self, before: NaiveDateTime, after_id: u64) -> Result<Vec<Letter>, DbError> {
+        let state = self.state();
+        let there = |id| state.characters.iter().any(|(c, deleted)| c.id == id && deleted.is_none());
+        let expired = |letter: &&Letter| {
+            let hours = [0, 1, 24].get(usize::from(letter.delivery_speed)).copied().unwrap_or(0);
+            let full =
+                !letter.items.is_empty() || (letter.currency_amount > 0 && !letter.cash_on_delivery && !letter.settled);
+            let over = if full {
+                letter.flags & 0x08 == 0 && letter.sender_type == 0 && there(letter.sender_id)
+            } else {
+                letter.flags & 0x02 != 0
+            };
+            over && letter.flags & 0x20 == 0 && letter.create_time + chrono::Duration::hours(hours) < before
+        };
+        Ok(state.letters.range(after_id + 1..).map(|(_, letter)| letter).filter(expired).take(200).cloned().collect())
+    }
+
+    async fn save_mail(&self, character: Option<(u64, &LogoutSave)>, writes: &[MailWrite]) -> Result<(), DbError> {
+        let mut state = self.state();
+        if state.mail_fails {
+            return Err(DbError::Integrity("the mail cannot be written".into()));
+        }
+        // All or nothing.
+        let before = (state.letters.clone(), state.created.clone(), state.max_item_id);
+        for write in writes {
+            if let Err(error) = state.write_mail(character.map(|(id, _)| id), write) {
+                (state.letters, state.created, state.max_item_id) = before;
+                return Err(error);
             }
-            let items = &mut character.items;
-            items.retain(|item| !save.items.deleted.contains(&item.id));
-            for changed in &save.items.changed {
-                if let Some(item) = items.iter_mut().find(|item| item.id == changed.id) {
-                    *item = *changed;
-                }
-            }
-            items.extend(save.items.created.iter().cloned());
         }
-        let quests = state.quests.entry(character_id).or_default();
-        for quest_id in &save.quests.deleted {
-            quests.remove(quest_id);
+        if let Some((id, save)) = character {
+            state.save(id, save);
         }
-        for quest in &save.quests.saved {
-            let kept = quests
-                .entry(quest.quest_id)
-                .or_insert_with(|| CharacterQuest { quest_id: quest.quest_id, ..Default::default() });
-            // Objective rows are upserted one by one, as in the database.
-            let mut objectives: std::collections::BTreeMap<u8, u32> = kept.objectives.iter().copied().collect();
-            objectives.extend(quest.objectives.iter().copied());
-            *kept = CharacterQuest { objectives: objectives.into_iter().collect(), ..quest.clone() };
-        }
-        let max_item = save.items.created.iter().map(|i| i.id).max().unwrap_or(0);
-        state.max_item_id = state.max_item_id.max(max_item);
-        state.saves.insert(character_id, save.clone());
         Ok(())
     }
 }

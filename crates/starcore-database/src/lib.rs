@@ -30,9 +30,9 @@ pub use model::{
     ChatCharacter, ChatMemberRow, ChatWrite, DeletionBlockers, EquippedItem, ExtraCost, FriendAccountRow,
     FriendCharacter, FriendCharacterRow, FriendInviteRow, FriendRows, FriendWrite, FriendshipRow, GroupCharacter,
     GroupCharacterRow, GroupMemberRow, GroupRow, GroupRows, GroupSettings, GroupWrite, GuildCharacterRow, GuildDataRow,
-    GuildMemberRow, GuildRankRow, GuildRow, GuildRows, GuildWrite, ItemChanges, LogoutSave, LootGroup, LootItem,
-    LootTables, NewCharacter, NewItem, QuestChanges, Realm, RealmMessageRow, StartLocation, Suspension, Vendor,
-    VendorCategory, VendorItem, WorldEntity,
+    GuildMemberRow, GuildRankRow, GuildRow, GuildRows, GuildWrite, ItemChanges, Letter, LogoutSave, LootGroup,
+    LootItem, LootTables, MailWrite, NewCharacter, NewItem, QuestChanges, Realm, RealmMessageRow, StartLocation,
+    Suspension, Vendor, VendorCategory, VendorItem, WorldEntity,
 };
 pub use mysql::{AuthDatabase, CharacterDatabase, ChatDatabase, FriendDatabase, GroupDatabase, WorldDatabase};
 
@@ -181,6 +181,29 @@ pub trait CharacterStore: Clone + Send + Sync + 'static {
     /// Writes where a character left the game, its play time, experience, items and currencies, and marks it offline,
     /// in one transaction.
     fn save_logout(&self, character_id: u64, save: &LogoutSave) -> impl Future<Output = Result<(), DbError>> + Send;
+
+    /// The highest letter id in use (0 when there is none): new ids follow it, as in NexusForever.
+    fn max_mail_id(&self) -> impl Future<Output = Result<u64, DbError>> + Send;
+
+    /// The letters addressed to a character, by id, those still on their way included.
+    fn letters(&self, recipient_id: u64) -> impl Future<Output = Result<Vec<Letter>, DbError>> + Send;
+
+    /// The letters delivered before `before` (local time) whose time is over, by id from `after_id` on, a batch at a
+    /// time: those with items or currency left that a character (not deleted) sent and can have back, and those read
+    /// and empty.
+    fn expired_letters(
+        &self,
+        before: NaiveDateTime,
+        after_id: u64,
+    ) -> impl Future<Output = Result<Vec<Letter>, DbError>> + Send;
+
+    /// Writes changes of the mail in one transaction with the character they come from or go to, as it is now (it
+    /// stays online), so that no item nor currency is ever in two places, or in none.
+    fn save_mail(
+        &self,
+        character: Option<(u64, &LogoutSave)>,
+        writes: &[MailWrite],
+    ) -> impl Future<Output = Result<(), DbError>> + Send;
 }
 
 /// What the world server reads from the world database (`nexus_forever_world`). StarCore never writes to it.
