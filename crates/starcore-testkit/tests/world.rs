@@ -1,16 +1,17 @@
 //! The whole login down to the character screen, over TCP on ephemeral ports: STS, Auth, then the world server;
 //! then character creation and deletion, two players meeting in the game, the creatures of the world database, a
 //! player's items, a fight, creatures fighting back, death and resurrection, experience and levels, loot and vendors,
-//! quests, whispers, chat channels and `/who`.
+//! quests, whispers, chat channels and `/who`, friends, groups and guilds.
 
 use starcore_auth::AuthConfig;
 use starcore_command::{Commands, Shutdown};
 use starcore_crypto::srp6::generate_salt_and_verifier;
 use starcore_database::rbac::{permission, role};
 use starcore_database::{
-    AuthStore, CharacterSummary, ChatCharacter, DeletionBlockers, FriendRows, GroupRows, LogoutSave, LootGroup,
-    LootItem, LootTables, MemoryAuthStore, MemoryCharacterStore, MemoryChatStore, MemoryFriendStore, MemoryGroupStore,
-    MemoryWorldStore, Realm, RealmMessageRow, StartLocation, Vendor, VendorItem, WorldEntity,
+    AuthStore, CharacterSummary, ChatCharacter, DeletionBlockers, FriendRows, GroupRows, GuildRows, LogoutSave,
+    LootGroup, LootItem, LootTables, MemoryAuthStore, MemoryCharacterStore, MemoryChatStore, MemoryFriendStore,
+    MemoryGroupStore, MemoryGuildStore, MemoryWorldStore, Realm, RealmMessageRow, StartLocation, Vendor, VendorItem,
+    WorldEntity,
 };
 use starcore_protocol::Opcode;
 use starcore_protocol::message::{Packet, ServerMessageRead};
@@ -48,6 +49,11 @@ use starcore_protocol::messages::group::{
     ServerGroupActionResult, ServerGroupInviteReceived, ServerGroupInviteResult, ServerGroupJoin, ServerGroupLeave,
     ServerGroupMemberFlagsChanged, ServerGroupPromote, action_result, invite_result,
     member_flags as group_member_flags, remove_reason,
+};
+use starcore_protocol::messages::guild::{
+    ClientGuildInviteResponse, ClientGuildOperation, ClientGuildRegister, GuildStandard, ServerGuildInit,
+    ServerGuildInvite, ServerGuildJoin, ServerGuildRemove, ServerGuildResult, ServerUnitGuildNameplateChanged,
+    StandardPart, guild_result, guild_type, operation,
 };
 use starcore_protocol::messages::info::{
     ClientPlayerInfoRequest, ServerPlayerInfoBasicResponse, ServerPlayerInfoFullResponse, request_type,
@@ -117,6 +123,8 @@ struct Servers {
     friends: MemoryFriendStore,
     /// The group database.
     groups: MemoryGroupStore,
+    /// The guilds of the character database.
+    guilds: MemoryGuildStore,
     account_id: u32,
     other_account_id: u32,
     sts: SocketAddr,
@@ -193,6 +201,7 @@ impl Servers {
         let chat = MemoryChatStore::new();
         let friends = MemoryFriendStore::new();
         let groups = MemoryGroupStore::new();
+        let guilds = MemoryGuildStore::new();
         let world_state = World::new(store.clone(), characters.clone(), Arc::new(game), config)
             .await
             .unwrap()
@@ -208,6 +217,9 @@ impl Servers {
             .unwrap()
             .with_group_store(groups.clone())
             .await
+            .unwrap()
+            .with_guild_store(guilds.clone())
+            .await
             .unwrap();
         tokio::spawn(starcore_world::serve(world_listener, world_state, shutdown.clone()));
         Self {
@@ -217,6 +229,7 @@ impl Servers {
             chat,
             friends,
             groups,
+            guilds,
             account_id,
             other_account_id,
             sts,
@@ -2016,4 +2029,132 @@ async fn players_group_speak_share_a_kill_and_find_their_group_again() {
     let back: ServerGroupMemberFlagsChanged =
         wait_for(&mut first, |f: &ServerGroupMemberFlagsChanged| f.target == them).await;
     assert_eq!(back.flags & disconnected, 0);
+}
+
+async fn guilds_written(guilds: &MemoryGuildStore, done: impl Fn(&GuildRows) -> bool) -> GuildRows {
+    for _ in 0..250 {
+        let rows = guilds.snapshot();
+        if done(&rows) {
+            return rows;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("guilds not written: {:?}", guilds.snapshot());
+}
+
+/// Standard parts 1 (background), 2 (foreground) and 3 (scan lines); creating a guild costs 50 credits.
+fn guild_game_data() -> GameData {
+    let mut game = game_data();
+    game.guild_standard_parts = HashMap::from([(1, (3, 1001)), (2, (4, 1002)), (3, (5, 1003))]);
+    game.game_formulas.insert(764, GameFormula { dataint0: 50, ..Default::default() });
+    game.currencies = HashMap::from([(1, CurrencyEntry::default())]);
+    game
+}
+
+#[tokio::test]
+async fn players_found_a_guild_speak_in_it_and_hand_it_over() {
+    let servers = Servers::start_with(guild_game_data()).await;
+    servers.store.add_account_role(servers.account_id, role::ADMINISTRATOR);
+    let mut first = servers.world_client().await;
+    first.create_character(&create(1, "Étoile Filante")).await.unwrap();
+    let mut second = servers.world_client_for(OTHER_EMAIL).await;
+    second.create_character(&create(1, "Gamma Ray")).await.unwrap();
+    let entry = first.enter_world(1).await.unwrap();
+    let player = find::<ServerEntityCreate>(&entry).guid;
+    assert!(find::<ServerGuildInit>(&entry).list.guilds.is_empty());
+    first.send(&ClientEnteredWorld { world_zone_id: 0 }).await.unwrap();
+    first.expect::<ServerPlayerEnteredWorld>().await.unwrap();
+    second.enter_world(2).await.unwrap();
+    second_arrival(&mut first).await;
+    second.send(&ClientEnteredWorld { world_zone_id: 0 }).await.unwrap();
+    second.expect::<ServerPlayerEnteredWorld>().await.unwrap();
+    let part = |part_id| StandardPart { part_id, dye_color_ramp_ids: [0; 3] };
+    let register = ClientGuildRegister {
+        guild_type: guild_type::GUILD,
+        name: "Les Étoiles".into(),
+        master_title: "Chef".into(),
+        council_title: "Conseil".into(),
+        member_title: "Membre".into(),
+        standard: GuildStandard { background: part(1), foreground: part(2), scan_lines: part(3) },
+        ..Default::default()
+    };
+    let guild = Identity { realm_id: 1, id: 1 };
+    let op = |operation, text: &str| ClientGuildOperation { guild, text: text.into(), operation, ..Default::default() };
+
+    // A guild costs credits (StarCore charges them).
+    first.send(&register).await.unwrap();
+    let refused: ServerGuildResult = wait_for(&mut first, |_| true).await;
+    assert_eq!(refused.result, guild_result::NOT_ENOUGH_CREDITS);
+    first.send(&say("!currency character add 1 80", 1)).await.unwrap();
+    first.receive_until(Opcode::ServerCombatReward).await.unwrap();
+    first.send(&register).await.unwrap();
+    let paid: ServerCombatReward = wait_for(&mut first, |_| true).await;
+    assert_eq!(paid.new_value, 30);
+    let created: ServerGuildResult = wait_for(&mut first, |_| true).await;
+    assert_eq!((created.result, created.target_name.as_str()), (guild_result::YOU_CREATED, "Les Étoiles"));
+    let join: ServerGuildJoin = wait_for(&mut first, |_| true).await;
+    assert_eq!((join.guild.name.as_str(), join.member.rank, join.show_nameplate), ("Les Étoiles", 0, true));
+    // Those who see the founder see its holomark and the guild under its name.
+    let looks: ServerEntityVisualUpdate =
+        wait_for(&mut second, |v: &ServerEntityVisualUpdate| v.unit_id == player).await;
+    let mut holomark: Vec<(u8, u16)> =
+        looks.item_visuals.iter().filter(|v| v.slot >= 52).map(|v| (v.slot, v.display_id)).collect();
+    holomark.sort_unstable();
+    assert_eq!(holomark, [(52, 1003), (54, 1001), (55, 1002), (56, 5411), (61, 5580), (62, 5581), (63, 5582)]);
+    let nameplate: ServerUnitGuildNameplateChanged = wait_for(&mut second, |_| true).await;
+    assert_eq!((nameplate.unit_id, nameplate.guild_name.as_str()), (player, "Les Étoiles"));
+
+    // An invite by name, accepted.
+    first.send(&op(operation::MEMBER_INVITE, "gamma ray")).await.unwrap();
+    let sent: ServerGuildResult = wait_for(&mut first, |_| true).await;
+    assert_eq!((sent.result, sent.target_name.as_str()), (guild_result::INVITE_SENT, "Gamma Ray"));
+    let invite: ServerGuildInvite = wait_for(&mut second, |_| true).await;
+    assert_eq!((invite.inviter_name.as_str(), invite.guild_name.as_str()), ("Étoile Filante", "Les Étoiles"));
+    second.send(&ClientGuildInviteResponse { accepted: true }).await.unwrap();
+    let join: ServerGuildJoin = wait_for(&mut second, |_| true).await;
+    assert_eq!((join.member.rank, join.guild.member_count), (9, 2));
+    let accepted = wait_for(&mut first, |r: &ServerGuildResult| r.result == guild_result::INVITE_ACCEPTED).await;
+    assert_eq!(accepted.target_name, "Gamma Ray");
+
+    // The guild channel.
+    second.send(&chat(Channel { channel_type: channel::GUILD, chat_id: 0 }, "Merci !", 2)).await.unwrap();
+    let heard: ServerChat = wait_for(&mut first, |c: &ServerChat| c.channel.channel_type == channel::GUILD).await;
+    assert_eq!((heard.from_name.as_str(), heard.text.as_str()), ("Gamma Ray", "Merci !"));
+
+    // The founder hands the guild over (StarCore), then leaves it: its name no longer shows the guild.
+    first.send(&op(operation::MAKE_LEADER, "Gamma Ray")).await.unwrap();
+    let promoted =
+        wait_for(&mut second, |r: &ServerGuildResult| r.result == guild_result::PROMOTED_TO_GUILD_MASTER).await;
+    assert_eq!(promoted.target_name, "Gamma Ray");
+    first.send(&op(operation::MEMBER_QUIT, "")).await.unwrap();
+    let quit = wait_for(&mut first, |r: &ServerGuildResult| r.result == guild_result::YOU_QUIT).await;
+    assert_eq!(quit.guild, guild);
+    wait_for::<ServerGuildRemove>(&mut first, |_| true).await;
+    let quit = wait_for(&mut second, |r: &ServerGuildResult| r.result == guild_result::MEMBER_QUIT).await;
+    assert_eq!(quit.target_name, "Étoile Filante");
+    let nameplate = wait_for(&mut second, |n: &ServerUnitGuildNameplateChanged| n.unit_id == player).await;
+    assert_eq!((nameplate.guild_name.as_str(), nameplate.guild_type), ("", 0));
+    let rows = guilds_written(&servers.guilds, |rows| {
+        rows.guilds.first().is_some_and(|g| g.leader_id == Some(2) && g.members.len() == 1)
+    })
+    .await;
+    assert_eq!((rows.guilds[0].name.as_str(), rows.guilds[0].members[0].rank), ("Les Étoiles", 0));
+
+    // The new leader leaves the game and comes back: its guild is there, its entity shows it.
+    drop(second);
+    wait_for(&mut first, |d: &ServerEntityDestroy| d.guid != player).await;
+    let mut second = servers.world_client_for(OTHER_EMAIL).await;
+    let entry = second.enter_world(2).await.unwrap();
+    let init: ServerGuildInit = find(&entry);
+    assert_eq!(init.list.guilds.len(), 1);
+    assert_eq!((init.list.guilds[0].0.name.as_str(), init.list.guilds[0].1.rank), ("Les Étoiles", 0));
+    let inits = opcodes(&entry).into_iter().filter(|&o| o == Opcode::ServerGuildInit).count();
+    assert_eq!(inits, 1, "nothing takes the guilds back");
+    let EntityModel::Player(model) = find::<ServerEntityCreate>(&entry).model else { panic!("a player") };
+    assert_eq!(
+        (model.guild_name.as_str(), model.guild_type, model.guild_ids),
+        ("Les Étoiles", guild_type::GUILD, vec![1])
+    );
+    drop(first);
+    assert_eq!(saved(&servers.characters, 1).await.currencies, [(1, 30)]);
 }
