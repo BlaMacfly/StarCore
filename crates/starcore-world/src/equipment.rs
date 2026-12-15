@@ -30,7 +30,7 @@ pub struct Outcome {
 }
 
 impl Outcome {
-    fn everyone(&mut self, message: Vec<u8>) {
+    pub(crate) fn everyone(&mut self, message: Vec<u8>) {
         self.to_others.push(message.clone());
         self.to_self.push(message);
     }

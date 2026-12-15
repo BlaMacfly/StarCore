@@ -12,6 +12,7 @@ use crate::damage::Rng;
 use crate::death::Ghost;
 use crate::entities::{Spawn, WorldEntities};
 use crate::game_data::GameData;
+use crate::guilds::GuildLook;
 use crate::player::packet;
 use crate::spell::Spell;
 use starcore_data::MapFile;
@@ -43,6 +44,8 @@ pub enum Mail {
     /// A creature the character helped kill (`UnitEntity.RewardKiller`): the experience its connection grants
     /// (`XpManager.GrantXp`, none when 0), and the quest objectives of the creature (its `Creature2` id).
     Kill { xp: u32, creature: u32, creature_id: u32 },
+    /// What the character's entity now shows of its guilds ([`crate::guilds`]).
+    Guild(GuildLook),
 }
 
 pub(crate) fn shared(message: Vec<u8>) -> Packet {
@@ -837,7 +840,7 @@ mod tests {
         std::iter::from_fn(|| inbox.try_recv().ok())
             .filter_map(|mail| match mail {
                 Mail::Packet(packet) => Some(opcode(&packet)),
-                Mail::Kill { .. } => None,
+                Mail::Kill { .. } | Mail::Guild(_) => None,
             })
             .collect()
     }

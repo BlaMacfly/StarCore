@@ -252,6 +252,11 @@ pub struct GameData {
     pub emote_stand_states: HashMap<u32, Option<u32>>,
     /// `ChatChannel.flags` by `ChatChannelType` (`ChatChannelEntryFlags`: 0x10 chat bubble, 0x80 kept by the server).
     pub chat_channel_flags: HashMap<u32, u32>,
+    /// `GuildStandardPart` by id: its `GuildStandardPartType` (3 background, 4 foreground, 5 scan lines) and the
+    /// item display its holomark shows (`itemDisplayIdStandard`).
+    pub guild_standard_parts: HashMap<u32, (u32, u32)>,
+    /// `DyeColorRamp` ids.
+    pub dye_color_ramps: HashSet<u32>,
     pub customisation: Customisation,
     pub names: NameFilter,
     pub spells: SpellData,
@@ -633,6 +638,14 @@ impl GameData {
         let table = open("ChatChannel")?;
         let flags = table.column::<u32>("flags")?;
         data.chat_channel_flags = table.rows().map(|row| (row.id(), row.get(flags))).collect();
+
+        let table = open("GuildStandardPart")?;
+        let (part_type, display) =
+            (table.column::<u32>("guildStandardPartTypeEnum")?, table.column("itemDisplayIdStandard")?);
+        data.guild_standard_parts =
+            table.rows().map(|row| (row.id(), (row.get(part_type), row.get(display)))).collect();
+
+        data.dye_color_ramps = open("DyeColorRamp")?.rows().map(|row| row.id()).collect();
 
         data.customisation = Customisation::load(tbl_dir)?;
         data.names = NameFilter::load(tbl_dir)?;

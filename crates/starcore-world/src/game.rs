@@ -11,6 +11,7 @@ use crate::equipment::Outcome;
 use crate::friending;
 use crate::game_data::GameData;
 use crate::grouping;
+use crate::guilding;
 use crate::inventory::{Creation, location};
 use crate::player::{PlayerState, entry_messages, packet};
 use crate::players::{Arrival, LOCAL_CHAT_RANGE, Movement};
@@ -142,6 +143,8 @@ where
     let (saved_rest, last_online) = (details.rest_bonus_xp, details.last_online);
     let mut player = PlayerState::new(&world.game, &world.base_properties, details, &world.ids);
     player.rest_bonus_xp = rest_xp_at_login(&world.game, player.level, world_id, saved_rest, last_online, Utc::now());
+    // `GuildManager.OnLogin`: the entity shows the character's guilds from the start.
+    let guilds = guilding::enter(world, &mut player, session.outbox.clone());
     let character = &player.details.character;
     let unit = player_unit(&world.game, &player.spells);
     // `CharacterSpell.InitialiseAbilityCharges`, as the spells load: before anything else.
@@ -161,12 +164,14 @@ where
     let mut messages =
         entry_messages(&player, account, &world.game, guid, Utc::now(), world.config.day_length, buybacks);
     messages.before_entities.splice(0..0, charges);
+    // `Player.OnLogin`: the message of the day, the guilds, then the matching queue's status, already there.
+    let mut at = messages.after_entities.len().saturating_sub(1);
     if !world.config.motd.is_empty() {
-        // `Player.OnLogin`, before the guilds.
         let motd = packet(&chat_line(channel::REALM, "MOTD", &world.config.motd, 0));
-        let at = messages.after_entities.len().saturating_sub(2);
         messages.after_entities.insert(at, motd);
+        at += 1;
     }
+    messages.after_entities.splice(at..at, guilds);
     world.players.set_virtual_wanted(guid, player.quests.virtual_items_wanted(&world.game.quests));
     let mut in_game =
         InGame { guid, player, since: Instant::now(), logout: None, vendor: None, quest_zone: None, social_zone: None };
@@ -299,6 +304,9 @@ where
             chatting::handle(connection, world, in_game, packet).await?
         }
         Some(opcode) if grouping::OPCODES.contains(&opcode) => grouping::handle(world, in_game, packet)?,
+        Some(opcode) if guilding::OPCODES.contains(&opcode) => {
+            guilding::handle(connection, world, in_game, packet).await?
+        }
         Some(opcode) if friending::OPCODES.contains(&opcode) => {
             friending::handle(connection, world, in_game, packet).await?
         }
@@ -569,6 +577,7 @@ where
         world.social.level(in_game.player.details.character.id, in_game.player.level);
         let level = u8::try_from(in_game.player.level).unwrap_or(u8::MAX);
         world.friends.level(in_game.player.details.character.id, level);
+        world.guilds.level(in_game.player.details.character.id, in_game.player.level);
         let entity = in_game.player.entity(0, world.config.realm_id);
         world.players.update(in_game.guid, entity, progress.to_others);
         let calls = in_game.player.communicator_calls(&world.game);
@@ -676,6 +685,7 @@ where
     chatting::leave(world, &in_game);
     friending::leave(world, &in_game);
     grouping::leave(world, &in_game);
+    guilding::leave(world, &in_game);
     let Some((world_id, movement)) = world.players.leave(in_game.guid) else { return Ok(()) };
     let details = &in_game.player.details;
     let mut save =

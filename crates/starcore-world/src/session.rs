@@ -16,6 +16,8 @@ use crate::friends::Friends;
 use crate::game::{self, InGame};
 use crate::game_data::GameData;
 use crate::groups::Groups;
+use crate::guilding;
+use crate::guilds::Guilds;
 use crate::maps::Maps;
 use crate::player::DEFAULT_DAY_LENGTH;
 use crate::players::{Mail, Players};
@@ -29,7 +31,8 @@ use starcore_crypto::PacketCrypt;
 use starcore_crypto::packet_crypt::AUTH_MESSAGE;
 use starcore_database::rbac::role;
 use starcore_database::{
-    AuthStore, BaseProperty, CharacterStore, ChatStore, DbError, FriendStore, GroupStore, WorldEntity, WorldStore,
+    AuthStore, BaseProperty, CharacterStore, ChatStore, DbError, FriendStore, GroupStore, GuildStore, WorldEntity,
+    WorldStore,
 };
 use starcore_locale::Language;
 use starcore_protocol::frame::{Frame, FrameCodec, FrameError};
@@ -112,6 +115,10 @@ pub struct World<A, C> {
     pub groups: Groups,
     /// The task writing the groups to the group database, until [`crate::server::serve`] starts it.
     group_writer: std::sync::Mutex<Option<Writer>>,
+    /// The guilds of the realm.
+    pub guilds: Guilds,
+    /// The task writing the guilds to the character database, until [`crate::server::serve`] starts it.
+    guild_writer: std::sync::Mutex<Option<Writer>>,
     /// Where the entities of the worlds come from (none: the worlds are empty).
     world_entities: Option<EntitySource>,
     /// Held while a world's entities load, so that they load once.
@@ -125,8 +132,8 @@ type EntityRows = BoxFuture<'static, Result<Vec<WorldEntity>, DbError>>;
 #[derive(Clone)]
 struct EntitySource(Arc<dyn Fn(u16) -> EntityRows + Send + Sync>);
 
-/// Writes to the chat, friendship or group database ([`crate::social::Social::attach`], [`Friends::attach`],
-/// [`Groups::attach`]).
+/// Writes to the chat, friendship, group or character database ([`crate::social::Social::attach`],
+/// [`Friends::attach`], [`Groups::attach`], [`Guilds::attach`]).
 struct Writer(BoxFuture<'static, ()>);
 
 impl std::fmt::Debug for Writer {
@@ -160,6 +167,7 @@ impl<A: AuthStore, C: CharacterStore> World<A, C> {
         let social = Social::new(config.realm_id, realm_name.clone(), game.chat_channel_flags.clone());
         let friends = Friends::new(config.realm_id, realm_name.clone(), social.ignores());
         let groups = Groups::new(config.realm_id, realm_name);
+        let guilds = Guilds::new(config.realm_id);
         Ok(Self {
             auth,
             characters,
@@ -177,6 +185,8 @@ impl<A: AuthStore, C: CharacterStore> World<A, C> {
             friend_writer: std::sync::Mutex::new(None),
             groups,
             group_writer: std::sync::Mutex::new(None),
+            guilds,
+            guild_writer: std::sync::Mutex::new(None),
             world_entities: None,
             world_loading: tokio::sync::Mutex::new(()),
         })
@@ -195,8 +205,9 @@ impl<A: AuthStore, C: CharacterStore> World<A, C> {
         let rows = store.chat_channels().await?;
         let (custom, writer) = self.social.attach(rows, store);
         tracing::info!(custom_channels = custom, "chat database read");
-        // The groups' channels follow the groups, whichever database is read first.
+        // The groups' and guilds' channels follow them, whichever database is read first.
         self.social.sync_groups(&self.groups.channels());
+        self.social.sync_guilds(&self.guilds.channels());
         *self.chat_writer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Writer(Box::pin(writer)));
         Ok(self)
     }
@@ -235,6 +246,22 @@ impl<A: AuthStore, C: CharacterStore> World<A, C> {
     /// The task writing to the group database, once.
     pub(crate) fn take_group_writer(&self) -> Option<BoxFuture<'static, ()>> {
         self.group_writer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take().map(|writer| writer.0)
+    }
+
+    /// Keeps the guilds in NexusForever's character database (its `guild` tables). Without it, they last until the
+    /// server stops.
+    pub async fn with_guild_store<S: GuildStore>(self, store: S) -> Result<Self, DbError> {
+        let rows = store.guild_rows().await?;
+        let ((guilds, members), writer) = self.guilds.attach(rows, store, &self.game);
+        tracing::info!(guilds, members, "guilds read");
+        self.social.sync_guilds(&self.guilds.channels());
+        *self.guild_writer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Writer(Box::pin(writer)));
+        Ok(self)
+    }
+
+    /// The task writing the guilds to the character database, once.
+    pub(crate) fn take_guild_writer(&self) -> Option<BoxFuture<'static, ()>> {
+        self.guild_writer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take().map(|writer| writer.0)
     }
 
     /// Spawns the entities of NexusForever's world database in the worlds players enter, and reads its loot.
@@ -407,6 +434,7 @@ where
                     Mail::Kill { xp, creature, creature_id } => {
                         game::killed(connection, session, world, xp, creature, creature_id).await?
                     }
+                    Mail::Guild(look) => guilding::look(connection, session, world, look).await?,
                 }
                 continue;
             }

@@ -9,6 +9,7 @@
 use crate::account::WorldAccount;
 use crate::character_create::Ids;
 use crate::game_data::GameData;
+use crate::guilds::GuildLook;
 use crate::inventory::{Inventory, network_item};
 use crate::items::item_properties;
 use crate::net_dictionary::NetDictionary;
@@ -20,15 +21,14 @@ use starcore_protocol::message::inner_packet;
 use starcore_protocol::messages::entity::{
     EntityModel, PlayerEntityModel, PropertyValue, ServerEntityCreate, ServerMovementControl, StatData, StatValue,
 };
-use starcore_protocol::messages::guild::ServerGuildInit;
 use starcore_protocol::messages::player::{
     AbilitySpell, ActionSetAction, Fixed, InventoryItem, Item, ItemLocation, PlayerFaction, RewardModifier,
     RewardProperty, ServerAbilityBook, ServerAbilityPoints, ServerAccountCurrencyGrant, ServerAchievementInit,
     ServerActionSet, ServerAmpList, ServerChangeWorld, ServerCharacterFlagsUpdated, ServerCooldownList,
-    ServerCostumeItemList, ServerCostumeList, ServerDatacubeUpdateList, ServerHousingBasics,
-    ServerHousingNeighbours, ServerInstanceSettings, ServerItemAdd, ServerMailAvailable, ServerMatchingQueueStatus,
-    ServerPathInitialise, ServerPetCustomisationList, ServerPhaseVisibilityWorldLocation, ServerPlayerCreate,
-    ServerPremiumRewards, ServerResurrectionState, ServerStanceChanged, ServerTimeOfDay, ServerTitles,
+    ServerCostumeItemList, ServerCostumeList, ServerDatacubeUpdateList, ServerHousingBasics, ServerHousingNeighbours,
+    ServerInstanceSettings, ServerItemAdd, ServerMailAvailable, ServerMatchingQueueStatus, ServerPathInitialise,
+    ServerPetCustomisationList, ServerPhaseVisibilityWorldLocation, ServerPlayerCreate, ServerPremiumRewards,
+    ServerResurrectionState, ServerStanceChanged, ServerTimeOfDay, ServerTitles,
 };
 use starcore_protocol::messages::vendor::{BuybackItem, ServerBuybackItems};
 use starcore_protocol::messages::world::{AccountCurrency, ItemVisual};
@@ -151,6 +151,8 @@ pub struct PlayerState {
     base_rows: Vec<BaseProperty>,
     /// `QuestManager`.
     pub quests: QuestLog,
+    /// What its entity shows of its guilds.
+    pub guild: GuildLook,
 }
 
 impl PlayerState {
@@ -209,6 +211,7 @@ impl PlayerState {
             wallet,
             base_rows,
             quests,
+            guild: GuildLook::default(),
         };
         // `Inventory`'s constructor: the equipped items, by id, add their properties and looks.
         let equipped: Vec<(u32, u32)> =
@@ -359,6 +362,9 @@ impl PlayerState {
                 sex: character.sex,
                 bones: character.bones.clone(),
                 title: self.details.title,
+                guild_name: self.guild.name.clone(),
+                guild_type: self.guild.guild_type,
+                guild_ids: self.guild.guild_ids.clone(),
                 ..Default::default()
             }),
             stats: self.stats.iter().map(Stat::build).collect(),
@@ -495,7 +501,7 @@ pub struct EntryMessages {
 }
 
 /// Everything `Player.OnAddToMap` sends, with what NexusForever's managers send for a character without titles,
-/// costumes, quests, mail or guilds.
+/// costumes, quests or mail.
 pub fn entry_messages(
     player: &PlayerState,
     account: &WorldAccount,
@@ -652,8 +658,7 @@ pub fn entry_messages(
     out.push(packet(&ServerStanceChanged { innate_index: details.innate_index }));
     out.push(packet(&ServerPhaseVisibilityWorldLocation { phases_that_perceive_me: 1, phases_i_perceive: 1 }));
 
-    // `Player.OnLogin` (the message of the day comes from the session, before these).
-    out.push(packet(&ServerGuildInit::default()));
+    // `Player.OnLogin` (the message of the day and the guilds come from the session, before this).
     out.push(packet(&ServerMatchingQueueStatus {
         status: 0,
         joined_match_type: MATCH_TYPE_NONE,

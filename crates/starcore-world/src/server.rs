@@ -28,6 +28,7 @@ pub async fn serve<A: AuthStore, C: CharacterStore>(
     let chat_writer = world.take_chat_writer().map(tokio::spawn);
     let friend_writer = world.take_friend_writer().map(tokio::spawn);
     let group_writer = world.take_group_writer().map(tokio::spawn);
+    let guild_writer = world.take_guild_writer().map(tokio::spawn);
     let tracker = TaskTracker::new();
     if let Ok(address) = listener.local_addr() {
         tracing::info!(%address, realm = world.config.realm_id, "world server listening");
@@ -77,10 +78,11 @@ pub async fn serve<A: AuthStore, C: CharacterStore>(
     }
     tracker.close();
     tracker.wait().await;
-    // The characters have left: the chat, friendship and group databases get the last changes.
+    // The characters have left: the chat, friendship, group and character databases get the last changes.
     world.social.close();
     world.friends.close();
     world.groups.close();
+    world.guilds.close();
     if let Some(writer) = chat_writer
         && let Err(error) = writer.await
     {
@@ -95,6 +97,11 @@ pub async fn serve<A: AuthStore, C: CharacterStore>(
         && let Err(error) = writer.await
     {
         tracing::warn!(%error, "group database writer failed");
+    }
+    if let Some(writer) = guild_writer
+        && let Err(error) = writer.await
+    {
+        tracing::warn!(%error, "guild writer failed");
     }
     tracing::info!("world server stopped");
 }

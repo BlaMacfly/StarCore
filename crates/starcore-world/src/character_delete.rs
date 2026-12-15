@@ -8,6 +8,7 @@
 //! no housing yet. Deliberate difference: a database error is answered with `DeleteFailed` (NexusForever sends
 //! nothing).
 
+use crate::guilding;
 use crate::session::World;
 use chrono::Utc;
 use starcore_database::{AuthStore, CharacterStore, DbError};
@@ -43,18 +44,17 @@ async fn try_delete<A: AuthStore, C: CharacterStore>(
         return Ok(failed(0));
     }
     // NexusForever quirk kept: a guild leader gets `DeleteFailed` (not `DeleteFailedGuildMaster`), with the number
-    // of guilds it leads as data.
-    if blockers.guilds_led > 0 {
-        tracing::info!(
-            character = character_id,
-            guilds = blockers.guilds_led,
-            "character deletion refused: guild leader"
-        );
-        return Ok(failed(blockers.guilds_led));
+    // of guilds it leads as data. The guilds in memory may be ahead of the database.
+    let led = blockers.guilds_led.max(u32::try_from(world.guilds.led_by(character_id)).unwrap_or(u32::MAX));
+    if led > 0 {
+        tracing::info!(character = character_id, guilds = led, "character deletion refused: guild leader");
+        return Ok(failed(led));
     }
     if !world.characters.delete_character(account_id, character_id, Utc::now().naive_utc()).await? {
         return Ok(failed(0));
     }
     tracing::info!(character = character_id, "character deleted");
+    // StarCore: it leaves its guilds.
+    world.guilds.deleted(character_id, &guilding::Hooks::of(world));
     Ok(ServerCharacterDeleteResult { result: CharacterModifyResult::DeleteOk, data: 0 })
 }

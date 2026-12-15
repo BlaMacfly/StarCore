@@ -679,7 +679,7 @@ mod tests {
         std::iter::from_fn(|| inbox.try_recv().ok())
             .filter_map(|mail| match mail {
                 Mail::Packet(p) => Some(Opcode::from_u16(u16::from_le_bytes([p[0], p[1]])).unwrap()),
-                Mail::Kill { .. } => None,
+                Mail::Kill { .. } | Mail::Guild(_) => None,
             })
             .collect()
     }
@@ -728,7 +728,7 @@ mod tests {
             .iter()
             .filter_map(|mail| match mail {
                 Mail::Packet(p) => Some(Opcode::from_u16(u16::from_le_bytes([p[0], p[1]])).unwrap()),
-                Mail::Kill { .. } => None,
+                Mail::Kill { .. } | Mail::Guild(_) => None,
             })
             .collect();
         assert!(opcodes.contains(&Opcode::ServerEntityDeathState) && opcodes.ends_with(&[Opcode::ServerSpellGo]));

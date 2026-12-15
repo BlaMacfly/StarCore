@@ -42,6 +42,8 @@ pub mod game;
 pub mod game_data;
 pub mod grouping;
 pub mod groups;
+pub mod guilding;
+pub mod guilds;
 pub mod inventory;
 pub mod items;
 pub mod loot;

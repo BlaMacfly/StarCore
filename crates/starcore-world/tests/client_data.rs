@@ -386,6 +386,75 @@ fn the_server_keeps_the_realm_and_custom_channels_and_party_lines_show_bubbles()
     assert!(flags(7) & 0x10 != 0, "party lines show over the speaker's head");
 }
 
+#[test]
+#[ignore = "needs client data: set STARCORE_TEST_DATA and run with --include-ignored"]
+fn every_standard_part_of_the_client_makes_a_guild() {
+    use starcore_protocol::messages::guild::{
+        ClientGuildRegister, GuildStandard, StandardPart, guild_type, standard_part_type,
+    };
+    use starcore_world::guilds::{GuildHooks, Guilds, Login, REGISTER_COST_FORMULA};
+    use starcore_world::players::Mail;
+
+    struct NoChannels;
+    impl GuildHooks for NoChannels {
+        fn join_channel(&self, _: u16, _: u64, _: u64, _: &str, _: u32) {}
+        fn leave_channel(&self, _: u16, _: u64, _: u64) {}
+        fn disband_channels(&self, _: u64) {}
+    }
+
+    let game = GameData::load(&tbl_dir()).unwrap();
+    assert!(game.game_formulas[&REGISTER_COST_FORMULA].dataint0 > 0, "creating a guild has a price");
+    let parts = |kind: u32| -> Vec<u16> {
+        let of_kind = game.guild_standard_parts.iter().filter(|(_, (part_type, _))| *part_type == kind);
+        of_kind.map(|(&id, _)| u16::try_from(id).expect("a part id fits the message")).collect()
+    };
+    let backgrounds = parts(standard_part_type::BACKGROUND);
+    let foregrounds = parts(standard_part_type::FOREGROUND);
+    let scan_lines = parts(standard_part_type::SCAN_LINES);
+    assert!(!backgrounds.is_empty() && !foregrounds.is_empty() && !scan_lines.is_empty());
+    let dyes: Vec<u16> = game.dye_color_ramps.iter().map(|&id| u16::try_from(id).expect("a dye fits")).collect();
+    assert!(!dyes.is_empty());
+
+    // Each part and each dye at least once, every guild with its own founder.
+    let guilds = Guilds::new(1);
+    let count = backgrounds.len().max(foregrounds.len()).max(scan_lines.len()).max(dyes.len());
+    for i in 0..count {
+        let character_id = i as u64 + 1;
+        let (outbox, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        guilds.login(Login {
+            character_id,
+            name: format!("Founder {i}"),
+            sex: 0,
+            class: 1,
+            path: 0,
+            faction: 166,
+            level: 50,
+            flags: 0,
+            outbox,
+        });
+        let part = |ids: &[u16]| StandardPart {
+            part_id: ids[i % ids.len()],
+            dye_color_ramp_ids: [dyes[i % dyes.len()], 0, 0],
+        };
+        let request = ClientGuildRegister {
+            guild_type: guild_type::GUILD,
+            name: format!("Les Etoiles {i}"),
+            master_title: "Chef".into(),
+            council_title: "Conseil".into(),
+            member_title: "Membre".into(),
+            standard: GuildStandard {
+                background: part(&backgrounds),
+                foreground: part(&foregrounds),
+                scan_lines: part(&scan_lines),
+            },
+            ..Default::default()
+        };
+        assert!(guilds.register(character_id, &request, &game, &NoChannels), "guild {i} is refused");
+        let Some(Mail::Guild(look)) = inbox.try_recv().ok() else { panic!("the founder shows its guild") };
+        assert_eq!(look.holomark.len(), 7);
+    }
+}
+
 /// The packet a client would read: written, then read back as the client's test double does.
 fn sent_and_read(create: &ServerEntityCreate) -> ServerEntityCreate {
     let inner = inner_packet(create);
