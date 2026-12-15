@@ -20,7 +20,8 @@ serveurs peuvent se relayer sur les mêmes données.
 > de la base monde de NexusForever, leur parle (dire, crier, emote), chuchote aux autres joueurs, discute dans les
 > canaux (les siens, commerce, nexus, celui de sa zone), trouve des joueurs avec `/who`, garde ses amis, rivaux,
 > joueurs ignorés et amis de compte, se groupe avec d'autres joueurs (invitations, chef, rôles, appel « prêt »,
-> marqueurs, canal de groupe, victoires partagées), tape des commandes dans la discussion, déplace,
+> marqueurs, canal de groupe, victoires partagées), fonde et rejoint des guildes, cercles, warparties et équipes
+> d'arène (invitations, rangs, canaux, holomarque), tape des commandes dans la discussion, déplace,
 > porte, divise et détruit ses objets (les objets portés ajoutent leurs statistiques et se voient sur le personnage),
 > combat les créatures, qui attaquent, poursuivent et ripostent, gagne de l'expérience et des niveaux en les tuant,
 > ramasse leur butin (crédits et équipement), vend aux marchands et leur achète, prend des quêtes auprès de ceux qui les
@@ -55,7 +56,7 @@ principale du projet).
 | `crates/starcore-database` | bases auth, personnages, monde, discussion, amis et groupes de NexusForever (sqlx), contrôle du schéma, stockages en mémoire |
 | `crates/starcore-sts` | serveur STS (port 6600) : connexion SRP6, jetons de jeu |
 | `crates/starcore-auth` | serveur Auth (port 23115) : contrôle du jeton, envoi vers un royaume |
-| `crates/starcore-world` | serveur de monde (port 24000) : connexion au royaume, écran des personnages, création et suppression de personnages, liste des royaumes ; dans le monde : entrée, créatures de la base monde, visibilité, déplacements, discussion locale, commandes dans la discussion, canaux de discussion et chuchotements, amis, groupes, inventaire et équipement (statistiques des objets), sorts et combat, comportement des créatures, mort et résurrection, expérience et niveaux, butin, marchands et monnaies, déconnexion et sauvegarde |
+| `crates/starcore-world` | serveur de monde (port 24000) : connexion au royaume, écran des personnages, création et suppression de personnages, liste des royaumes ; dans le monde : entrée, créatures de la base monde, visibilité, déplacements, discussion locale, commandes dans la discussion, canaux de discussion et chuchotements, amis, groupes, guildes, inventaire et équipement (statistiques des objets), sorts et combat, comportement des créatures, mort et résurrection, expérience et niveaux, butin, marchands et monnaies, déconnexion et sauvegarde |
 | `crates/starcore-locale` | traductions des messages du serveur (Fluent) : `en-US`, `fr-FR` |
 | `crates/starcore-command` | commandes du serveur (celles de NexusForever) : permissions RBAC, paramètres, aide, arrêt, objets |
 | `crates/starcore-soap` | commandes à distance par SOAP, compatibles avec l'`executeCommand` de TrinityCore et d'AzerothCore |
@@ -122,10 +123,11 @@ des plus grands identifiants trouvés au démarrage : il doit donc être le seul
 cette base. Les canaux de discussion personnalisés (`/join nom [mot de passe]`) sont conservés dans la base de
 discussion de NexusForever, que StarCore lit au démarrage et met à jour quand les joueurs s'en servent, comme le
 serveur de discussion de NexusForever ; les amis, rivaux, joueurs ignorés et amis de compte de même dans sa base
-d'amis ; les groupes dans sa base de groupes, où un joueur qui quitte le jeu retrouve son groupe à son retour.
-Contrairement à NexusForever, les chuchotements d'un joueur ignoré échouent et ses messages n'arrivent pas à celui qui
-l'ignore, et les membres d'un groupe qui voient mourir une créature partagent l'expérience, le crédit de quête et le
-butin de ceux qui l'ont combattue.
+d'amis ; les groupes dans sa base de groupes, où un joueur qui quitte le jeu retrouve son groupe à son retour ; les
+guildes dans sa base personnages. Contrairement à NexusForever, les chuchotements d'un joueur ignoré échouent et ses
+messages n'arrivent pas à celui qui l'ignore, les membres d'un groupe qui voient mourir une créature partagent
+l'expérience, le crédit de quête et le butin de ceux qui l'ont combattue, fonder une guilde coûte son prix, et le chef
+d'une guilde peut la confier à un autre membre.
 
 ### Commandes : console et SOAP
 

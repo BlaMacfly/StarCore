@@ -574,8 +574,41 @@ member is marked disconnected at startup; groups of matches are left untouched. 
 channels are announced at login and their lines carry the channel's id, as the client's `ChatChannel` table says; lines
 of channels with chat bubbles carry the speaker's unit for those who see it.
 
-Not yet: guilds and the like (their channels answer that the character is not in one), mail, other realms (whispers,
-channels, friends and groups stay within this realm), the auto-response message, loot rolls, matches and instances.
+Status (2026-12-15), step 4 done — guilds:
+
+- `starcore-protocol`: the guild messages (registering with a standard, the operations, invites and their answers, the
+  holomark settings; the guilds at login, joining, the roster, results, members and ranks that change, the message of
+  the day, the info, the flags, the guild under a character's name and its guilds), checked against NexusForever (new
+  reference vectors).
+- `starcore-database`: `GuildStore` on the guild tables of NexusForever's character database (`guild`, `guild_rank`,
+  `guild_member`, `guild_guild_data`, and `guildAffiliation` and `flags` of `character`); `starcore check` reports the
+  guilds and their members.
+- `starcore-world`: NexusForever's guilds (`guilds`, with `guilding` between them and the world): guilds of 40, circles
+  of 20 (five per character), war parties of 30, arena teams. Registering with NexusForever's checks (name, standard,
+  one per type); invites and their answers; promotion, demotion, kicks, quitting, disbanding; ranks added, deleted,
+  renamed and their permissions; notes, the roster, the message of the day, the info, taxes; members told of logins and
+  logouts; the guild shown under the character's name and its holomark, with its settings. The members', officers',
+  circles' and war parties' chat channels follow the ranks' permissions, kept in the chat database as NexusForever
+  does. In memory, read at startup, written behind in order by one task.
+- Tests: registering, invites, ranks, kicks, handing over, disbanding, the guild-only operations, logins and logouts,
+  the holomark, the database's rows and a restart (unit); the guilds' chat channels (unit); over TCP, a player founds a
+  guild it pays for, another sees its holomark, joins, speaks in the guild channel, is handed the guild, and finds it
+  again at its next login; the guild tables on MariaDB; every standard part and dye of the real client makes a guild.
+
+Deliberate differences: creating a guild costs its price (NexusForever only checks that it can be paid); the leader can
+hand the guild over, after which it may leave (NexusForever has no handler for it), and promoting stops below the
+leader's rank (NexusForever makes a second leader); only characters of the same faction are invited; an invite that
+cannot be accepted any more is dropped, as is that of a character leaving the game; members who are not in the game can
+be kicked (NexusForever fails); members join or leave the chat channels as soon as their rank's permissions change, and
+a disbanded guild's channels are deleted; a deleted character leaves its guilds; the holomark shows only with the guild
+under the character's name; those who see a character are told when its guilds change; the rank names chosen at creation
+are checked; the info takes 400 characters (NexusForever checks it as a guild name); the operations NexusForever does
+not handle are answered "unable to process". The dyes of a standard last until the server stops: NexusForever's schema
+has no column for them.
+
+Not yet: mail, the guild bank, perks, influence and recruitment (NexusForever has none of them either), communities
+(they need housing), other realms (whispers, channels, friends, groups and guilds stay within this realm), the
+auto-response message, loot rolls, matches and instances.
 
 ### Phase 6 — Content
 

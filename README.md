@@ -19,13 +19,14 @@ swapped on the same data.
 > world, moves, sees the other players and the creatures of NexusForever's world database, talks to them (say, yell,
 > emote), whispers to other players, talks in chat channels (its own, trade, nexus, its zone's), finds players with
 > `/who`, keeps friends, rivals, ignored players and account friends, groups with other players (invites, leader,
-> roles, ready checks, markers, the party channel, shared kills), types commands in the chat, moves, wears, splits and destroys its items (worn items add their stats and
-> show on the character), fights the creatures, which attack, chase and hit back, gains experience and levels for
-> them, takes their loot (credits and equipment), sells to vendors and buys from them, takes quests from those who
-> give them or from communicator calls, does them and hands them in for their rewards, dies and wakes up again, logs
-> out and finds itself back where it left. They are checked byte for byte against NexusForever and tested end to end
-> with a headless client, on a real MariaDB carrying NexusForever's schema; the world itself has not yet been tried
-> with the real game client.
+> roles, ready checks, markers, the party channel, shared kills), founds and joins guilds, circles, war parties and
+> arena teams (invites, ranks, channels, holomark), types commands in the chat, moves, wears, splits and destroys its
+> items (worn items add their stats and show on the character), fights the creatures, which attack, chase and hit
+> back, gains experience and levels for them, takes their loot (credits and equipment), sells to vendors and buys from
+> them, takes quests from those who give them or from communicator calls, does them and hands them in for their
+> rewards, dies and wakes up again, logs out and finds itself back where it left. They are checked byte for byte
+> against NexusForever and tested end to end with a headless client, on a real MariaDB carrying NexusForever's schema;
+> the world itself has not yet been tried with the real game client.
 
 ## Goals
 
@@ -51,7 +52,7 @@ The plan, phase by phase, is in [`docs/roadmap.md`](docs/roadmap.md); the study 
 | `crates/starcore-database` | NexusForever's auth, character, world, chat, friendship and group databases (sqlx), schema check, in-memory stores |
 | `crates/starcore-sts` | STS server (port 6600): SRP6 login, game tokens |
 | `crates/starcore-auth` | Auth server (port 23115): game token check, realm hand-off |
-| `crates/starcore-world` | World server (port 24000): realm login, character screen, character creation and deletion, realm list; in the world: entry, creatures of the world database, visibility, movement, local chat, chat commands, chat channels and whispers, friends, groups, inventory and equipment (item stats), spells and combat, creature behaviour, death and resurrection, experience and levels, loot, vendors and currencies, logout and save |
+| `crates/starcore-world` | World server (port 24000): realm login, character screen, character creation and deletion, realm list; in the world: entry, creatures of the world database, visibility, movement, local chat, chat commands, chat channels and whispers, friends, groups, guilds, inventory and equipment (item stats), spells and combat, creature behaviour, death and resurrection, experience and levels, loot, vendors and currencies, logout and save |
 | `crates/starcore-locale` | translations of the server's messages (Fluent): `en-US`, `fr-FR` |
 | `crates/starcore-command` | server commands (NexusForever's): RBAC permissions, parameters, help, shutdown, items |
 | `crates/starcore-soap` | SOAP remote commands, compatible with TrinityCore's and AzerothCore's `executeCommand` |
@@ -115,9 +116,10 @@ reads it. Like NexusForever, StarCore numbers new characters and items after the
 it must be the only server creating characters in that database. Custom chat channels (`/join name [password]`) are
 kept in NexusForever's chat database, which StarCore reads at startup and writes as players use them, as
 NexusForever's chat server does; friends, rivals, ignored players and account friends likewise in its friendship
-database; groups in its group database, where a player who leaves the game finds its group again. Unlike
-NexusForever, an ignored player's whispers fail and its lines do not reach the one ignoring it, and the members of a
-group who see a creature die share the experience, quest credit and loot of those who fought it.
+database; groups in its group database, where a player who leaves the game finds its group again; guilds in its
+character database. Unlike NexusForever, an ignored player's whispers fail and its lines do not reach the one ignoring
+it, the members of a group who see a creature die share the experience, quest credit and loot of those who fought it,
+founding a guild costs its price, and a guild's leader can hand it over.
 
 ### Commands: console and SOAP
 
