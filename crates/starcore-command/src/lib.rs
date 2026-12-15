@@ -6,17 +6,22 @@
 //!
 //! The same commands serve every way in: the server console (with the `Console` role's permissions), SOAP
 //! (`starcore-soap`, with the permissions of the authenticated account) and the game's chat. Commands acting on the
-//! player who typed them (`item add`) return an [`Action`] that the game session carries out.
+//! player who typed them (`item add`) return an [`Action`] that the game session carries out. The `send` commands post
+//! letters to any character, from anywhere ([`letter_counter`]).
 //!
 //! Deliberate differences: NexusForever answers "account already exists" and "account not found" as plain messages;
 //! StarCore writes them as errors, so that a SOAP client gets a fault, as TrinityCore's commands do. An empty email or
-//! password is refused as an invalid parameter.
+//! password is refused as an invalid parameter. The `send` commands are StarCore's own, after AzerothCore's
+//! (NexusForever cannot send mail by command); they need the permissions of `item add` and `currency character add`,
+//! which give as much.
 
+mod letters;
 mod output;
 mod params;
 mod shutdown;
 mod tree;
 
+pub use letters::{LetterCounter, LetterOrder, LetterRefusal, Posting, letter_counter};
 pub use output::{Action, Line, Output};
 pub use shutdown::Shutdown;
 
@@ -45,16 +50,24 @@ pub struct Commands<A> {
     shutdown: Shutdown,
     /// The currencies `currency character list` lists: id and name (`CurrencyType`).
     currencies: Arc<[(u32, String)]>,
+    /// The mail of the world server, if it runs.
+    letters: Option<LetterCounter>,
 }
 
 impl<A: AuthStore> Commands<A> {
     pub fn new(auth: A, default_role: u32, shutdown: Shutdown) -> Self {
-        Self { auth, default_role, shutdown, currencies: Arc::new([]) }
+        Self { auth, default_role, shutdown, currencies: Arc::new([]), letters: None }
     }
 
     /// The currencies of the game, for `currency character list`: id and name, by id.
     pub fn with_currencies(mut self, currencies: Vec<(u32, String)>) -> Self {
         self.currencies = currencies.into();
+        self
+    }
+
+    /// Where the `send` commands leave their letters. Without it, they answer that there is no mail.
+    pub fn with_letters(mut self, letters: LetterCounter) -> Self {
+        self.letters = Some(letters);
         self
     }
 
@@ -200,6 +213,16 @@ impl<A: AuthStore> Commands<A> {
                     output.info(tr!(language, "currency-entry", id = id.to_string(), name = name.as_str()));
                 }
             }
+            CommandId::SendMail | CommandId::SendItems | CommandId::SendMoney => {
+                let mut order =
+                    LetterOrder { recipient: text(), subject: text(), message: text(), ..Default::default() };
+                match values.next() {
+                    Some(Value::Items(items)) => order.items = items,
+                    Some(Value::Unsigned(credits)) => order.credits = credits.into(),
+                    _ => {}
+                }
+                self.send_letter(order, output).await;
+            }
             CommandId::RealmShutdownCancel => {
                 if self.shutdown.cancel() {
                     tracing::info!("scheduled shutdown cancelled by command");
@@ -210,6 +233,34 @@ impl<A: AuthStore> Commands<A> {
             }
         }
         Ok(())
+    }
+
+    async fn send_letter(&self, order: LetterOrder, output: &mut Output) {
+        let language = output.language;
+        let (credits, items) = (order.credits, order.items.len());
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        let sent = match &self.letters {
+            Some(letters) => letters.send(Posting { order, answer }).await.is_ok(),
+            None => false,
+        };
+        // Both ends closed: the world server is not running, or is stopping.
+        let Some(answer) = (if sent { answered.await.ok() } else { None }) else {
+            output.error(tr!(language, "send-unavailable"));
+            return;
+        };
+        match answer {
+            Ok(name) => {
+                tracing::info!(recipient = %name, credits, items, "letter sent by command");
+                output.info(tr!(language, "send-done", name = name));
+            }
+            Err(LetterRefusal::NoCharacter) => output.error(tr!(language, "send-no-character")),
+            Err(LetterRefusal::UnknownItem(id)) => {
+                output.error(tr!(language, "send-item-unknown", id = id.to_string()));
+            }
+            Err(LetterRefusal::TooManyItems) => output.error(tr!(language, "send-too-many-items")),
+            Err(LetterRefusal::TextTooLong) => output.error(tr!(language, "send-text-too-long")),
+            Err(LetterRefusal::Failed) => output.error(tr!(language, "command-failed")),
+        }
     }
 }
 
@@ -311,6 +362,7 @@ mod tests {
                 "Category: item - A collection of commands to manage items for a character.",
                 "Category: quest - A collection of commands to manage quests for a character.",
                 "Category: realm - A collection of commands to manage the realm.",
+                "Category: send - A collection of commands to send mail to a character, in the game or not.",
             ]
         );
         assert_eq!(
@@ -449,6 +501,86 @@ mod tests {
                 "Parameter: amount - Amount of XP to grant character.",
                 "Command: level - Add level to character",
                 "Parameter: level - Level to set character.",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn letters_are_posted_from_anywhere() {
+        let (commands, _) = commands();
+        let all = all();
+        assert_eq!(
+            lines(&commands, &all, "send mail Nox Hello World").await,
+            ["! The mail is not available: the world server is not running."]
+        );
+        let (letters, mut orders) = letter_counter();
+        let commands = commands.with_letters(letters);
+        // The world server knows Nox, item 12 and letters of two items.
+        let world = tokio::spawn(async move {
+            let mut posted = Vec::new();
+            while let Some(Posting { order, answer }) = orders.recv().await {
+                let result = match &order {
+                    o if o.recipient != "nox" => Err(LetterRefusal::NoCharacter),
+                    o if o.items.len() > 2 => Err(LetterRefusal::TooManyItems),
+                    o => match o.items.iter().find(|(id, _)| *id != 12) {
+                        Some(&(id, _)) => Err(LetterRefusal::UnknownItem(id)),
+                        None => Ok("Nox".to_owned()),
+                    },
+                };
+                if result.is_ok() {
+                    posted.push(order);
+                }
+                answer.send(result).unwrap();
+            }
+            posted
+        });
+        for line in [
+            "send mail nox \"Welcome back\" \"See you soon !\"",
+            "send items nox Gift \"For you\" 12 12:40",
+            "send money nox Prize Won 250000",
+        ] {
+            assert_eq!(lines(&commands, &all, line).await, ["Letter sent to Nox."], "{line}");
+        }
+        assert_eq!(lines(&commands, &all, "send mail nobody a b").await, ["! No character has this name."]);
+        assert_eq!(lines(&commands, &all, "send items nox a b 7").await, ["! Unknown item id: 7."]);
+        assert_eq!(
+            lines(&commands, &all, "send items nox a b 12 12 12").await,
+            ["! A letter cannot carry that many items."]
+        );
+        for line in [
+            "send mail nox a",
+            "send items nox a b",
+            "send items nox a b sword",
+            "send items nox a b 12:0",
+            "send items nox a b 12:",
+            "send money nox a b",
+            "send money nox a b -5",
+        ] {
+            assert_eq!(lines(&commands, &all, line).await, [INVALID], "{line}");
+        }
+        // Who cannot create items, or currency, cannot send any.
+        let money: BTreeSet<u32> = [permission::ITEM, permission::CURRENCY_CHARACTER_ADD].into();
+        assert_eq!(lines(&commands, &money, "send items nox a b 12").await, [UNKNOWN]);
+        assert_eq!(lines(&commands, &money, "send mail nox a b").await, [UNKNOWN]);
+        assert_eq!(lines(&commands, &money, "send money nox Again Won 1").await, ["Letter sent to Nox."]);
+        let items: BTreeSet<u32> = [permission::ITEM, permission::ITEM_ADD].into();
+        assert_eq!(lines(&commands, &items, "send money nox a b 1").await, [UNKNOWN]);
+
+        drop(commands);
+        let order = |subject: &str, message: &str, credits, items: &[(u32, u32)]| LetterOrder {
+            recipient: "nox".into(),
+            subject: subject.into(),
+            message: message.into(),
+            credits,
+            items: items.to_vec(),
+        };
+        assert_eq!(
+            world.await.unwrap(),
+            [
+                order("Welcome back", "See you soon !", 0, &[]),
+                order("Gift", "For you", 0, &[(12, 1), (12, 40)]),
+                order("Prize", "Won", 250_000, &[]),
+                order("Again", "Won", 1, &[]),
             ]
         );
     }

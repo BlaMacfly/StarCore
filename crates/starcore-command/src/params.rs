@@ -59,6 +59,13 @@ impl<'a> Params<'a> {
     }
 }
 
+/// An item to send: its id, and how many after a colon (1 without).
+pub(crate) fn item(word: &str) -> Option<(u32, u32)> {
+    let (id, count) = word.split_once(':').unwrap_or((word, "1"));
+    let count = count.parse().ok().filter(|&count| count > 0)?;
+    Some((id.parse().ok()?, count))
+}
+
 /// NexusForever's `Role` names and numbers (`Enum.Parse`), names here in any case.
 pub(crate) fn role(word: &str) -> Option<u32> {
     const ROLES: [&str; 5] = ["Player", "GameMaster", "Administrator", "Console", "WebSocket"];

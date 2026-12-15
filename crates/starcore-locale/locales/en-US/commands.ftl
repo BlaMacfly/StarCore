@@ -67,6 +67,15 @@ cmd-realm-shutdown = A collection of commands to manage realm shutdown.
 cmd-realm-shutdown-start = Start a new realm shutdown.
 cmd-realm-shutdown-start-time = Time till shutdown. (Format: dd:hh:mm:ss)
 cmd-realm-shutdown-cancel = Cancel pending realm shutdown.
+cmd-send = A collection of commands to send mail to a character, in the game or not.
+cmd-send-mail = Send a letter to a character.
+cmd-send-items = Send a letter with items to a character.
+cmd-send-items-items = Items to create: ids, each with a count after a colon if not one (1234 5678:20).
+cmd-send-money = Send a letter with credits to a character.
+cmd-send-money-credits = Amount of credits, in copper (10000 for one gold).
+cmd-send-name = Name of the character.
+cmd-send-subject = Subject of the letter, between double quotes if it has spaces.
+cmd-send-message = Text of the letter, between double quotes if it has spaces.
 
 ## Command messages
 
@@ -90,3 +99,9 @@ realm-shutdown-pending = Realm already has a pending shutdown!
 realm-shutdown-none = Realm doesn't have a pending shutdown!
 realm-shutdown-started = The realm will shut down in { $time }.
 realm-shutdown-cancelled = The realm shutdown is cancelled.
+send-done = Letter sent to { $name }.
+send-no-character = No character has this name.
+send-item-unknown = Unknown item id: { $id }.
+send-too-many-items = A letter cannot carry that many items.
+send-text-too-long = The subject or the text of the letter is too long.
+send-unavailable = The mail is not available: the world server is not running.

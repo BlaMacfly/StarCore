@@ -1,4 +1,4 @@
-//! Translations of the messages the server writes to people (command output, help), with
+//! Translations of the messages the server writes to people (command output, help, mail), with
 //! [Fluent](https://projectfluent.org/).
 //!
 //! Each language has one `.ftl` file per area under `locales/<tag>/`, compiled into the executable. English (`en-US`)
@@ -28,8 +28,8 @@ pub enum Language {
 
 /// The `.ftl` files of each language, in [`Language::ALL`] order.
 const SOURCES: [(&str, &[&str]); 2] = [
-    ("en-US", &[include_str!("../locales/en-US/commands.ftl")]),
-    ("fr-FR", &[include_str!("../locales/fr-FR/commands.ftl")]),
+    ("en-US", &[include_str!("../locales/en-US/commands.ftl"), include_str!("../locales/en-US/mail.ftl")]),
+    ("fr-FR", &[include_str!("../locales/fr-FR/commands.ftl"), include_str!("../locales/fr-FR/mail.ftl")]),
 ];
 
 impl Language {

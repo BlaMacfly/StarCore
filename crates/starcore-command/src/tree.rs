@@ -55,6 +55,9 @@ pub(crate) enum CommandId {
     QuestAchieveObjective,
     QuestObjective,
     QuestKill,
+    SendMail,
+    SendItems,
+    SendMoney,
 }
 
 #[derive(Debug)]
@@ -78,6 +81,8 @@ pub(crate) enum ParamKind {
     Duration,
     /// `uint`: a decimal number.
     Unsigned,
+    /// Every word left, at least one: an item id, or an item id and a count (`1234:5`).
+    Items,
 }
 
 /// A parameter's value; `Missing` for an optional parameter left out.
@@ -87,6 +92,7 @@ pub(crate) enum Value {
     Role(u32),
     Duration(Duration),
     Unsigned(u32),
+    Items(Vec<(u32, u32)>),
     Missing,
 }
 
@@ -350,7 +356,57 @@ pub(crate) static ROOT: &[Node] = &[
             ]),
         }]),
     },
+    // StarCore's own: what `item add` and `currency character add` give, by mail.
+    Node {
+        names: &["send"],
+        permission: permission::ITEM,
+        help: "cmd-send",
+        player_target: false,
+        kind: Kind::Category(&[
+            Node {
+                names: &["mail"],
+                permission: permission::ITEM_ADD,
+                help: "cmd-send-mail",
+                player_target: false,
+                kind: Kind::Command(CommandId::SendMail, &[LETTER_NAME, LETTER_SUBJECT, LETTER_MESSAGE]),
+            },
+            Node {
+                names: &["items"],
+                permission: permission::ITEM_ADD,
+                help: "cmd-send-items",
+                player_target: false,
+                kind: Kind::Command(
+                    CommandId::SendItems,
+                    &[
+                        LETTER_NAME,
+                        LETTER_SUBJECT,
+                        LETTER_MESSAGE,
+                        param("items", "cmd-send-items-items", ParamKind::Items, false),
+                    ],
+                ),
+            },
+            Node {
+                names: &["money"],
+                permission: permission::CURRENCY_CHARACTER_ADD,
+                help: "cmd-send-money",
+                player_target: false,
+                kind: Kind::Command(
+                    CommandId::SendMoney,
+                    &[
+                        LETTER_NAME,
+                        LETTER_SUBJECT,
+                        LETTER_MESSAGE,
+                        param("credits", "cmd-send-money-credits", ParamKind::Unsigned, false),
+                    ],
+                ),
+            },
+        ]),
+    },
 ];
+
+const LETTER_NAME: Param = param("name", "cmd-send-name", ParamKind::Text, false);
+const LETTER_SUBJECT: Param = param("subject", "cmd-send-subject", ParamKind::Text, false);
+const LETTER_MESSAGE: Param = param("message", "cmd-send-message", ParamKind::Text, false);
 
 fn allowed(permissions: &BTreeSet<u32>, node: &Node) -> bool {
     node.permission == permission::NONE || permissions.contains(&node.permission)
@@ -435,6 +491,13 @@ impl Walk<'_> {
                         }
                         ParamKind::Unsigned => {
                             Value::Unsigned(word(params)?.parse().map_err(|_| Failure::InvalidParameters)?)
+                        }
+                        ParamKind::Items => {
+                            let mut items = Vec::new();
+                            while !params.is_empty() {
+                                items.push(params::item(word(params)?).ok_or(Failure::InvalidParameters)?);
+                            }
+                            Value::Items(items)
                         }
                     };
                     values.push(value);

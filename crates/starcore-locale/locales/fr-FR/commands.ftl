@@ -66,6 +66,15 @@ cmd-realm-shutdown = Commandes d'arrêt du royaume.
 cmd-realm-shutdown-start = Programme l'arrêt du royaume.
 cmd-realm-shutdown-start-time = Délai avant l'arrêt (format : jj:hh:mm:ss)
 cmd-realm-shutdown-cancel = Annule l'arrêt programmé du royaume.
+cmd-send = Commandes d'envoi de courrier à un personnage, en jeu ou non.
+cmd-send-mail = Envoie une lettre à un personnage.
+cmd-send-items = Envoie une lettre avec des objets à un personnage.
+cmd-send-items-items = Objets à créer : des identifiants, chacun avec une quantité après deux-points s'il en faut plusieurs (1234 5678:20).
+cmd-send-money = Envoie une lettre avec des crédits à un personnage.
+cmd-send-money-credits = Montant des crédits, en cuivre (10000 pour une pièce d'or).
+cmd-send-name = Nom du personnage.
+cmd-send-subject = Objet de la lettre, entre guillemets doubles s'il contient des espaces.
+cmd-send-message = Texte de la lettre, entre guillemets doubles s'il contient des espaces.
 
 ## Messages des commandes
 
@@ -89,3 +98,9 @@ realm-shutdown-pending = Un arrêt du royaume est déjà programmé.
 realm-shutdown-none = Aucun arrêt du royaume n'est programmé.
 realm-shutdown-started = Le royaume s'arrêtera dans { $time }.
 realm-shutdown-cancelled = L'arrêt du royaume est annulé.
+send-done = Lettre envoyée à { $name }.
+send-no-character = Aucun personnage ne porte ce nom.
+send-item-unknown = Identifiant d'objet inconnu : { $id }.
+send-too-many-items = Une lettre ne peut pas contenir autant d'objets.
+send-text-too-long = L'objet ou le texte de la lettre est trop long.
+send-unavailable = Le courrier n'est pas disponible : le serveur du monde ne tourne pas.
