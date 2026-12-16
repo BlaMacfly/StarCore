@@ -4,7 +4,7 @@
 
 <p align="center">
   <b>A WildStar server emulator core, written in Rust.</b><br>
-  <a href="README.fr.md">Version française</a>
+  <a href="README.fr.md">Version française</a> · <a href="https://discord.gg/MYWSXw3Kef">Join the Discord server</a>
 </p>
 
 ---
